@@ -848,6 +848,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         var fingerX: CGFloat
         /// 지금 격자가 그리는 배치 (levels 안의 차례. base 아니면 target). 늘 한 배치만 또렷하게
         var shown: Int
+        /// 5칸 ↔ 15칸 사이: 지금 칸 크기에 화면을 꽉 채우는 칸 수(14 ~ 6)의 배치를 그림. nil 이면 shown 그대로
+        var midColumns: Int?
     }
     private var pinch: PinchState?
     /// 배치가 바뀌는 순간 떠 둔 바로 전 화면. 바뀐 격자 위에서 짧게 사라짐 (손가락을 따라 커지고 작아지며).
@@ -1114,10 +1116,19 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             return
         }
         // 칸 크기를 바꾸는 중에는 숨김 (순정: 흐려졌다가 끝나면 다시 나옴. 바뀌는 중의 자리로 계산하면 엉뚱한 해가 뜸)
-        if gridLayout.zoom != nil || isPinching {
-            boundaryChips.values.forEach { $0.alpha = 0 }
-            return
+        // 칸 크기를 바꾸는 중 (순정): 촘촘한 배치를 그리는 동안은 칩이 사진과 함께 움직이고, 틈 있는 배치로 바뀌면 사라짐
+        let zooming = gridLayout.zoom
+        let drawn = zooming?.columns ?? columns
+        if zooming != nil || isPinching {
+            guard PhotoGridLayout.isCompact(drawn) else {
+                if boundaryChips.values.contains(where: { $0.alpha > 0 }) {
+                    UIView.animate(withDuration: 0.15) { self.boundaryChips.values.forEach { $0.alpha = 0 } }
+                }
+                return
+            }
+            shownChipsKey = (-1, 0, 0)   // 자리가 프레임마다 달라서 매번 다시
         }
+        let zoomScale = zooming?.scale ?? 1
         // 순정 iOS 27 (시뮬 캡처로 확인):
         //  · 해가 바뀌는 자리마다 칩을 두되, 앞 칩에서 80pt(31칸의 7줄쯤) 넘게 떨어져야 보임
         //    → 한두 장짜리 해가 이어지면 그 첫 해 하나만. 보관함 첫 해에는 칩이 없음
@@ -1125,12 +1136,17 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         //  · 화면 위로 지나간 마지막 칩은 제목 밑에 붙어 있다가, 다음 칩이 오면 밀려 올라감
         let width = collectionView.bounds.width
         if shownChipsKey.version != list.version || shownChipsKey.columns != columns || shownChipsKey.width != width {
-            shownChipsKey = (list.version, columns, width)
+            if zooming == nil { shownChipsKey = (list.version, columns, width) }
             shownChips.removeAll()
-            boundaryChips.values.forEach { $0.removeFromSuperview() }
-            boundaryChips.removeAll()
+            // 해 칩 ↔ 달 칩이 바뀔 때만 새로 만듦
+            if chipsByMonth != (drawn < PhotoGridLayout.denseColumns) {
+                chipsByMonth = drawn < PhotoGridLayout.denseColumns
+                boundaryChips.values.forEach { $0.removeFromSuperview() }
+                boundaryChips.removeAll()
+            }
             var lastY: CGFloat = 0
             // 31칸은 해마다, 15칸은 달마다
+            let columns = drawn
             let byMonth = columns < PhotoGridLayout.denseColumns
             let starts: [(flat: Int, year: Int, month: Int)] = byMonth ? monthStarts
                 : yearStarts.map { (flat: $0.flat, year: $0.year, month: 0) }
@@ -1141,7 +1157,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 guard let rowPath = indexPath(forFlat: rowFlat),
                       let frame = gridLayout.layoutAttributesForItem(at: rowPath)?.frame else { continue }
                 // 순정 캡처: 63pt 떨어진 것은 안 보이고 76pt 떨어진 것은 보임
-                guard frame.minY - lastY >= 70 else { continue }
+                guard frame.minY - lastY >= 70 * zoomScale else { continue }
                 lastY = frame.minY
                 shownChips.append((flat: start.flat, year: start.year, month: start.month, y: frame.minY - 4))
             }
@@ -1199,6 +1215,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
     private var shownChips: [(flat: Int, year: Int, month: Int, y: CGFloat)] = []
     private var shownChipsKey: (version: Int, columns: Int, width: CGFloat) = (-1, 0, 0)
+    private var chipsByMonth = false
 
     private func updateYearChip() {
         // 제목 밑에 붙는 칩도 updateBoundaryChips 가 놓음 (순정: 따로 떠 있는 칩이 아니라 지나간 마지막 칩이 붙음)
@@ -1869,7 +1886,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private func overlaySubtitle() -> String? {
         guard !list.isEmpty else { return nil }
         // 순정: 촘촘한 칸(15·31칸)에서는 제목 밑 글자가 없고 연도 칩만
-        if folder.id == "all", PhotoGridLayout.isCompact(columns), moments == nil { return nil }
+        // (칸 크기를 바꾸는 중에는 지금 그리는 배치 기준 — 순정: 틈 있는 배치로 바뀔 때 글자가 나타남)
+        if folder.id == "all", PhotoGridLayout.isCompact(gridLayout.zoom?.columns ?? columns), moments == nil { return nil }
         let latestAtBottom = !newestFirst
         let offset = collectionView.contentOffset.y
         let inset = collectionView.adjustedContentInset
@@ -2526,13 +2544,41 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             state.progress = min(1, max(0, progress))
             break
         }
-        // 그리는 배치: 가는 칸 수로는 0.3 을 넘으면, 기준으로는 0.2 밑으로 내려가면 바꿈 (그 사이에서 깜빡이지 않게)
+        chooseShown(&state)
+        pinch = state
+        applyPinch()
+    }
+
+    /// 지금 진행에서 그릴 배치를 정함 (바뀌면 바로 전 화면을 짧게 겹쳐 바꿈).
+    /// 순정을 중간에 멈춰 가며 녹화해 본 것:
+    ///  · 화면 옆이 비는 일이 없음. 칸은 손가락 벌림에 그대로 비례
+    ///  · 15칸 → 5칸: 진행 0.2 에서는 아직 15칸 배치를 키운 것 (틈 없음, 달 칩 보임),
+    ///    0.3 쯤부터 틈이 생기고 칩이 사라지며 한 줄에 8 → 7 → 6 → 5칸으로 줄어듦 (늘 화면 꽉 참)
+    ///  · 5칸 → 15칸: 그 반대 (진행 0.38 에서 15칸 배치를 키운 것)
+    private func chooseShown(_ state: inout PinchState) {
         var shown = state.shown
+        var mid: Int?
         if let target = state.target, levels[target] > 1, levels[state.base] > 1 {
-            // 순정 녹화: 늘 칸 수가 많은 쪽 배치를 키워서 그림 → 화면 옆이 비는 일이 없음.
-            // 오므릴 때는 움직이자마자 촘촘한 쪽으로, 벌릴 때는 다 벌어질 때까지 촘촘한 쪽 그대로
-            let denser = levels[target] > levels[state.base] ? target : state.base
-            if denser == target {
+            let dense = levels[target] > levels[state.base] ? target : state.base
+            let sparse = dense == target ? state.base : target
+            if PhotoGridLayout.isCompact(levels[dense]), !PhotoGridLayout.isCompact(levels[sparse]) {
+                // 촘촘한 쪽에서 얼마나 멀어졌나
+                let away = dense == target ? 1 - state.progress : state.progress
+                let inDense = state.shown == dense && state.midColumns == nil
+                // 가는 쪽으로 0.3 쯤 가면 그쪽 모양으로 (오므릴 때는 0.3 부터 촘촘한 배치, 벌릴 때는 0.3 까지 촘촘한 배치)
+                let limit: CGFloat = dense == target ? 0.7 : 0.3
+                if inDense ? away < limit + 0.03 : away < limit - 0.03 {
+                    shown = dense
+                } else {
+                    shown = sparse
+                    // 지금 칸 크기로 화면을 꽉 채우는 칸 수 (올림 → 조금 키워 그려서 옆이 안 빔)
+                    let width = max(1, collectionView.bounds.width)
+                    let fit = Int((width / max(1, pinchSide(state) + PhotoGridLayout.spacing)).rounded(.up))
+                    let columns = min(PhotoGridLayout.compactColumns - 1, max(levels[sparse], fit))
+                    mid = columns == levels[sparse] ? nil : columns
+                }
+            } else if dense == target {
+                // 둘 다 틈이 같은 배치: 늘 칸 수가 많은 쪽을 키워서 그림
                 if state.shown == target { if state.progress < 0.02 { shown = state.base } }
                 else if state.progress > 0.06 { shown = target }
             } else {
@@ -2546,15 +2592,15 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             } else if state.shown == state.base {
                 if state.progress > 0.3 { shown = target }
             } else {
-                // 한 번에 여러 단계를 넘어감 등: 가까운 쪽으로
                 shown = state.progress > 0.3 ? target : state.base
             }
         } else {
             shown = state.base
         }
-        if shown != state.shown { switchShown(to: shown, &state) }
-        pinch = state
-        applyPinch()
+        if shown != state.shown || mid != state.midColumns {
+            switchShown(to: shown, &state)
+            state.midColumns = mid
+        }
     }
 
     /// 지금 칸 한 변: 기준 칸 수와 가는 칸 수 사이를 progress 만큼 (가는 칸 수가 없으면 기준 그대로)
@@ -2608,8 +2654,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private func applyPinch() {
         guard let state = pinch else { return }
         let shown = levels.indices.contains(state.shown) ? state.shown : state.base
-        let columns = levels[shown]
-        let scale = pinchSide(state) / levelSide(shown)
+        let columns = state.midColumns ?? levels[shown]
+        let scale = pinchSide(state) / max(1, gridLayout.side(columns: columns))
         gridLayout.zoom = PhotoGridLayout.Zoom(columns: columns, scale: scale, anchorX: state.fingerX)
         setPinchOffset(anchoredOffset(columns: columns, scale: scale, state))
         if let fade = pinchFade { placePinchFade(fade, state) }
@@ -2663,25 +2709,20 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             commitPinch(toTarget: false)
             return
         }
-        // 지금 그리는 배치로 마침. 아직 기준 배치인데 빠르게 벌리거나 오므리며 놓았으면(조금 더 갔을 자리가 0.3 을 넘음)
-        // 가는 배치로 바꾸고(짧게 겹쳐) 그쪽으로
-        if !cancelled, state.shown != target {
+        // 0.3 을 넘겼거나, 빠르게 벌리거나 오므리며 놓아서 조금 더 갔을 자리가 0.3 을 넘으면 가는 칸 수로
+        var finish = false
+        if !cancelled {
             let ratio = levelSide(target) / levelSide(state.base)
             let speed = abs(ratio - 1) > 0.001 ? velocity / state.startScale / (ratio - 1) : 0   // 초당 진행
-            if state.progress + speed * 0.15 > 0.3 {
-                switchShown(to: target, &state)
-                pinch = state
-                applyPinch()
-            }
+            finish = state.progress + speed * 0.15 > 0.3
         }
-        let finish = state.shown == target
         let goal: CGFloat = finish ? 1 : 0
         let distance = abs(goal - state.progress)
         guard distance > 0.001 else {
             commitPinch(toTarget: finish)
             return
         }
-        settle = (from: state.progress, to: goal, start: CACurrentMediaTime(), duration: 0.16 + 0.14 * Double(distance))
+        settle = (from: state.progress, to: goal, start: CACurrentMediaTime(), duration: 0.22 + 0.2 * Double(distance))
         let link = CADisplayLink(target: self, selector: #selector(settleTick))
         link.add(to: .main, forMode: .common)
         settleLink = link
@@ -2696,6 +2737,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let x = CGFloat(min(1, max(0, elapsed)))
         let eased = 1 - pow(1 - x, 3)
         state.progress = settle.from + (settle.to - settle.from) * eased
+        chooseShown(&state)
         pinch = state
         applyPinch()
         if x >= 1 { commitPinch(toTarget: settle.to >= 1) }
