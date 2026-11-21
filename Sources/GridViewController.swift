@@ -306,6 +306,48 @@ final class HeroHeaderView: UICollectionReusableView {
     }
 }
 
+/// 줄 모드의 한 줄: 그 줄의 작은 썸네일들을 한 장으로 그려 레이어 하나에 둠
+final class StripView: UICollectionReusableView {
+    static let reuse = "StripView"
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        isOpaque = true
+        layer.contentsGravity = .resize
+        layer.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    /// tiles: 줄 안 좌표의 칸 자리와 그림 (없으면 빈 칸 색)
+    func draw(tiles: [(frame: CGRect, image: CGImage?)], size: CGSize, scale: CGFloat, empty: CGColor) {
+        let width = Int((size.width * scale).rounded()), height = Int((size.height * scale).rounded())
+        guard width > 0, height > 0,
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                      space: StripView.space, bitmapInfo: StripView.bitmap) else {
+            layer.contents = nil
+            return
+        }
+        context.interpolationQuality = .low
+        context.setFillColor(empty)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        // 화소 좌표, 위아래 뒤집힘 (CGContext 는 아래가 0)
+        for tile in tiles {
+            guard let image = tile.image else { continue }
+            let rect = CGRect(x: tile.frame.minX * scale, y: CGFloat(height) - tile.frame.maxY * scale,
+                              width: tile.frame.width * scale, height: tile.frame.height * scale)
+            context.draw(image, in: rect)
+        }
+        layer.contents = context.makeImage()
+    }
+
+    private static let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    private static let bitmap = CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+}
+
 /// 사진 격자 배치. 칸 수(1·3·5·7)마다 자리를 한 번 계산해 두고 (묶음마다 맨 위 높이만 — 사진 수와 상관없이 빠름),
 /// 두 손가락으로 벌리고 오므리는 동안은 한 배치(칸 수)를 그대로 두고 사진 줄만 크게·작게 그림 (zoom).
 /// 사진은 제자리에서 커지고 작아질 뿐 다른 자리로 옮겨 가지 않음 — 배치가 바뀌는 순간은 격자 화면이 짧게 겹쳐 바꿈.
@@ -363,6 +405,44 @@ final class PhotoGridLayout: UICollectionViewLayout {
     var zoom: Zoom? {
         didSet { invalidateLayout() }
     }
+    /// 줄 모드: 사진 칸 대신 줄 하나를 뷰 하나(stripKind 보조 뷰)로 둠. 31칸을 빠르게 넘길 때만 켬
+    /// (칸이 2천 개면 UIKit 이 칸을 넣고 빼는 데만 프레임을 다 씀. 줄이면 65개)
+    static let stripKind = "PhotoGridStrip"
+    var strips = false {
+        didSet { if strips != oldValue { invalidateLayout() } }
+    }
+    private var showsStrips: Bool { strips && zoom == nil && columns > 1 }
+
+    /// 줄 모드에서 묶음 section 의 row 번째 줄 자리 (그 줄 첫 칸 ~ 마지막 칸)
+    func stripFrame(section: Int, row: Int) -> CGRect? {
+        guard section < counts.count, row >= 0, row * columns < counts[section] else { return nil }
+        let geometry = self.geometry(columns)
+        let first = itemFrame(section: section, item: row * columns, geometry)
+        // 마지막 줄이 덜 찼으면 사진이 있는 데까지만 (빈 데는 바탕 그대로)
+        let last = itemFrame(section: section, item: min(counts[section], (row + 1) * columns) - 1, geometry)
+        return CGRect(x: geometry.x, y: first.minY, width: last.maxX - geometry.x, height: first.height)
+    }
+
+    /// 그 줄에 있는 칸들의 자리 (줄 안 좌표) — 칸 모드와 화소까지 같게 그리려고
+    func stripTiles(section: Int, row: Int) -> [(item: Int, frame: CGRect)] {
+        guard let strip = stripFrame(section: section, row: row) else { return [] }
+        let geometry = self.geometry(columns)
+        let first = row * columns, end = min(counts[section], first + columns)
+        return (first..<end).map { item in
+            (item, itemFrame(section: section, item: item, geometry).offsetBy(dx: -strip.minX, dy: -strip.minY))
+        }
+    }
+
+    /// 그 자리의 사진 (셀 없이 계산만. 칸 크기를 바꾸는 중이면 nil)
+    func itemIndexPath(at point: CGPoint) -> IndexPath? {
+        guard zoom == nil, !counts.isEmpty else { return nil }
+        let geometry = self.geometry(columns)
+        var items: [IndexPath] = []
+        var headers: [Int] = []
+        elements(in: CGRect(x: point.x, y: point.y, width: 0.01, height: 0.01), geometry, items: &items, headers: &headers)
+        return items.first { itemFrame(section: $0.section, item: $0.item, geometry).contains(point) }
+    }
+
     /// 머리글 높이. nil 이면 앨범 표지 (화면 너비만 한 정사각형)
     var headerHeight: CGFloat? = 42 {
         didSet { cache.removeAll() }
@@ -616,6 +696,17 @@ final class PhotoGridLayout: UICollectionViewLayout {
             // 머리글 높이가 0 이면(보관함·미분류) 머리글을 아예 안 둠 (빈 머리글의 글자가 사진 위로 삐져나오지 않게)
             if geometry.header <= 0 { headers.removeAll() }
             var result = headers.map { headerAttributes(section: $0, geometry, zoom: nil) }
+            if showsStrips {
+                // 줄마다 하나 (items 는 줄 차례로 이어져 있음)
+                var last: (Int, Int)?
+                for path in items {
+                    let row = path.item / geometry.columns
+                    if let last, last == (path.section, row) { continue }
+                    last = (path.section, row)
+                    if let attributes = stripAttributes(section: path.section, row: row) { result.append(attributes) }
+                }
+                return result
+            }
             result.append(contentsOf: items.map { itemAttributes($0, geometry, zoom: nil) })
             return result
         }
@@ -649,6 +740,14 @@ final class PhotoGridLayout: UICollectionViewLayout {
         return attributes
     }
 
+    private func stripAttributes(section: Int, row: Int) -> UICollectionViewLayoutAttributes? {
+        guard let frame = stripFrame(section: section, row: row) else { return nil }
+        let attributes = UICollectionViewLayoutAttributes(forSupplementaryViewOfKind: PhotoGridLayout.stripKind,
+                                                          with: IndexPath(item: row, section: section))
+        attributes.frame = frame
+        return attributes
+    }
+
     private func headerAttributes(section: Int, _ geometry: Geometry, zoom: Zoom?) -> UICollectionViewLayoutAttributes {
         let attributes = UICollectionViewLayoutAttributes(forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader,
                                                           with: IndexPath(item: 0, section: section))
@@ -673,6 +772,9 @@ final class PhotoGridLayout: UICollectionViewLayout {
 
     override func layoutAttributesForSupplementaryView(ofKind elementKind: String,
                                                        at indexPath: IndexPath) -> UICollectionViewLayoutAttributes? {
+        if elementKind == PhotoGridLayout.stripKind {
+            return showsStrips ? stripAttributes(section: indexPath.section, row: indexPath.item) : nil
+        }
         guard elementKind == UICollectionView.elementKindSectionHeader, indexPath.section < counts.count else { return nil }
         if let zoom {
             return headerAttributes(section: indexPath.section, geometry(zoom.columns), zoom: zoom)
@@ -850,6 +952,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         collectionView.allowsMultipleSelectionDuringEditing = true
         collectionView.register(AssetCell.self, forCellWithReuseIdentifier: AssetCell.reuse)
         collectionView.register(AddTileCell.self, forCellWithReuseIdentifier: AddTileCell.reuse)
+        collectionView.register(StripView.self, forSupplementaryViewOfKind: PhotoGridLayout.stripKind,
+                                withReuseIdentifier: StripView.reuse)
         collectionView.register(DayHeaderView.self, forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader,
                                 withReuseIdentifier: DayHeaderView.reuse)
         collectionView.register(HeroHeaderView.self, forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader,
@@ -888,6 +992,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:)))
         pinch.delegate = self
         collectionView.addGestureRecognizer(pinch)
+        let stripTap = UITapGestureRecognizer(target: self, action: #selector(stripTapped(_:)))
+        stripTap.delegate = self
+        collectionView.addGestureRecognizer(stripTap)
+        stripTapRecognizer = stripTap
         pinchRecognizer = pinch
 
         // 고르는 중 옆으로 끌면 여러 장 고르기 (순정: 지나간 차례 전체, 위아래 끝에서 저절로 스크롤)
@@ -1043,7 +1151,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         guard show else { return }
         let inset = collectionView.adjustedContentInset
         let probeY = collectionView.contentOffset.y + max(inset.top, titleOverlay.frame.maxY) + 4
-        let path = collectionView.indexPathForItem(at: CGPoint(x: 10, y: probeY)) ?? collectionView.indexPathsForVisibleItems.min()
+        let path = itemPath(at: CGPoint(x: 10, y: probeY)) ?? collectionView.indexPathsForVisibleItems.min()
         guard let path, let date = list[flatIndex(path)].creationDate else { return }
         let text = "\(Calendar.current.component(.year, from: date))년"
         if yearChip.text != text { yearChip.text = text }
@@ -1130,6 +1238,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     /// [년 | 월 | 전체] 를 누름 (순정): 화면 가운데 사진 한 장이 새 화면의 제자리로 이어지며 모양이 바뀌고,
     /// 나머지는 0.3초 동안 겹쳐 바뀜
     private func switchMode(_ mode: LibraryMode) {
+        leaveStrips()
         // 막대 표시는 누르는 순간 이미 바뀌어 있음 → 지금 보이는 화면으로 비교
         let current: LibraryMode = moments?.mode ?? .all
         guard mode != current else { return }
@@ -1730,7 +1839,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let width = collectionView.bounds.width
         var dates: [Date] = []
         for x in stride(from: CGFloat(4), to: width, by: max(width / 8, width / CGFloat(max(1, columns)))) {   // 많아야 8곳만 (매 프레임 부름)
-            if let path = collectionView.indexPathForItem(at: CGPoint(x: x, y: y)),
+            if let path = itemPath(at: CGPoint(x: x, y: y)),
                let date = list[flatIndex(path)].creationDate { dates.append(date) }
         }
         if dates.isEmpty, let path = collectionView.indexPathsForVisibleItems.min(),
@@ -1774,6 +1883,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         hitchStop()
         #endif
         dropAccessoryIfTabBarExpanded()
+        leaveStripsIfStopped()
         warmDenseCache()
     }
 
@@ -1783,6 +1893,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         hitchStop()
         #endif
         dropAccessoryIfTabBarExpanded()
+        leaveStripsIfStopped()
         warmDenseCache()
     }
 
@@ -1794,6 +1905,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let text = overlaySubtitle()
         if text != titleOverlay.subtitle { titleOverlay.subtitle = text }
         preheatDense()
+        enterStripsIfFast()
         #if DEBUG
         let now = CACurrentMediaTime()
         if now - missLogAt > 0.5, ThumbStore.misses != missLogged {
@@ -1901,6 +2013,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             : CGSize(width: max(40, view.bounds.width / CGFloat(columns)) * scale, height: max(40, view.bounds.width / CGFloat(columns)) * scale)
         warmDenseCache()
         DispatchQueue.main.async { [weak self] in self?.preheatDense(force: true) }
+        // 칸 수가 바뀌면 줄 모드는 풀고, 31칸이면 가만히 있을 때 줄로
+        if collectionView != nil, columns != PhotoGridLayout.denseColumns { leaveStrips() }
+        scheduleStripCheck(after: 0.6)
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -1914,6 +2029,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        scheduleStripCheck(after: 0.6)
         DispatchQueue.main.async { [weak self] in self?.runActionAfterOpening() }
         // 전환을 취소하고 돌아왔을 때도 다시 막음
         blockSwipeAnywhereIfAlbum()
@@ -2057,6 +2173,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         super.viewWillDisappear(animated)
         // 칸 수를 바꾸던 중이면 가까운 칸 수로 바로 마침
         finishPinchNow()
+        leaveStrips()
         removeNativeModeBarIfLeavingTab()
         // 사진 보기 등 위에 화면을 열면 [년 | 월 | 전체] 를 뺌 (탭 막대는 숨어도 액세서리는 남아 사진 위에 뜸)
         if usesNativeModeBar, #available(iOS 26.0, *), let tabs = tabBarController, tabs.bottomAccessory != nil {
@@ -2202,6 +2319,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === stripTapRecognizer { return gridLayout.strips }
         if gestureRecognizer === dragSelectRecognizer, let pan = gestureRecognizer as? UIPanGestureRecognizer {
             // 고르는 중, 옆으로 먼저 움직일 때만 (위아래는 스크롤)
             guard selecting, !transitioning else { return false }
@@ -2212,6 +2330,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             return flatIndex(path) < list.count
         }
         guard gestureRecognizer === pinchRecognizer else { return true }
+        leaveStrips()   // 칸 크기를 바꾸는 것은 칸 셀로
         // 선택 중에는 칸 수를 바꾸지 않음 (두 손가락으로 끌어 고르기·길게 누르기와 부딪히지 않게). 화면 전환 중에도
         return !selecting && !transitioning && !sections.isEmpty && collectionView != nil
     }
@@ -2219,7 +2338,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
         // 스크롤이 먼저 잡혀도 벌리기가 시작될 수 있게. 벌리기가 시작되면 스크롤을 끔 (beginPinch)
-        gestureRecognizer === pinchRecognizer && otherGestureRecognizer === collectionView?.panGestureRecognizer
+        return gestureRecognizer === pinchRecognizer && otherGestureRecognizer === collectionView?.panGestureRecognizer
     }
 
     @objc private func dragSelected(_ gesture: UIPanGestureRecognizer) {
@@ -2865,6 +2984,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         collectionView.scrollToItem(at: path, at: .centeredVertically, animated: false)
     }
 
+    /// 그 자리의 사진. 줄 모드에서는 셀이 없어서 배치에서 계산
+    private func itemPath(at point: CGPoint) -> IndexPath? {
+        gridLayout.itemIndexPath(at: point) ?? collectionView.indexPathForItem(at: point)
+    }
+
     private func flatIndex(_ indexPath: IndexPath) -> Int {
         sections[indexPath.section].range.lowerBound + indexPath.item
     }
@@ -2929,6 +3053,12 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 ThumbStore.shared.cancel(waiting, side: side)   // 화면에서 나간 칸이 부른 것
             }
             cell.diskAsset = nil
+            // 31칸은 표의 그림을 먼저: 줄 모드와 같은 그림이라 칸 ↔ 줄이 바뀌는 순간이 안 보임
+            if side <= ThumbTable.side, !cell.aspectFit, !GridViewController.oldThumbPath,
+               let small = ThumbStore.shared.instant(asset) {
+                cell.imageView.image = small
+                return
+            }
             if let ready = DenseThumbs.shared.image(for: id, size: thumbSize) ?? ThumbStore.shared.cached(asset, side: side) {
                 cell.imageView.image = ready
                 return
@@ -3003,6 +3133,12 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     func collectionView(_ collectionView: UICollectionView, viewForSupplementaryElementOfKind kind: String,
                         at indexPath: IndexPath) -> UICollectionReusableView {
+        if kind == PhotoGridLayout.stripKind {
+            let strip = collectionView.dequeueReusableSupplementaryView(ofKind: kind, withReuseIdentifier: StripView.reuse,
+                                                                        for: indexPath) as! StripView
+            configure(strip, section: indexPath.section, row: indexPath.item)
+            return strip
+        }
         if !isRoot {
             let hero = collectionView.dequeueReusableSupplementaryView(ofKind: kind, withReuseIdentifier: HeroHeaderView.reuse,
                                                                        for: indexPath) as! HeroHeaderView
@@ -3015,6 +3151,107 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         configure(header, section: indexPath.section)
         return header
     }
+
+    private func configure(_ strip: StripView, section: Int, row: Int) {
+        guard section < sections.count, let frame = gridLayout.stripFrame(section: section, row: row) else { return }
+        let base = sections[section].range.lowerBound
+        let tiles = gridLayout.stripTiles(section: section, row: row).map { tile -> (frame: CGRect, image: CGImage?) in
+            let index = base + tile.item
+            return (tile.frame, index < list.count ? ThumbStore.shared.instant(list[index])?.cgImage : nil)
+        }
+        if tiles.contains(where: { $0.image == nil }) {
+            stripMissing = true
+            if !collectionView.isDragging, !collectionView.isDecelerating { scheduleStripCheck(after: 0.45) }
+        }
+        strip.draw(tiles: tiles, size: frame.size, scale: traitCollection.displayScale,
+                   empty: UIColor.secondarySystemBackground.resolvedColor(with: traitCollection).cgColor)
+    }
+
+    // MARK: 줄 모드 (31칸을 빠르게 넘기는 동안만)
+
+    /// 줄 모드로 그려도 되는 상태: 끝까지 오므린 보관함, 고르는 중·칸 크기 바꾸는 중 아님, 정사각형으로 채우는 칸
+    private var canUseStrips: Bool {
+        isRoot && columns == PhotoGridLayout.denseColumns && moments == nil && !selecting && !isPinching
+            && gridLayout.zoom == nil && !Prefs.aspectGrid && !GridViewController.oldThumbPath
+            && view.window != nil && navigationController?.topViewController === self && presentedViewController == nil
+    }
+
+    private var lastStripOffset: CGFloat = 0
+    private var lastStripTime: CFTimeInterval = 0
+
+    /// 스크롤이 빨라지면 줄 모드로 (느릴 때는 칸 그대로 — 바꾸는 순간의 일을 굳이 하지 않음)
+    private func enterStripsIfFast() {
+        let y = collectionView.contentOffset.y, now = CACurrentMediaTime()
+        defer { lastStripOffset = y; lastStripTime = now }
+        guard !gridLayout.strips, canUseStrips, collectionView.isDragging || collectionView.isDecelerating else { return }
+        let elapsed = now - lastStripTime
+        guard elapsed > 0, elapsed < 0.1 else { return }
+        // 1초에 화면 한 장 반 넘게
+        if abs(y - lastStripOffset) / CGFloat(elapsed) > collectionView.bounds.height * 1.5 {
+            gridLayout.strips = true
+        }
+    }
+
+    /// 멈췄거나 칸이 필요한 일을 하기 직전: 칸으로 되돌림
+    private func leaveStrips() {
+        stripCheckToken += 1
+        guard gridLayout.strips else { return }
+        gridLayout.strips = false
+        stripMissing = false
+        collectionView.layoutIfNeeded()
+    }
+
+    /// 멈췄을 때: 줄 그대로 둠 (다시 넘길 때 칸 2천 개를 빼느라 끊기지 않게).
+    /// 표에 없는 사진이 있어 빈 칸이 보이면 조금 있다가 칸으로 되돌려 사진 앱에서 받음
+    private func leaveStripsIfStopped() {
+        if gridLayout.strips {
+            if stripMissing { scheduleStripCheck(after: 0.45) }
+        } else {
+            scheduleStripCheck(after: 0.6)
+        }
+    }
+
+    /// 가만히 있을 때 한 번 봄: 빈 칸이 있는 줄 모드면 칸으로, 칸 모드인데 줄로 그릴 수 있으면 줄로
+    /// (둘 다 같은 그림·같은 자리라 바뀌는 것은 안 보임. 넘기는 도중에 바꾸면 끊겨서 미리 해 둠)
+    private func scheduleStripCheck(after delay: TimeInterval) {
+        stripCheckToken += 1
+        let mine = stripCheckToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, mine == self.stripCheckToken, self.isViewLoaded, self.collectionView != nil,
+                  !self.collectionView.isTracking, !self.collectionView.isDragging, !self.collectionView.isDecelerating else { return }
+            if self.gridLayout.strips {
+                if self.stripMissing || !self.canUseStrips { self.leaveStrips() }
+            } else if self.canUseStrips, self.visibleTilesAreInstant() {
+                self.gridLayout.strips = true
+            }
+        }
+    }
+    private var stripCheckToken = 0
+    /// 지금 줄 모드에 그림이 없는 칸이 있음
+    private var stripMissing = false
+
+    /// 보이는 사진이 모두 표에 있음 (줄로 그려도 빈 칸이 없음)
+    private func visibleTilesAreInstant() -> Bool {
+        let bounds = collectionView.bounds
+        let inset = gridLayout.side(columns: columns) / 2
+        guard let first = itemPath(at: CGPoint(x: bounds.minX + inset, y: max(inset, bounds.minY + inset))),
+              let last = itemPath(at: CGPoint(x: bounds.minX + inset, y: min(collectionView.contentSize.height, bounds.maxY) - inset))
+        else { return false }
+        let low = min(flatIndex(first), flatIndex(last)), high = min(list.count, max(flatIndex(first), flatIndex(last)) + columns)
+        guard low < high else { return false }
+        for index in low..<high where !ThumbStore.shared.hasInstant(list[index]) { return false }
+        return true
+    }
+
+    /// 줄 모드인 채로 사진을 누름 (멈춘 직후): 칸으로 되돌리고 그 사진을 엶
+    @objc private func stripTapped(_ gesture: UITapGestureRecognizer) {
+        guard gridLayout.strips else { return }
+        let point = gesture.location(in: collectionView)
+        leaveStrips()
+        guard !selecting, !isPinching, let path = itemPath(at: point) else { return }
+        openViewer(flat: flatIndex(path))
+    }
+    private var stripTapRecognizer: UITapGestureRecognizer?
 
     private func refreshHero() {
         guard !isRoot, isViewLoaded, collectionView != nil else { return }
@@ -3197,7 +3434,13 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     func collectionView(_ collectionView: UICollectionView, contextMenuConfigurationForItemsAt indexPaths: [IndexPath],
                         point: CGPoint) -> UIContextMenuConfiguration? {
         // 선택 중에는 끌어서 여러 장 고르기가 우선
-        guard !selecting, !isPinching, let path = indexPaths.first, path.section < sections.count,
+        // 줄 모드에서는 셀이 없어 빈 목록으로 옴: 칸으로 되돌리고 그 자리의 사진으로
+        var found = indexPaths.first
+        if found == nil, gridLayout.strips, !selecting {
+            leaveStrips()
+            found = itemPath(at: point)
+        }
+        guard !selecting, !isPinching, let path = found, path.section < sections.count,
               path.item < sections[path.section].range.count else { return nil }
         let flat = flatIndex(path)
         let asset = list[flat]
@@ -3303,6 +3546,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     private func setSelecting(_ on: Bool) {
+        if on { leaveStrips() }
         guard selecting != on else { return }
         finishPinchNow()
         if !on {

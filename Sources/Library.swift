@@ -891,6 +891,8 @@ final class ThumbStore {
     /// 풀린 화소 표에 있는 아주 작은 그림 (읽거나 푸는 일 없이 바로)
     func instant(_ asset: PHAsset) -> UIImage? { ThumbTable.shared.image(name(asset)) }
 
+    func hasInstant(_ asset: PHAsset) -> Bool { ThumbTable.shared.has(name(asset)) }
+
     /// 이미 메모리에 풀어 둔 것 (바로)
     func cached(_ asset: PHAsset, side: Int) -> UIImage? {
         memory.object(forKey: memoryKey(name(asset), side))
