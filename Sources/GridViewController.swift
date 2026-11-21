@@ -411,10 +411,17 @@ final class PhotoGridLayout: UICollectionViewLayout {
     var strips = false {
         didSet { if strips != oldValue { invalidateLayout() } }
     }
-    private var showsStrips: Bool { strips && zoom == nil && columns > 1 }
+    /// 칸 크기를 바꾸는 중에도 줄로 그림 (촘촘한 배치는 칸이 수백~2천 개라 칸 셀을 만드는 데서 끊김)
+    var zoomStrips = false {
+        didSet { if zoomStrips != oldValue { invalidateLayout() } }
+    }
+    private var showsStrips: Bool { zoom != nil ? zoomStrips : (strips && columns > 1) }
+    /// 지금 그리는 배치의 칸 수
+    private var drawnColumns: Int { zoom?.columns ?? columns }
 
-    /// 줄 모드에서 묶음 section 의 row 번째 줄 자리 (그 줄 첫 칸 ~ 마지막 칸)
+    /// 줄 모드에서 묶음 section 의 row 번째 줄 자리 (그 줄 첫 칸 ~ 마지막 칸. 칸 크기를 바꾸는 중이어도 원래 크기)
     func stripFrame(section: Int, row: Int) -> CGRect? {
+        let columns = drawnColumns
         guard section < counts.count, row >= 0, row * columns < counts[section] else { return nil }
         let geometry = self.geometry(columns)
         let first = itemFrame(section: section, item: row * columns, geometry)
@@ -426,6 +433,7 @@ final class PhotoGridLayout: UICollectionViewLayout {
     /// 그 줄에 있는 칸들의 자리 (줄 안 좌표) — 칸 모드와 화소까지 같게 그리려고
     func stripTiles(section: Int, row: Int) -> [(item: Int, frame: CGRect)] {
         guard let strip = stripFrame(section: section, row: row) else { return [] }
+        let columns = drawnColumns
         let geometry = self.geometry(columns)
         let first = row * columns, end = min(counts[section], first + columns)
         return (first..<end).map { item in
@@ -723,6 +731,18 @@ final class PhotoGridLayout: UICollectionViewLayout {
             let attributes = headerAttributes(section: section, geometry, zoom: zoom)
             if attributes.frame.intersects(rect) { result.append(attributes) }
         }
+        if zoomStrips {
+            var last: (Int, Int)?
+            for path in items {
+                let row = path.item / geometry.columns
+                if let last, last == (path.section, row) { continue }
+                last = (path.section, row)
+                if let attributes = stripAttributes(section: path.section, row: row), attributes.frame.intersects(rect) {
+                    result.append(attributes)
+                }
+            }
+            return result
+        }
         for path in items {
             let attributes = itemAttributes(path, geometry, zoom: zoom)
             if attributes.frame.intersects(rect) { result.append(attributes) }
@@ -741,7 +761,14 @@ final class PhotoGridLayout: UICollectionViewLayout {
     }
 
     private func stripAttributes(section: Int, row: Int) -> UICollectionViewLayoutAttributes? {
-        guard let frame = stripFrame(section: section, row: row) else { return nil }
+        guard var frame = stripFrame(section: section, row: row) else { return nil }
+        if let zoom {
+            // 줄의 첫 칸과 마지막 칸의 바뀐 자리를 이어서
+            let geometry = self.geometry(zoom.columns)
+            let first = zoomedItemFrame(section: section, item: row * zoom.columns, geometry, zoom)
+            let last = zoomedItemFrame(section: section, item: min(counts[section], (row + 1) * zoom.columns) - 1, geometry, zoom)
+            frame = CGRect(x: first.minX, y: first.minY, width: last.maxX - first.minX, height: first.height)
+        }
         let attributes = UICollectionViewLayoutAttributes(forSupplementaryViewOfKind: PhotoGridLayout.stripKind,
                                                           with: IndexPath(item: row, section: section))
         attributes.frame = frame
@@ -2204,6 +2231,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     /// 위로(옛 사진 쪽) 스크롤하기 시작하면 붙여 둠 → 시스템이 탭 막대를 줄이며 옆에 붙임
     private func trackScrollForAccessory() {
+        if isPinching { return }
         guard usesNativeModeBar, moments == nil, nativeAccessory != nil, collectionView.isTracking || collectionView.isDecelerating else {
             lastOffsetForAccessory = collectionView?.contentOffset.y ?? 0
             return
@@ -2397,7 +2425,6 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             return flatIndex(path) < list.count
         }
         guard gestureRecognizer === pinchRecognizer else { return true }
-        leaveStrips()   // 칸 크기를 바꾸는 것은 칸 셀로
         // 선택 중에는 칸 수를 바꾸지 않음 (두 손가락으로 끌어 고르기·길게 누르기와 부딪히지 않게). 화면 전환 중에도
         return !selecting && !transitioning && !sections.isEmpty && collectionView != nil
     }
@@ -2493,6 +2520,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     private func beginPinch(_ gesture: UIPinchGestureRecognizer) {
+        #if DEBUG
+        hitchStart()
+        #endif
         finishPinchNow()
         guard let base = levels.firstIndex(of: columns), !sections.isEmpty else { return }
         collectionView.layoutIfNeeded()
@@ -2502,6 +2532,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         collectionView.setContentOffset(collectionView.contentOffset, animated: false)
         collectionView.panGestureRecognizer.isEnabled = false
         let fraction = frame.height > 0 ? min(1, max(0, (point.y - frame.minY) / frame.height)) : 0.5
+        pinchLaid = nil
+        stripCheckToken += 1
+        gridLayout.strips = false   // 핀치 중 줄로 그릴지는 applyPinch 가 정함 (zoomStrips)
+        stripMissing = false
         pinch = PinchState(base: base, startScale: max(0.01, gesture.scale), target: nil, progress: 0,
                            anchor: anchor, anchorFraction: fraction,
                            fingerY: point.y - collectionView.contentOffset.y, fingerX: point.x, shown: base)
@@ -2510,7 +2544,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     /// 손가락 아래의 사진 (사이 틈이나 머리글 위면 가장 가까운 사진)
     private func nearestItem(to point: CGPoint) -> IndexPath? {
-        if let path = collectionView.indexPathForItem(at: point), !isAddTile(path) { return path }
+        if let path = itemPath(at: point), !isAddTile(path) { return path }
         var best: (path: IndexPath, distance: CGFloat)?
         for path in collectionView.indexPathsForVisibleItems where !isAddTile(path) {
             guard let frame = gridLayout.layoutAttributesForItem(at: path)?.frame else { continue }
@@ -2524,9 +2558,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     private func updatePinch(_ gesture: UIPinchGestureRecognizer) {
         guard var state = pinch, settleLink == nil else { return }
-        let point = gesture.location(in: collectionView)
-        state.fingerY = point.y - collectionView.contentOffset.y
-        state.fingerX = point.x
+        // 격자에 변형이 걸려 있어서 화면 좌표로 받음
+        let touch = gesture.location(in: view)
+        let origin = gridFrame.origin
+        state.fingerY = touch.y - origin.y
+        state.fingerX = touch.x - origin.x + collectionView.contentOffset.x
         // 칸 한 변이 손가락 벌림에 그대로 비례하게: 기준 칸 수의 한 변 × (지금 벌림 ÷ 기준 벌림)
         var scale = gesture.scale / state.startScale
         while true {
@@ -2634,14 +2670,15 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     /// 그리는 배치를 바꿈: 바꾸기 바로 전 화면을 떠서 위에 얹고 짧게 사라지게 함 (순정처럼 0.2초 남짓, 손가락과 상관없이)
     private func switchShown(to index: Int, _ state: inout PinchState, duration: TimeInterval = 0.18) {
         removePinchFade()
-        let frame = collectionView.frame
+        let frame = gridFrame
         var top = frame.minY
         if let cover = gridLayout.coverHeight {
             top = max(top, frame.minY + cover - collectionView.contentOffset.y)
         }
         let rect = CGRect(x: frame.minX, y: top, width: frame.width, height: frame.maxY - top)
         let finger = CGPoint(x: frame.minX + state.fingerX - collectionView.contentOffset.x, y: frame.minY + state.fingerY)
-        let side = pinchSide(state)
+        // 뜬 그림은 변형 전 크기라, 지금 걸린 변형만큼 키워 놓아야 화면과 같음
+        let side = pinchSide(state) / max(0.01, collectionView.transform.a)
         state.shown = index
         // 이 화면에서 뜸 (바탕까지 함께라 그림이 불투명함). 아직 그려지지 않은 바뀐 배치가 아니라 지금 보이는 화면
         guard rect.width > 1, rect.height > 1,
@@ -2677,10 +2714,53 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         guard let state = pinch else { return }
         let shown = levels.indices.contains(state.shown) ? state.shown : state.base
         let columns = state.midColumns ?? levels[shown]
-        let scale = pinchSide(state) / max(1, gridLayout.side(columns: columns))
-        gridLayout.zoom = PhotoGridLayout.Zoom(columns: columns, scale: scale, anchorX: state.fingerX)
-        setPinchOffset(anchoredOffset(columns: columns, scale: scale, state))
+        let want = pinchSide(state) / max(1, gridLayout.side(columns: columns))
+        let origin = gridFrame.origin
+        let finger = CGPoint(x: origin.x + state.fingerX - collectionView.contentOffset.x, y: origin.y + state.fingerY)
+        // 칸 자리를 프레임마다 다시 잡으면(15·31칸은 수백~2천 칸) 손가락을 못 따라가 버벅임.
+        // 자리는 가끔만 잡고(조금 작게 잡아 둠), 그 사이는 격자 전체를 손가락 중심으로 키워서 보여 줌
+        let needsLayout = pinchLaid?.columns != columns || want < (pinchLaid?.scale ?? 0) || want > (pinchLaid?.scale ?? 0) * 1.7
+        if needsLayout {
+            // 칸이 적으면(크게 보임) 여유를 적게 둬서 덜 흐리게
+            let scale = want * (columns >= 9 ? 0.8 : 0.92)
+            let columnsChanged = pinchLaid?.columns != columns
+            collectionView.transform = .identity
+            // 한 줄 12칸부터는 줄로 (칸 셀을 수백 개 만드느라 끊기지 않게. 손을 떼면 칸으로 선명하게)
+            gridLayout.zoomStrips = isRoot && columns >= 12 && !Prefs.aspectGrid && !GridViewController.oldThumbPath
+            gridLayout.zoom = PhotoGridLayout.Zoom(columns: columns, scale: scale, anchorX: state.fingerX)
+            setPinchOffset(anchoredOffset(columns: columns, scale: scale, state))
+            pinchLaid = (columns, scale, finger)
+            if columnsChanged, gridLayout.zoomStrips {
+                // 같은 줄 번호라도 칸 수가 바뀌면 담기는 사진이 달라서 다시 그림
+                let kind = PhotoGridLayout.stripKind
+                for path in collectionView.indexPathsForVisibleSupplementaryElements(ofKind: kind) {
+                    if let strip = collectionView.supplementaryView(forElementKind: kind, at: path) as? StripView {
+                        configure(strip, section: path.section, row: path.item)
+                    }
+                }
+            }
+        }
+        if let laid = pinchLaid {
+            // 자리를 잡을 때의 손가락 자리(laid.finger)가 지금 손가락 자리로 오게, 그 점을 중심으로 want ÷ laid.scale 배
+            let t = want / laid.scale
+            let center = collectionView.center
+            collectionView.transform = CGAffineTransform(translationX: finger.x - center.x - t * (laid.finger.x - center.x),
+                                                         y: finger.y - center.y - t * (laid.finger.y - center.y))
+                .scaledBy(x: t, y: t)
+            // 칩은 사진과 함께 움직이되 크기는 그대로
+            let inverse = CGAffineTransform(scaleX: 1 / t, y: 1 / t)
+            for chip in boundaryChips.values { chip.transform = inverse }
+        }
         if let fade = pinchFade { placePinchFade(fade, state) }
+    }
+
+    /// 핀치 중 마지막으로 칸 자리를 잡은 배치 (칸 수, 배율, 그때 손가락의 화면 자리)
+    private var pinchLaid: (columns: Int, scale: CGFloat, finger: CGPoint)?
+
+    /// 격자의 변형 전 자리 (핀치 중에는 변형이 걸려 있어 frame 을 못 씀)
+    private var gridFrame: CGRect {
+        let size = collectionView.bounds.size, center = collectionView.center
+        return CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2, width: size.width, height: size.height)
     }
 
     private func setPinchOffset(_ y: CGFloat) {
@@ -2691,7 +2771,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     /// 사라지는 중인 전 화면을 손가락을 따라 (뜰 때의 손가락 자리를 중심으로, 그때보다 칸이 커진 만큼) 옮김.
     /// 자르는 판은 지금 앨범 표지 아래부터 (표지를 덮지 않게)
     private func placePinchFade(_ fade: PinchFade, _ state: PinchState) {
-        let frame = collectionView.frame
+        let frame = gridFrame
         var clipTop = frame.minY
         if let cover = gridLayout.coverHeight {
             clipTop = max(clipTop, frame.minY + cover - collectionView.contentOffset.y)
@@ -2772,13 +2852,23 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         settleLink?.invalidate()
         settleLink = nil
         settle = nil
+        #if DEBUG
+        hitchStop()
+        #endif
         // 녹는 중인 전 화면은 끝까지 녹게 둠 (순정: 손을 뗀 뒤에도 이어서 사라짐)
         guard let state = pinch else { return }
         pinch = nil
+        pinchLaid = nil
+        collectionView.transform = .identity
+        for chip in boundaryChips.values { chip.transform = .identity }
         let index = (toTarget ? state.target : nil) ?? state.base
         let newColumns = levels[index]
         let offset = anchoredOffset(columns: newColumns, scale: 1, state)
+        // 31칸으로 끝나면 바로 줄 모드로 (칸 2천 개를 만들지 않음. 표에 없는 사진이 있으면 뒤에 칸으로 되돌아감)
+        gridLayout.strips = newColumns == PhotoGridLayout.denseColumns && isRoot && moments == nil && !selecting
+            && !Prefs.aspectGrid && !GridViewController.oldThumbPath
         gridLayout.zoom = nil
+        gridLayout.zoomStrips = false
         gridLayout.columns = newColumns
         collectionView.contentOffset = CGPoint(x: collectionView.contentOffset.x, y: offset)
         collectionView.layoutIfNeeded()
@@ -3289,12 +3379,15 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             let index = base + tile.item
             return (tile.frame, index < list.count ? ThumbStore.shared.instant(list[index])?.cgImage : nil)
         }
-        if tiles.contains(where: { $0.image == nil }) {
+        if tiles.contains(where: { $0.image == nil }), gridLayout.zoom == nil {
             stripMissing = true
             if !collectionView.isDragging, !collectionView.isDecelerating { scheduleStripCheck(after: 0.45) }
         }
+        // 틈 있는 배치(핀치 중 12~14칸)는 틈이 바탕색
+        let gapped = !PhotoGridLayout.isCompact(gridLayout.zoom?.columns ?? columns)
+        let empty: UIColor = gapped ? .systemBackground : .secondarySystemBackground
         strip.draw(tiles: tiles, size: frame.size, scale: traitCollection.displayScale,
-                   empty: UIColor.secondarySystemBackground.resolvedColor(with: traitCollection).cgColor)
+                   empty: empty.resolvedColor(with: traitCollection).cgColor)
     }
 
     // MARK: 줄 모드 (31칸을 빠르게 넘기는 동안만)
