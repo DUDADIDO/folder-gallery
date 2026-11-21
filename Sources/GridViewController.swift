@@ -444,16 +444,6 @@ final class PhotoGridLayout: UICollectionViewLayout {
                      geometry, items: &items, headers: &headers)
             for path in items {
                 var frame = zoomedItemFrame(section: path.section, item: path.item, geometry, zoom)
-                // 줄 맨 앞 칸이면 왼쪽 빈 곳을 앞 차례 사진으로 이어 붙임
-                if zoom.ribbon, path.item % geometry.columns == 0, frame.minX > rect.minX + 0.5, frame.maxY > rect.minY, frame.minY < rect.maxY {
-                    let step = (geometry.side + geometry.spacing) * zoom.scale
-                    var extra = frame, item = path.item - 1
-                    while item >= 0, extra.minX > rect.minX, step > 1 {
-                        extra = extra.offsetBy(dx: -step, dy: 0)
-                        body(path.section, item, zoom.gap > 0 ? extra.insetBy(dx: zoom.gap / 2, dy: zoom.gap / 2) : extra)
-                        item -= 1
-                    }
-                }
                 guard frame.intersects(rect) else { continue }
                 if zoom.gap > 0 { frame = frame.insetBy(dx: zoom.gap / 2, dy: zoom.gap / 2) }
                 body(path.section, path.item, frame)
@@ -470,11 +460,12 @@ final class PhotoGridLayout: UICollectionViewLayout {
     /// 줄 모드에서 묶음 section 의 row 번째 줄 자리 (그 줄 첫 칸 ~ 마지막 칸. 칸 크기를 바꾸는 중이어도 원래 크기)
     func stripFrame(section: Int, row: Int) -> CGRect? {
         let columns = drawnColumns
-        guard section < counts.count, row >= 0, row * columns < counts[section] else { return nil }
+        guard section < counts.count, row >= 0, row * columns - pad(section, columns) < counts[section] else { return nil }
         let geometry = self.geometry(columns)
-        let first = itemFrame(section: section, item: row * columns, geometry)
+        let lead = pad(section, columns)
+        let first = itemFrame(section: section, item: max(0, row * columns - lead), geometry)
         // 마지막 줄이 덜 찼으면 사진이 있는 데까지만 (빈 데는 바탕 그대로)
-        let last = itemFrame(section: section, item: min(counts[section], (row + 1) * columns) - 1, geometry)
+        let last = itemFrame(section: section, item: min(counts[section], (row + 1) * columns - lead) - 1, geometry)
         return CGRect(x: geometry.x, y: first.minY, width: last.maxX - geometry.x, height: first.height)
     }
 
@@ -483,7 +474,8 @@ final class PhotoGridLayout: UICollectionViewLayout {
         guard let strip = stripFrame(section: section, row: row) else { return [] }
         let columns = drawnColumns
         let geometry = self.geometry(columns)
-        let first = row * columns, end = min(counts[section], first + columns)
+        let lead = pad(section, columns)
+        let first = max(0, row * columns - lead), end = min(counts[section], (row + 1) * columns - lead)
         return (first..<end).map { item in
             (item, itemFrame(section: section, item: item, geometry).offsetBy(dx: -strip.minX, dy: -strip.minY))
         }
@@ -505,6 +497,20 @@ final class PhotoGridLayout: UICollectionViewLayout {
     }
     /// 1칸에서 쓰는 사진 비율 (너비 ÷ 높이). 평평한 차례로 물음
     var aspect: (Int) -> CGFloat = { _ in 1 }
+
+    /// 맨 끝 줄이 꽉 차게 놓음 (첫 줄이 모자람). 순정 보관함: 최신 사진이 늘 오른쪽 아래
+    var alignsToEnd = false {
+        didSet { if alignsToEnd != oldValue { cache.removeAll(); invalidateLayout() } }
+    }
+    /// 그 묶음의 첫 줄 앞에 비워 두는 칸 수
+    private func pad(_ section: Int, _ columns: Int) -> Int {
+        guard alignsToEnd, columns > 1, section < counts.count else { return 0 }
+        return (columns - counts[section] % columns) % columns
+    }
+    /// 그 사진이 놓이는 열
+    func column(of path: IndexPath, columns: Int) -> Int {
+        (path.item + pad(path.section, columns)) % max(1, columns)
+    }
 
     private var counts: [Int] = []
     private var starts: [Int] = []
@@ -658,7 +664,8 @@ final class PhotoGridLayout: UICollectionViewLayout {
             return CGRect(x: geometry.x, y: geometry.itemTops[flat], width: geometry.width, height: geometry.itemHeights[flat])
         }
         let step = geometry.side + geometry.spacing
-        let row = item / geometry.columns, column = item % geometry.columns
+        let shifted = item + pad(section, geometry.columns)
+        let row = shifted / geometry.columns, column = shifted % geometry.columns
         // 칸 끝을 화소에 맞춤 (칸마다 1화소쯤 다를 수 있지만 사이 간격은 같고 오른쪽 끝까지 꽉 참)
         let minX = pixel(geometry.x + CGFloat(column) * step)
         let maxX = column == geometry.columns - 1 ? geometry.x + geometry.width
@@ -707,12 +714,13 @@ final class PhotoGridLayout: UICollectionViewLayout {
                     }
                 } else {
                     let top = geometry.tops[section] + geometry.header
-                    let rows = (count + geometry.columns - 1) / geometry.columns
+                    let lead = pad(section, geometry.columns)
+                    let rows = (count + lead + geometry.columns - 1) / geometry.columns
                     let firstRow = max(0, Int(floor((rect.minY - top) / step)))
                     let lastRow = min(rows - 1, Int(floor((rect.maxY - top) / step)))
                     if firstRow <= lastRow {
-                        let first = firstRow * geometry.columns
-                        let end = min(count, (lastRow + 1) * geometry.columns)
+                        let first = max(0, firstRow * geometry.columns - lead)
+                        let end = min(count, (lastRow + 1) * geometry.columns - lead)
                         if first < end {
                             for item in first..<end {
                                 items.append(IndexPath(item: item, section: section))
@@ -758,7 +766,7 @@ final class PhotoGridLayout: UICollectionViewLayout {
                 // 줄마다 하나 (items 는 줄 차례로 이어져 있음)
                 var last: (Int, Int)?
                 for path in items {
-                    let row = path.item / geometry.columns
+                    let row = (path.item + pad(path.section, geometry.columns)) / geometry.columns
                     if let last, last == (path.section, row) { continue }
                     last = (path.section, row)
                     if let attributes = stripAttributes(section: path.section, row: row) { result.append(attributes) }
@@ -785,7 +793,7 @@ final class PhotoGridLayout: UICollectionViewLayout {
         if zoomStrips {
             var last: (Int, Int)?
             for path in items {
-                let row = path.item / geometry.columns
+                let row = (path.item + pad(path.section, geometry.columns)) / geometry.columns
                 if let last, last == (path.section, row) { continue }
                 last = (path.section, row)
                 if let attributes = stripAttributes(section: path.section, row: row), attributes.frame.intersects(rect) {
@@ -817,8 +825,9 @@ final class PhotoGridLayout: UICollectionViewLayout {
         if let zoom {
             // 줄의 첫 칸과 마지막 칸의 바뀐 자리를 이어서
             let geometry = self.geometry(zoom.columns)
-            let first = zoomedItemFrame(section: section, item: row * zoom.columns, geometry, zoom)
-            let last = zoomedItemFrame(section: section, item: min(counts[section], (row + 1) * zoom.columns) - 1, geometry, zoom)
+            let lead = pad(section, zoom.columns)
+            let first = zoomedItemFrame(section: section, item: max(0, row * zoom.columns - lead), geometry, zoom)
+            let last = zoomedItemFrame(section: section, item: min(counts[section], (row + 1) * zoom.columns - lead) - 1, geometry, zoom)
             frame = CGRect(x: first.minX, y: first.minY, width: last.maxX - first.minX, height: first.height)
         }
         let attributes = UICollectionViewLayoutAttributes(forSupplementaryViewOfKind: PhotoGridLayout.stripKind,
@@ -1240,7 +1249,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 : yearStarts.map { (flat: $0.flat, year: $0.year, month: 0) }
             for start in starts where start.flat > 0 {
                 guard let path = indexPath(forFlat: start.flat) else { continue }
-                let column = path.item % columns
+                let column = gridLayout.column(of: path, columns: columns)
                 let rowFlat = column == 0 ? start.flat : min(list.count - 1, start.flat + columns - column)
                 guard let rowPath = indexPath(forFlat: rowFlat),
                       let frame = gridLayout.layoutAttributesForItem(at: rowPath)?.frame else { continue }
@@ -2681,7 +2690,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 // 순정: 많은 쪽 배치는 2.5배까지만 키워 씀 (alphaMaxAcceptableScale). 그보다 커야 하면 적은 쪽 배치를 줄여서 보여 줌.
                 // 다 가면(적은 쪽이 화면을 꽉 채움) 적은 쪽으로
                 let denseScale = pinchSide(state) / max(1, levelSide(dense))
-                if state.shown == sparse { shown = (denseScale > 2.42 || coverage >= 0.96) ? sparse : dense }
+                // 오갈 때 기준을 넉넉히 띄움 (천천히 움직이면 경계에서 왔다 갔다 하며 깜빡이지 않게)
+                if state.shown == sparse { shown = (denseScale > 2.15 || coverage >= 0.93) ? sparse : dense }
                 else { shown = (denseScale > 2.5 || coverage >= 0.985) ? sparse : dense }
             } else if state.shown == sparse {
                 // 적은 쪽 배치는 화면을 거의 다 덮을 때만 (덜 덮으면 양옆이 빔)
@@ -2845,23 +2855,21 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 layers.append((zoom, anchoredOffset(columns: zoom.columns, scale: zoom.scale, state), alpha, blur))
             }
             metalBlurCenter = CGPoint(x: state.fingerX - collectionView.contentOffset.x, y: state.fingerY)
+            // 순정 녹화(번호 사진, 맨 아래): 촘촘한 쪽 배치를 늘 밑에 깔고, 적은 쪽 배치를 그 위에 얹음.
+            // 적은 쪽이 화면보다 좁아지면 밑의 촘촘한 배치가 옆으로 보임. 바뀔 때는 위에 얹은 배치가 0.3초 동안 옅어지거나 진해짐 (흐림 없음)
             let shown = levels.indices.contains(state.shown) ? state.shown : state.base
-            if let fade = metalFade, fade.from != shown, levels.indices.contains(fade.from), levels[fade.from] > 1 {
+            var top: Float = 1
+            if let fade = metalFade {
                 let t = (CACurrentMediaTime() - fade.start) / 0.3
-                if t >= 1 {
-                    metalFade = nil
-                    layer(shown, 1, 0)
-                } else {
-                    let eased = Float(t * t * (3 - 2 * t))
-                    let blur = Float(sin(Double.pi * t)) * 5
-                    // 칸 수 많은 쪽을 아래에 (화면을 다 덮음), 적은 쪽을 위에
-                    let dense = levels[fade.from] > levels[shown] ? fade.from : shown
-                    let sparse = dense == shown ? fade.from : shown
-                    layer(dense, 1, blur)
-                    layer(sparse, sparse == shown ? eased : 1 - eased, blur)
-                }
+                if t >= 1 { metalFade = nil } else { top = Float(t * t * (3 - 2 * t)) }
+            }
+            if let target = state.target {
+                let dense = levels[target] > levels[state.base] ? target : state.base
+                let sparse = dense == target ? state.base : target
+                let sparseAlpha = shown == sparse ? top : 1 - top
+                if sparseAlpha < 0.999 || side < levelSide(sparse) - 0.5 { layer(dense, 1, 0) }
+                if sparseAlpha > 0.003 { layer(sparse, sparseAlpha, 0) }
             } else {
-                metalFade = nil
                 layer(shown, 1, 0)
             }
             metalLayers = layers
@@ -2894,8 +2902,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         if scale >= 1 {
             if newLeft > left { shift -= newLeft - left } else if newRight < right { shift += right - newRight }
         } else {
+            // 화면보다 좁아지면 오른쪽 끝에 붙임 (왼쪽은 밑에 깔린 촘촘한 배치가 보임)
             shift += right - newRight
-            zoom.ribbon = true
         }
         zoom.shiftX = shift
         return zoom
@@ -3168,6 +3176,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         list = new
         if folder.id == "all", isRoot { ThumbStore.shared.build(Library.shared.list(for: "all", newestFirst: false)) }
         buildSections()
+        gridLayout.alignsToEnd = isRoot && !newestFirst
         gridLayout.setSections(layoutCounts)
         collectionView.reloadData()
         if !Library.shared.canRead {
