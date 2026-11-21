@@ -2528,7 +2528,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         state.fingerY = point.y - collectionView.contentOffset.y
         state.fingerX = point.x
         // 칸 한 변이 손가락 벌림에 그대로 비례하게: 기준 칸 수의 한 변 × (지금 벌림 ÷ 기준 벌림)
-        let scale = gesture.scale / state.startScale
+        var scale = gesture.scale / state.startScale
         while true {
             let step = scale > 1 ? -1 : (scale < 1 ? 1 : 0)   // 벌리면 칸 수가 적은 쪽(크게)
             let target = state.base + step
@@ -2539,7 +2539,19 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             }
             let ratio = levelSide(target) / levelSide(state.base)
             let progress = abs(ratio - 1) > 0.001 ? (scale - 1) / (ratio - 1) : 0
-            // 순정처럼 한 번 오므리거나 벌리면 한 단계만 (크게 벌려도 31 → 1 로 건너뛰지 않음)
+            // 순정 녹화(깊게 오므리며 5번 멈춤): 한 줄 칸 수가 5 → 7.6 → 10.1 → 12.8 → 15.7 로 손가락 벌림에 그대로 비례하고
+            // 15칸을 지나서도 이어짐. 그래서 한 단계를 다 가면 그 칸 수를 새 기준으로 삼아 다음 단계로 이어감 (1칸은 따로)
+            let next = target + step
+            if progress >= 1, levels.indices.contains(next), levels[next] > 1, levels[target] > 1 {
+                state.startScale *= ratio
+                scale /= ratio
+                state.base = target
+                if state.shown != target || state.midColumns != nil {
+                    switchShown(to: target, &state, duration: 0.3)
+                    state.midColumns = nil
+                }
+                continue
+            }
             state.target = target
             state.progress = min(1, max(0, progress))
             break
