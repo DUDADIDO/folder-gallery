@@ -1069,6 +1069,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     /// 촘촘한 칸에서 해가 바뀌는 첫 사진마다 붙는 연도 칩 (순정 iOS 27)
     private var yearStarts: [(flat: Int, year: Int)] = []
+    /// 15칸은 달이 바뀌는 자리마다 (순정: "1980년 3월")
+    private var monthStarts: [(flat: Int, year: Int, month: Int)] = []
     private var yearStartsVersion = -1
     private var yearStartsLoading = false
     private var boundaryChips: [Int: UILabel] = [:]
@@ -1088,22 +1090,32 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             let version = list.version
             DispatchQueue.global(qos: .userInitiated).async {
                 var starts: [(Int, Int)] = []
-                var last = Int.min
+                var months: [(Int, Int, Int)] = []
+                var last = Int.min, lastMonth = Int.min
                 let calendar = Calendar.current
                 for (index, asset) in current.array().enumerated() {
                     guard let date = asset.creationDate else { continue }
-                    let year = calendar.component(.year, from: date)
+                    let parts = calendar.dateComponents([.year, .month], from: date)
+                    let year = parts.year ?? 0, month = parts.month ?? 0
                     if year != last { starts.append((index, year)); last = year }
+                    if year * 12 + month != lastMonth { months.append((index, year, month)); lastMonth = year * 12 + month }
                 }
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.yearStartsLoading = false
                     guard self.list.version == version else { return }
                     self.yearStarts = starts.map { (flat: $0.0, year: $0.1) }
+                    self.monthStarts = months.map { (flat: $0.0, year: $0.1, month: $0.2) }
+                    self.shownChipsKey = (-1, 0, 0)
                     self.yearStartsVersion = version
                     self.updateBoundaryChips()
                 }
             }
+            return
+        }
+        // 칸 크기를 바꾸는 중에는 숨김 (순정: 흐려졌다가 끝나면 다시 나옴. 바뀌는 중의 자리로 계산하면 엉뚱한 해가 뜸)
+        if gridLayout.zoom != nil || isPinching {
+            boundaryChips.values.forEach { $0.alpha = 0 }
             return
         }
         // 순정 iOS 27 (시뮬 캡처로 확인):
@@ -1115,16 +1127,23 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         if shownChipsKey.version != list.version || shownChipsKey.columns != columns || shownChipsKey.width != width {
             shownChipsKey = (list.version, columns, width)
             shownChips.removeAll()
+            boundaryChips.values.forEach { $0.removeFromSuperview() }
+            boundaryChips.removeAll()
             var lastY: CGFloat = 0
-            for start in yearStarts where start.flat > 0 {
+            // 31칸은 해마다, 15칸은 달마다
+            let byMonth = columns < PhotoGridLayout.denseColumns
+            let starts: [(flat: Int, year: Int, month: Int)] = byMonth ? monthStarts
+                : yearStarts.map { (flat: $0.flat, year: $0.year, month: 0) }
+            for start in starts where start.flat > 0 {
                 guard let path = indexPath(forFlat: start.flat) else { continue }
                 let column = path.item % columns
                 let rowFlat = column == 0 ? start.flat : min(list.count - 1, start.flat + columns - column)
                 guard let rowPath = indexPath(forFlat: rowFlat),
                       let frame = gridLayout.layoutAttributesForItem(at: rowPath)?.frame else { continue }
-                guard frame.minY - lastY >= 80 else { continue }
+                // 순정 캡처: 63pt 떨어진 것은 안 보이고 76pt 떨어진 것은 보임
+                guard frame.minY - lastY >= 70 else { continue }
                 lastY = frame.minY
-                shownChips.append((flat: start.flat, year: start.year, y: frame.minY - 4))
+                shownChips.append((flat: start.flat, year: start.year, month: start.month, y: frame.minY - 4))
             }
         }
         let visible = collectionView.bounds
@@ -1153,7 +1172,16 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 label.layer.cornerRadius = 10
                 label.layer.cornerCurve = .continuous
                 label.clipsToBounds = true
-                label.text = "\(entry.year)년"
+                if entry.month > 0 {
+                    // 순정: 해는 흐리게, 달은 굵게
+                    let text = NSMutableAttributedString(string: "\(entry.year)년 ", attributes: [
+                        .font: UIFont.systemFont(ofSize: 17, weight: .regular), .foregroundColor: UIColor.secondaryLabel])
+                    text.append(NSAttributedString(string: "\(entry.month)월", attributes: [
+                        .font: UIFont.systemFont(ofSize: 17, weight: .semibold), .foregroundColor: UIColor.label]))
+                    label.attributedText = text
+                } else {
+                    label.text = "\(entry.year)년"
+                }
                 label.sizeToFit()
                 label.layer.zPosition = 10
                 collectionView.addSubview(label)
@@ -1162,13 +1190,14 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             }()
             let frame = CGRect(x: collectionView.safeAreaInsets.left + 15, y: y, width: chip.bounds.width, height: height)
             if chip.frame != frame { chip.frame = frame }
+            if chip.alpha < 1 { UIView.animate(withDuration: 0.2) { chip.alpha = 1 } }
         }
         for (flat, chip) in boundaryChips where !keep.contains(flat) {
             chip.removeFromSuperview()
             boundaryChips[flat] = nil
         }
     }
-    private var shownChips: [(flat: Int, year: Int, y: CGFloat)] = []
+    private var shownChips: [(flat: Int, year: Int, month: Int, y: CGFloat)] = []
     private var shownChipsKey: (version: Int, columns: Int, width: CGFloat) = (-1, 0, 0)
 
     private func updateYearChip() {
@@ -1839,6 +1868,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     /// 맨 끝(최신 쪽)에 있으면 개수, 아니면 제목 밑에 보이는 사진의 날짜
     private func overlaySubtitle() -> String? {
         guard !list.isEmpty else { return nil }
+        // 순정: 촘촘한 칸(15·31칸)에서는 제목 밑 글자가 없고 연도 칩만
+        if folder.id == "all", PhotoGridLayout.isCompact(columns), moments == nil { return nil }
         let latestAtBottom = !newestFirst
         let offset = collectionView.contentOffset.y
         let inset = collectionView.adjustedContentInset
@@ -2026,6 +2057,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             : CGSize(width: max(40, view.bounds.width / CGFloat(columns)) * scale, height: max(40, view.bounds.width / CGFloat(columns)) * scale)
         warmDenseCache()
         DispatchQueue.main.async { [weak self] in self?.preheatDense(force: true) }
+        // 칸 수에 따라 제목 밑 글자가 있고 없음 (스크롤하지 않아도 바로)
+        if isRoot, collectionView != nil, isViewLoaded {
+            let text = overlaySubtitle()
+            if text != titleOverlay.subtitle { titleOverlay.subtitle = text }
+        }
         // 칸 수가 바뀌면 줄 모드는 풀고, 31칸이면 가만히 있을 때 줄로
         if collectionView != nil, columns != PhotoGridLayout.denseColumns { leaveStrips() }
         scheduleStripCheck(after: 0.6)
@@ -2492,7 +2528,19 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         }
         // 그리는 배치: 가는 칸 수로는 0.3 을 넘으면, 기준으로는 0.2 밑으로 내려가면 바꿈 (그 사이에서 깜빡이지 않게)
         var shown = state.shown
-        if let target = state.target {
+        if let target = state.target, levels[target] > 1, levels[state.base] > 1 {
+            // 순정 녹화: 늘 칸 수가 많은 쪽 배치를 키워서 그림 → 화면 옆이 비는 일이 없음.
+            // 오므릴 때는 움직이자마자 촘촘한 쪽으로, 벌릴 때는 다 벌어질 때까지 촘촘한 쪽 그대로
+            let denser = levels[target] > levels[state.base] ? target : state.base
+            if denser == target {
+                if state.shown == target { if state.progress < 0.02 { shown = state.base } }
+                else if state.progress > 0.06 { shown = target }
+            } else {
+                if state.shown == target { if state.progress < 0.9 { shown = state.base } }
+                else if state.progress > 0.97 { shown = target }
+                else { shown = state.base }
+            }
+        } else if let target = state.target {
             if state.shown == target {
                 if state.progress < 0.2 { shown = state.base }
             } else if state.shown == state.base {
@@ -3095,6 +3143,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 }
             }
             return
+        }
+        // 큰 칸: 그림이 아직 없으면 표의 작은 그림을 먼저 (칸 수를 바꾼 순간 빈 칸이 번쩍이지 않게. 선명한 것이 곧 덮음)
+        if cell.imageView.image == nil, !cell.aspectFit, columns > 1, let small = ThumbStore.shared.instant(asset) {
+            cell.imageView.image = small
         }
         requestFromPhotos(into: cell, asset: asset)
     }
