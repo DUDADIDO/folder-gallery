@@ -428,11 +428,12 @@ final class PhotoGridLayout: UICollectionViewLayout {
     var onPrepare: (() -> Void)?
 
     /// rect(격자 좌표)에 걸치는 사진마다 지금 자리를 알려 줌 (칸 크기를 바꾸는 중이면 그 자리)
-    func forEachTile(in rect: CGRect, _ body: (_ section: Int, _ item: Int, _ frame: CGRect) -> Void) {
+    func forEachTile(in rect: CGRect, as other: Zoom? = nil, _ body: (_ section: Int, _ item: Int, _ frame: CGRect) -> Void) {
         guard !counts.isEmpty else { return }
         var items: [IndexPath] = []
         var headers: [Int] = []
-        if let zoom {
+        // other: 지금 배치와 상관없이 그 칸 수·배율로 그렸을 때의 자리 (핀치 중 두 배치를 겹쳐 그릴 때)
+        if let zoom = other ?? self.zoom {
             let geometry = self.geometry(zoom.columns)
             let top = unzoomedY(rect.minY, geometry, zoom.scale), bottom = unzoomedY(rect.maxY, geometry, zoom.scale)
             elements(in: CGRect(x: geometry.x, y: top, width: max(1, geometry.width), height: max(1, bottom - top)),
@@ -2694,6 +2695,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     /// 그리는 배치를 바꿈: 바꾸기 바로 전 화면을 떠서 위에 얹고 짧게 사라지게 함 (순정처럼 0.2초 남짓, 손가락과 상관없이)
     private func switchShown(to index: Int, _ state: inout PinchState, duration: TimeInterval = 0.18) {
         removePinchFade()
+        // Metal 로 두 배치를 직접 섞는 중이면 화면을 떠서 겹칠 필요가 없음
+        if metalView != nil, isRoot, !Prefs.aspectGrid, levels[state.base] > 1, state.target.map({ levels[$0] > 1 }) ?? true {
+            state.shown = index
+            return
+        }
         let frame = gridFrame
         var top = frame.minY
         if let cover = gridLayout.coverHeight {
@@ -2745,9 +2751,14 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // 칸 자리를 프레임마다 다시 잡으면(15·31칸은 수백~2천 칸) 손가락을 못 따라가 버벅임.
         // 자리는 가끔만 잡고(조금 작게 잡아 둠), 그 사이는 격자 전체를 손가락 중심으로 키워서 보여 줌
         // Metal 로 그리면 촘촘한 배치(15·31칸)는 얼마나 키우든 Metal 로, 프레임마다 정확한 크기로 (뷰가 없어서 쌈)
-        let exact = metalView != nil && isRoot && PhotoGridLayout.isCompact(columns) && !Prefs.aspectGrid
+        // Metal 핀치: 1칸이 끼지 않는 단계 사이에서는 칸 셀을 아예 안 쓰고 두 배치를 Metal 로 겹쳐 그림 (순정 방식)
+        let metalPinch = metalView != nil && isRoot && !Prefs.aspectGrid && levels[state.base] > 1
+            && (state.target.map { levels[$0] > 1 } ?? true)
+        let exact = metalPinch || (metalView != nil && isRoot && PhotoGridLayout.isCompact(columns) && !Prefs.aspectGrid)
         let wantsStrips = exact || (isRoot && CGFloat(columns) / want >= 12 && PhotoGridLayout.isCompact(columns)
             && !Prefs.aspectGrid && !GridViewController.oldThumbPath)
+        metalRefreshHeld = metalPinch
+        defer { metalRefreshHeld = false }
         let needsLayout = exact || pinchLaid?.columns != columns || want < (pinchLaid?.scale ?? 0) || want > (pinchLaid?.scale ?? 0) * 1.7
             || wantsStrips != gridLayout.zoomStrips
         if needsLayout {
@@ -2787,6 +2798,36 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             // 칩은 사진과 함께 움직이되 크기는 그대로
             let inverse = CGAffineTransform(scaleX: 1 / t, y: 1 / t)
             for chip in boundaryChips.values { chip.transform = inverse }
+        }
+        if metalPinch {
+            // 아래: 칸 수가 많은 쪽 배치를 키운 것 (화면을 늘 덮음). 위: 적은 쪽 배치, 화면을 덮어 갈수록 진해짐
+            var layers: [(zoom: PhotoGridLayout.Zoom, offset: CGFloat, alpha: Float)] = []
+            let side = pinchSide(state)
+            func layer(_ index: Int, _ alpha: Float) {
+                let count = levels[index]
+                let scale = side / max(1, levelSide(index))
+                var gap: CGFloat = 0
+                if PhotoGridLayout.isCompact(count) { gap = min(2, max(0, (scale - 1) * 1.5)) }
+                let zoom = PhotoGridLayout.Zoom(columns: count, scale: scale, anchorX: state.fingerX, gap: gap)
+                layers.append((zoom, anchoredOffset(columns: count, scale: scale, state), alpha))
+            }
+            if let target = state.target {
+                let dense = levels[target] > levels[state.base] ? target : state.base
+                let sparse = dense == target ? state.base : target
+                let coverage = side / max(1, levelSide(sparse))
+                // 적은 쪽이 화면의 55% 를 덮을 때부터 보이기 시작해 다 덮으면 불투명 (부드럽게)
+                let x = min(1, max(0, (coverage - 0.55) / 0.42))
+                let alpha = Float(x * x * (3 - 2 * x))
+                if alpha < 0.999 { layer(dense, 1) }
+                if alpha > 0.003 { layer(sparse, alpha) }
+            } else {
+                layer(state.base, 1)
+            }
+            metalLayers = layers
+            metalRefreshHeld = false
+            refreshMetal()
+        } else if !metalLayers.isEmpty {
+            metalLayers = []
         }
         if let fade = pinchFade { placePinchFade(fade, state) }
     }
@@ -2902,6 +2943,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         guard let state = pinch else { return }
         pinch = nil
         pinchLaid = nil
+        metalLayers = []
         collectionView.transform = .identity
         metalView?.transform = .identity
         for chip in boundaryChips.values { chip.transform = .identity }
@@ -3445,9 +3487,12 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private var metalLogged = -1
     #endif
 
+    /// 핀치 중 Metal 로 겹쳐 그릴 배치들 (아래부터). 비어 있으면 지금 배치 하나
+    private var metalLayers: [(zoom: PhotoGridLayout.Zoom, offset: CGFloat, alpha: Float)] = []
+
     /// 칸 셀 없이 그리는 중이면 보이는 칸들을 Metal 뷰에 넘김 (스크롤·배치가 바뀔 때마다)
     private func refreshMetal() {
-        guard let metal = metalView, collectionView != nil else { return }
+        guard let metal = metalView, collectionView != nil, !metalRefreshHeld else { return }
         let active = gridLayout.tilesHidden && moments == nil && !list.isEmpty
         if metal.isHidden == active { metal.isHidden = !active }
         guard active else { return }
@@ -3462,12 +3507,12 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             metalSlotsVersion = list.version
         }
         let bounds = collectionView.bounds
-        var tiles: [(frame: CGRect, slot: Int32)] = []
+        var tiles: [GridMetalView.Tile] = []
         tiles.reserveCapacity(2400)
         var indexes: [Int] = []
         indexes.reserveCapacity(2400)
         var missing = false
-        gridLayout.forEachTile(in: bounds) { section, item, frame in
+        func add(_ section: Int, _ item: Int, _ frame: CGRect, _ alpha: Float, _ layer: Int) {
             guard section < sections.count else { return }
             let index = sections[section].range.lowerBound + item
             guard index < metalSlots.count else { return }
@@ -3477,44 +3522,95 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 slot = ThumbStore.shared.instantSlot(list[index]).map { Int32($0) } ?? -1
                 if slot >= 0 { metalSlots[index] = slot } else { missing = true }
             }
-            tiles.append((frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY), slot))
+            tiles.append(GridMetalView.Tile(frame: frame, slot: slot, alpha: alpha, layer: layer))
             indexes.append(index)
+        }
+        if pinch != nil, !metalLayers.isEmpty {
+            for (layer, entry) in metalLayers.enumerated() {
+                let rect = CGRect(x: bounds.minX, y: entry.offset, width: bounds.width, height: bounds.height)
+                gridLayout.forEachTile(in: rect, as: entry.zoom) { section, item, frame in
+                    add(section, item, frame.offsetBy(dx: -rect.minX, dy: -rect.minY), entry.alpha, layer)
+                }
+            }
+        } else {
+            gridLayout.forEachTile(in: bounds) { section, item, frame in
+                add(section, item, frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY), 1, 0)
+            }
         }
         if missing, gridLayout.zoom == nil {
             stripMissing = true
             if !collectionView.isDragging, !collectionView.isDecelerating { scheduleStripCheck(after: 0.45) }
         }
-        #if DEBUG
-        if metalLogged != tiles.count { metalLogged = tiles.count; NSLog("GALDBG metal tiles %d missing %d frame %@ hidden %d", tiles.count, missing ? 1 : 0, NSCoder.string(for: metal.frame), metal.isHidden ? 1 : 0) }
-        #endif
         let wanted = metal.show(tiles, background: UIColor.systemBackground.resolvedColor(with: traitCollection),
                                 empty: UIColor.secondarySystemBackground.resolvedColor(with: traitCollection))
-        // 큰 칸에 필요한 고화질 그림을 디스크 썸네일에서 풀어 올림 (한꺼번에 너무 많이 걸지 않음)
-        guard !wanted.isEmpty, metalHiPending.count < 300 else { return }
+        guard !(wanted.hi.isEmpty && wanted.big.isEmpty) else { return }
         var indexOf: [Int32: Int] = [:]
         for (position, tile) in tiles.enumerated() where tile.slot >= 0 { indexOf[tile.slot] = indexes[position] }
         let version = list.version
-        for slot in wanted where !metalHiPending.contains(slot) {
+        func arrived(_ slot: Int32, _ data: Data?, _ side: Int) {
+            guard let data, list.version == version else { return }
+            metalView?.put(Int(slot), data, side: side)
+            // 여러 장이 한꺼번에 와도 한 번만 다시 그림
+            if !metalRedrawQueued {
+                metalRedrawQueued = true
+                DispatchQueue.main.async { [weak self] in
+                    self?.metalRedrawQueued = false
+                    self?.refreshMetal()
+                }
+            }
+        }
+        // 80화소: 디스크 썸네일에서 풀어 올림 (한꺼번에 너무 많이 걸지 않음)
+        for slot in wanted.hi where !metalHiPending.contains(slot) {
             guard metalHiPending.count < 600, let index = indexOf[slot], index < list.count else { continue }
             metalHiPending.insert(slot)
             ThumbStore.shared.pixels(list[index], side: GridMetalView.hiTile) { [weak self] data in
-                guard let self else { return }
-                self.metalHiPending.remove(slot)
-                guard let data, self.list.version == version else { return }
-                self.metalView?.putHi(Int(slot), data)
-                // 여러 장이 한꺼번에 와도 한 번만 다시 그림
-                if !self.metalRedrawQueued {
-                    self.metalRedrawQueued = true
-                    DispatchQueue.main.async { [weak self] in
-                        self?.metalRedrawQueued = false
-                        self?.refreshMetal()
+                self?.metalHiPending.remove(slot)
+                arrived(slot, data, GridMetalView.hiTile)
+            }
+        }
+        // 240화소: 사진 앱에 요청 (3·5칸 배치를 그릴 때)
+        for slot in wanted.big where !metalBigPending.contains(slot) {
+            guard metalBigPending.count < 80, let index = indexOf[slot], index < list.count else { continue }
+            metalBigPending.insert(slot)
+            let side = GridMetalView.bigTile
+            Thumbs.manager.requestImage(for: list[index], targetSize: CGSize(width: side, height: side), contentMode: .aspectFill,
+                                        options: GridViewController.metalBigOptions) { [weak self] image, _ in
+                guard let cg = image?.cgImage else {
+                    DispatchQueue.main.async { self?.metalBigPending.remove(slot) }
+                    return
+                }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    var data: Data?
+                    if let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+                                               space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                                               bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                       let bytes = context.data {
+                        let width = CGFloat(cg.width), height = CGFloat(cg.height)
+                        let scale = max(CGFloat(side) / width, CGFloat(side) / height)
+                        context.draw(cg, in: CGRect(x: (CGFloat(side) - width * scale) / 2, y: (CGFloat(side) - height * scale) / 2,
+                                                    width: width * scale, height: height * scale))
+                        data = Data(bytes: bytes, count: side * side * 4)
+                    }
+                    DispatchQueue.main.async {
+                        self?.metalBigPending.remove(slot)
+                        arrived(slot, data, side)
                     }
                 }
             }
         }
     }
+    /// 핀치 한 프레임 안에서 배치·스크롤이 바뀔 때마다 그리지 않고 끝에 한 번만
+    private var metalRefreshHeld = false
     private var metalHiPending = Set<Int32>()
+    private var metalBigPending = Set<Int32>()
     private var metalRedrawQueued = false
+    private static let metalBigOptions: PHImageRequestOptions = {
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .highQualityFormat   // 한 번만 옴
+        options.resizeMode = .fast
+        options.isNetworkAccessAllowed = false
+        return options
+    }()
 
     // MARK: 줄 모드 (31칸을 빠르게 넘기는 동안만)
 

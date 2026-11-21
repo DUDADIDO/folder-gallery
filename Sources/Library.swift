@@ -1246,16 +1246,75 @@ final class ThumbTable {
 
 
 /// 사진 칸을 뷰 없이 Metal 로 직접 그림 (순정 사진 앱처럼). 칸이 수천 개여도 뷰를 만들고 자리 잡는 일이 없음.
-/// 썸네일은 ThumbTable 의 40화소 그림을 큰 텍스처 한 장(쪽마다 100×100칸)에 모아 둠
+/// 그림은 세 층: 40화소(ThumbTable 전체, 쪽마다 1만 장) · 80화소(2500장) · 240화소(256장). 뒤 둘은 오래 안 쓴 것부터 비움.
+/// 칸마다 투명도가 있어서 두 배치를 겹쳐 섞을 수 있음 (핀치로 칸 수를 바꿀 때)
 final class GridMetalView: MTKView, MTKViewDelegate {
+    struct Tile {
+        var frame: CGRect       // 이 뷰의 pt
+        var slot: Int32         // ThumbTable 칸 번호 (없으면 음수 → 빈 칸 색)
+        var alpha: Float = 1
+        var layer: Int = 0      // 작은 것부터 그림 (위에 겹침)
+    }
+
     private struct Instance {
         var rect: SIMD4<Float>    // 화소: x, y, 너비, 높이
         var uv: SIMD4<Float>      // 텍스처 좌표: u0, v0, u1, v1
-        var color: SIMD4<Float>   // a 가 1 이면 이 색으로 칠함 (그림 없는 칸)
+        var color: SIMD4<Float>   // a < 2: 그림 (a = 투명도) / a >= 2: 이 색으로 칠함 (a - 2 = 투명도)
+    }
+
+    /// 크기가 정해진 그림을 정해진 장수만큼 들고 있는 텍스처 한 장
+    private final class Tier {
+        let tile: Int, perRow: Int, capacity: Int
+        var texture: MTLTexture?
+        var placeOf: [Int: Int] = [:]
+        var owner: [Int] = []
+        var used: [Int] = []
+        init(tile: Int) {
+            self.tile = tile
+            perRow = GridMetalView.pageSide / tile
+            capacity = perRow * perRow
+        }
+
+        func uv(_ place: Int) -> SIMD4<Float> {
+            let step = 1 / Float(GridMetalView.pageSide), side = Float(tile)
+            let x = Float(place % perRow) * side, y = Float(place / perRow) * side
+            return SIMD4((x + 0.5) * step, (y + 0.5) * step, (x + side - 0.5) * step, (y + side - 0.5) * step)
+        }
+
+        func put(_ key: Int, _ data: Data, device: MTLDevice, now: Int) {
+            guard data.count == tile * tile * 4 else { return }
+            if texture == nil {
+                let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: GridMetalView.pageSide,
+                                                                          height: GridMetalView.pageSide, mipmapped: false)
+                descriptor.usage = .shaderRead
+                texture = device.makeTexture(descriptor: descriptor)
+            }
+            guard let texture else { return }
+            var place = placeOf[key]
+            if place == nil {
+                if owner.count < capacity {
+                    place = owner.count
+                    owner.append(key)
+                    used.append(now)
+                } else if let oldest = used.indices.min(by: { used[$0] < used[$1] }), used[oldest] < now {
+                    placeOf[owner[oldest]] = nil
+                    owner[oldest] = key
+                    used[oldest] = now
+                    place = oldest
+                }
+            }
+            guard let place else { return }
+            placeOf[key] = place
+            let region = MTLRegionMake2D(place % perRow * tile, place / perRow * tile, tile, tile)
+            data.withUnsafeBytes { texture.replace(region: region, mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: tile * 4) }
+        }
     }
 
     private static let tile = ThumbTable.side, perRow = 100
-    private static let pageSide = tile * perRow, perPage = perRow * perRow
+    fileprivate static let pageSide = tile * perRow
+    private static let perPage = perRow * perRow
+    static let hiTile = 80, bigTile = 240
+    private static let hiPage = 1000, bigPage = 1001
 
     private var queue: MTLCommandQueue?
     private var pipeline: MTLRenderPipelineState?
@@ -1264,46 +1323,9 @@ final class GridMetalView: MTKView, MTKViewDelegate {
     private var uploaded: [Bool] = []
     private var buffer: MTLBuffer?
     private var ranges: [(page: Int, start: Int, count: Int)] = []
-    private var emptyColor = SIMD4<Float>(0.95, 0.95, 0.97, 1)
-
-    // 고화질 층: 80화소 그림 2500장까지 (15칸의 한 칸이 79화소). 쓴 지 오래된 것부터 자리를 내줌
-    static let hiTile = 80
-    private static let hiPerRow = pageSide / hiTile, hiCapacity = hiPerRow * hiPerRow, hiPage = 1000
-    private var hiTexture: MTLTexture?
-    private var hiSlotOf: [Int: Int] = [:]      // ThumbTable 칸 번호 → 고화질 자리
-    private var hiOwner: [Int] = []             // 자리 → 칸 번호
-    private var hiUsed: [Int] = []              // 자리 → 마지막으로 그린 차례
+    private let hi = Tier(tile: GridMetalView.hiTile)
+    private let big = Tier(tile: GridMetalView.bigTile)
     private var drawCount = 0
-
-    /// 고화질 그림을 올림 (key: ThumbTable 칸 번호)
-    func putHi(_ key: Int, _ data: Data) {
-        guard let device, data.count == GridMetalView.hiTile * GridMetalView.hiTile * 4 else { return }
-        if hiTexture == nil {
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: GridMetalView.pageSide,
-                                                                      height: GridMetalView.pageSide, mipmapped: false)
-            descriptor.usage = .shaderRead
-            hiTexture = device.makeTexture(descriptor: descriptor)
-        }
-        guard let hiTexture else { return }
-        var place = hiSlotOf[key]
-        if place == nil {
-            if hiOwner.count < GridMetalView.hiCapacity {
-                place = hiOwner.count
-                hiOwner.append(key)
-                hiUsed.append(drawCount)
-            } else if let oldest = hiUsed.indices.min(by: { hiUsed[$0] < hiUsed[$1] }), hiUsed[oldest] < drawCount {
-                hiSlotOf[hiOwner[oldest]] = nil
-                hiOwner[oldest] = key
-                hiUsed[oldest] = drawCount
-                place = oldest
-            }
-        }
-        guard let place else { return }
-        hiSlotOf[key] = place
-        let side = GridMetalView.hiTile
-        let region = MTLRegionMake2D(place % GridMetalView.hiPerRow * side, place / GridMetalView.hiPerRow * side, side, side)
-        data.withUnsafeBytes { hiTexture.replace(region: region, mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: side * 4) }
-    }
 
     static func make() -> GridMetalView? {
         guard let device = MTLCreateSystemDefaultDevice() else { return nil }
@@ -1331,8 +1353,8 @@ final class GridMetalView: MTKView, MTKViewDelegate {
             return o;
         }
         fragment float4 fs(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) {
-            if (in.color.a > 0.5) return float4(in.color.rgb, 1);
-            return float4(tex.sample(s, in.uv).rgb, 1);
+            if (in.color.a >= 2) return float4(in.color.rgb, in.color.a - 2);
+            return float4(tex.sample(s, in.uv).rgb, in.color.a);
         }
         """
         guard let library = try? device.makeLibrary(source: source, options: nil),
@@ -1340,7 +1362,13 @@ final class GridMetalView: MTKView, MTKViewDelegate {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "vs")
         descriptor.fragmentFunction = library.makeFunction(name: "fs")
-        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+        let color = descriptor.colorAttachments[0]!
+        color.pixelFormat = .bgra8Unorm
+        color.isBlendingEnabled = true
+        color.sourceRGBBlendFactor = .sourceAlpha
+        color.destinationRGBBlendFactor = .oneMinusSourceAlpha
+        color.sourceAlphaBlendFactor = .one
+        color.destinationAlphaBlendFactor = .one
         guard let pipeline = try? device.makeRenderPipelineState(descriptor: descriptor) else { return false }
         let samplerDescriptor = MTLSamplerDescriptor()
         samplerDescriptor.minFilter = .linear
@@ -1367,7 +1395,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
         return true
     }
 
-    /// 그 칸의 그림을 텍스처에 올려 둠 (이미 올렸으면 아무 일 없음). 올릴 수 없으면 false
+    /// 그 칸의 40화소 그림을 텍스처에 올려 둠 (이미 올렸으면 아무 일 없음). 올릴 수 없으면 false
     private func upload(_ slot: Int) -> Bool {
         if slot < uploaded.count, uploaded[slot] { return true }
         guard let device, let pixels = ThumbTable.shared.pixels(slot: slot) else { return false }
@@ -1387,66 +1415,87 @@ final class GridMetalView: MTKView, MTKViewDelegate {
         return true
     }
 
-    /// 이번에 그릴 칸들 (자리: 이 뷰의 pt, slot: ThumbTable 칸 번호. 없으면 음수 → 빈 칸 색)
-    /// 돌려주는 값: 칸이 커서 고화질 그림이 필요한데 아직 없는 칸 번호들
+    /// 고화질 그림을 올림 (key: ThumbTable 칸 번호, side: 80 또는 240)
+    func put(_ key: Int, _ data: Data, side: Int) {
+        guard let device else { return }
+        (side == GridMetalView.bigTile ? big : hi).put(key, data, device: device, now: drawCount)
+    }
+
+    /// 이번에 그릴 칸들. 돌려주는 값: 칸이 커서 더 큰 그림이 필요한데 아직 없는 칸 번호들 (80화소용, 240화소용)
     @discardableResult
-    func show(_ tiles: [(frame: CGRect, slot: Int32)], background: UIColor, empty: UIColor) -> [Int32] {
-        guard let device else { return [] }
+    func show(_ tiles: [Tile], background: UIColor, empty: UIColor) -> (hi: [Int32], big: [Int32]) {
+        guard let device else { return ([], []) }
         drawCount += 1
-        var wanted: [Int32] = []
+        var wantHi: [Int32] = [], wantBig: [Int32] = []
         var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
         background.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
         clearColor = MTLClearColor(red: Double(red), green: Double(green), blue: Double(blue), alpha: 1)
         empty.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
-        emptyColor = SIMD4(Float(red), Float(green), Float(blue), 1)
+        let emptyColor = SIMD3(Float(red), Float(green), Float(blue))
         let scale = Float(contentScaleFactor)
         let step = 1 / Float(GridMetalView.pageSide), side = Float(GridMetalView.tile)
-        // 쪽마다 모아서 (쪽 -1 = 그림 없는 칸)
-        var groups: [Int: [Instance]] = [:]
-        for tile in tiles {
+        // 층마다, 그 안에서는 텍스처마다 모음 (쪽 -1 = 그림 없는 칸)
+        var groups: [Int: [Int: [Instance]]] = [:]
+        for tile in tiles where tile.alpha > 0.003 {
             let rect = SIMD4(Float(tile.frame.minX) * scale, Float(tile.frame.minY) * scale,
                              Float(tile.frame.width) * scale, Float(tile.frame.height) * scale)
             let slot = Int(tile.slot)
-            // 한 칸이 44화소보다 크면 고화질 그림으로 (없으면 일단 작은 그림을 늘려 그리고 요청)
-            if slot >= 0, rect.z > 44 {
-                if let place = hiSlotOf[slot] {
-                    hiUsed[place] = drawCount
-                    let hiSide = Float(GridMetalView.hiTile)
-                    let x = Float(place % GridMetalView.hiPerRow) * hiSide, y = Float(place / GridMetalView.hiPerRow) * hiSide
-                    let uv = SIMD4((x + 0.5) * step, (y + 0.5) * step, (x + hiSide - 0.5) * step, (y + hiSide - 0.5) * step)
-                    groups[GridMetalView.hiPage, default: []].append(Instance(rect: rect, uv: uv, color: .zero))
-                    continue
+            let color = SIMD4<Float>(0, 0, 0, min(1, tile.alpha))
+            var placed = false
+            if slot >= 0 {
+                // 한 칸이 클수록 큰 그림. 없으면 한 단계 작은 그림을 늘려 그리고 요청함
+                if rect.z > 120 {
+                    if let place = big.placeOf[slot] {
+                        big.used[place] = drawCount
+                        groups[tile.layer, default: [:]][GridMetalView.bigPage, default: []].append(Instance(rect: rect, uv: big.uv(place), color: color))
+                        placed = true
+                    } else {
+                        wantBig.append(tile.slot)
+                    }
                 }
-                wanted.append(tile.slot)
+                if !placed, rect.z > 44 {
+                    if let place = hi.placeOf[slot] {
+                        hi.used[place] = drawCount
+                        groups[tile.layer, default: [:]][GridMetalView.hiPage, default: []].append(Instance(rect: rect, uv: hi.uv(place), color: color))
+                        placed = true
+                    } else {
+                        wantHi.append(tile.slot)
+                    }
+                }
+                if !placed, upload(slot) {
+                    let index = slot % GridMetalView.perPage
+                    let x = Float(index % GridMetalView.perRow) * side, y = Float(index / GridMetalView.perRow) * side
+                    // 옆 칸 그림이 번지지 않게 반 화소 안쪽
+                    let uv = SIMD4((x + 0.5) * step, (y + 0.5) * step, (x + side - 0.5) * step, (y + side - 0.5) * step)
+                    groups[tile.layer, default: [:]][slot / GridMetalView.perPage, default: []].append(Instance(rect: rect, uv: uv, color: color))
+                    placed = true
+                }
             }
-            if slot >= 0, upload(slot) {
-                let index = slot % GridMetalView.perPage
-                let x = Float(index % GridMetalView.perRow) * side, y = Float(index / GridMetalView.perRow) * side
-                // 옆 칸 그림이 번지지 않게 반 화소 안쪽
-                let uv = SIMD4((x + 0.5) * step, (y + 0.5) * step, (x + side - 0.5) * step, (y + side - 0.5) * step)
-                groups[slot / GridMetalView.perPage, default: []].append(Instance(rect: rect, uv: uv, color: .zero))
-            } else {
-                groups[-1, default: []].append(Instance(rect: rect, uv: .zero, color: emptyColor))
+            if !placed {
+                groups[tile.layer, default: [:]][-1, default: []].append(
+                    Instance(rect: rect, uv: .zero, color: SIMD4(emptyColor, 2 + min(1, tile.alpha))))
             }
         }
         var all: [Instance] = []
         all.reserveCapacity(tiles.count)
         ranges.removeAll()
-        for (page, list) in groups {
-            ranges.append((page, all.count, list.count))
-            all.append(contentsOf: list)
+        for layer in groups.keys.sorted() {
+            for (page, list) in groups[layer]! {
+                ranges.append((page, all.count, list.count))
+                all.append(contentsOf: list)
+            }
         }
         let bytes = max(1, all.count) * MemoryLayout<Instance>.stride
         if buffer == nil || buffer!.length < bytes {
             buffer = device.makeBuffer(length: bytes * 2, options: .storageModeShared)
         }
         if !all.isEmpty { all.withUnsafeBytes { buffer?.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) } }
-        // 바로 그림 (스크롤·핀치와 같은 프레임에 나오게. setNeedsDisplay 로는 배경 뷰일 때 그려지지 않았음)
+        // 바로 그림 (스크롤·핀치와 같은 프레임에 나오게)
         if bounds.width > 0, bounds.height > 0, !isHidden {
             if drawableSize.width <= 0 { layoutIfNeeded() }   // 막 붙어서 그릴 판 크기가 아직 0
             if drawableSize.width > 0 { draw() }
         }
-        return wanted
+        return (wantHi, wantBig)
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -1460,9 +1509,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
     func draw(in view: MTKView) {
         guard let queue, let pipeline, let pass = currentRenderPassDescriptor, let drawable = currentDrawable,
               let commands = queue.makeCommandBuffer(),
-              let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else {
-            return
-        }
+              let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
         if let buffer, !ranges.isEmpty {
             var size = SIMD2(Float(drawableSize.width), Float(drawableSize.height))
             encoder.setRenderPipelineState(pipeline)
@@ -1470,9 +1517,12 @@ final class GridMetalView: MTKView, MTKViewDelegate {
             encoder.setVertexBytes(&size, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
             if let sampler { encoder.setFragmentSamplerState(sampler, index: 0) }
             for range in ranges where range.count > 0 {
-                if range.page == GridMetalView.hiPage, let hiTexture { encoder.setFragmentTexture(hiTexture, index: 0) }
-                else if range.page >= 0, range.page < pages.count { encoder.setFragmentTexture(pages[range.page], index: 0) }
-                else if let any = pages.first { encoder.setFragmentTexture(any, index: 0) }
+                var texture: MTLTexture?
+                if range.page == GridMetalView.bigPage { texture = big.texture }
+                else if range.page == GridMetalView.hiPage { texture = hi.texture }
+                else if range.page >= 0, range.page < pages.count { texture = pages[range.page] }
+                guard let bound = texture ?? pages.first ?? hi.texture ?? big.texture else { continue }
+                encoder.setFragmentTexture(bound, index: 0)
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4,
                                        instanceCount: range.count, baseInstance: range.start)
             }
