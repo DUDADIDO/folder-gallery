@@ -418,6 +418,37 @@ final class PhotoGridLayout: UICollectionViewLayout {
         didSet { if zoomStrips != oldValue { invalidateLayout() } }
     }
     private var showsStrips: Bool { zoom != nil ? zoomStrips : (strips && columns > 1) }
+    /// 줄 모드일 때 줄 뷰를 내지 않음 (Metal 뷰가 직접 그림)
+    var stripsDrawnElsewhere = false {
+        didSet { if stripsDrawnElsewhere != oldValue { invalidateLayout() } }
+    }
+    /// 지금 칸 셀 없이 그리는 중인지
+    var tilesHidden: Bool { showsStrips }
+    /// 배치가 다시 잡힐 때 (Metal 뷰가 따라 그리게)
+    var onPrepare: (() -> Void)?
+
+    /// rect(격자 좌표)에 걸치는 사진마다 지금 자리를 알려 줌 (칸 크기를 바꾸는 중이면 그 자리)
+    func forEachTile(in rect: CGRect, _ body: (_ section: Int, _ item: Int, _ frame: CGRect) -> Void) {
+        guard !counts.isEmpty else { return }
+        var items: [IndexPath] = []
+        var headers: [Int] = []
+        if let zoom {
+            let geometry = self.geometry(zoom.columns)
+            let top = unzoomedY(rect.minY, geometry, zoom.scale), bottom = unzoomedY(rect.maxY, geometry, zoom.scale)
+            elements(in: CGRect(x: geometry.x, y: top, width: max(1, geometry.width), height: max(1, bottom - top)),
+                     geometry, items: &items, headers: &headers)
+            for path in items {
+                var frame = zoomedItemFrame(section: path.section, item: path.item, geometry, zoom)
+                guard frame.intersects(rect) else { continue }
+                if zoom.gap > 0 { frame = frame.insetBy(dx: zoom.gap / 2, dy: zoom.gap / 2) }
+                body(path.section, path.item, frame)
+            }
+        } else {
+            let geometry = self.geometry(columns)
+            elements(in: rect, geometry, items: &items, headers: &headers)
+            for path in items { body(path.section, path.item, itemFrame(section: path.section, item: path.item, geometry)) }
+        }
+    }
     /// 지금 그리는 배치의 칸 수
     private var drawnColumns: Int { zoom?.columns ?? columns }
 
@@ -681,6 +712,7 @@ final class PhotoGridLayout: UICollectionViewLayout {
 
     override func prepare() {
         super.prepare()
+        defer { onPrepare?() }
         if width != cachedWidth || originX != cachedOriginX {
             cache.removeAll()
             cachedWidth = width
@@ -706,6 +738,7 @@ final class PhotoGridLayout: UICollectionViewLayout {
             // 머리글 높이가 0 이면(보관함·미분류) 머리글을 아예 안 둠 (빈 머리글의 글자가 사진 위로 삐져나오지 않게)
             if geometry.header <= 0 { headers.removeAll() }
             var result = headers.map { headerAttributes(section: $0, geometry, zoom: nil) }
+            if showsStrips, stripsDrawnElsewhere { return result }
             if showsStrips {
                 // 줄마다 하나 (items 는 줄 차례로 이어져 있음)
                 var last: (Int, Int)?
@@ -733,6 +766,7 @@ final class PhotoGridLayout: UICollectionViewLayout {
             let attributes = headerAttributes(section: section, geometry, zoom: zoom)
             if attributes.frame.intersects(rect) { result.append(attributes) }
         }
+        if zoomStrips, stripsDrawnElsewhere { return result }
         if zoomStrips {
             var last: (Int, Int)?
             for path in items {
@@ -803,7 +837,7 @@ final class PhotoGridLayout: UICollectionViewLayout {
     override func layoutAttributesForSupplementaryView(ofKind elementKind: String,
                                                        at indexPath: IndexPath) -> UICollectionViewLayoutAttributes? {
         if elementKind == PhotoGridLayout.stripKind {
-            return showsStrips ? stripAttributes(section: indexPath.section, row: indexPath.item) : nil
+            return showsStrips && !stripsDrawnElsewhere ? stripAttributes(section: indexPath.section, row: indexPath.item) : nil
         }
         guard elementKind == UICollectionView.elementKindSectionHeader, indexPath.section < counts.count else { return nil }
         if let zoom {
@@ -986,6 +1020,13 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         collectionView.register(AddTileCell.self, forCellWithReuseIdentifier: AddTileCell.reuse)
         collectionView.register(StripView.self, forSupplementaryViewOfKind: PhotoGridLayout.stripKind,
                                 withReuseIdentifier: StripView.reuse)
+        // 보관함: 칸 셀 없이 그릴 때(31칸, 핀치 중 촘촘한 배치)는 Metal 로 직접 그림. 못 쓰면 줄 뷰로
+        if isRoot, !GridViewController.oldThumbPath, let metal = GridMetalView.make() {
+            metal.isHidden = true
+            metalView = metal
+            gridLayout.stripsDrawnElsewhere = true
+            gridLayout.onPrepare = { [weak self] in self?.refreshMetal() }
+        }
         collectionView.register(DayHeaderView.self, forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader,
                                 withReuseIdentifier: DayHeaderView.reuse)
         collectionView.register(HeroHeaderView.self, forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader,
@@ -1998,6 +2039,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         if text != titleOverlay.subtitle { titleOverlay.subtitle = text }
         preheatDense()
         enterStripsIfFast()
+        refreshMetal()
         #if DEBUG
         let now = CACurrentMediaTime()
         if now - missLogAt > 0.5, ThumbStore.misses != missLogged {
@@ -2665,8 +2707,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // 이 화면에서 뜸 (바탕까지 함께라 그림이 불투명함). 아직 그려지지 않은 바뀐 배치가 아니라 지금 보이는 화면
         guard rect.width > 1, rect.height > 1,
               // 격자만 뜸 (제목·버튼까지 뜨면 길게 녹는 동안 작아진 제목이 화면 가운데 떠 보임)
-              let image = collectionView.resizableSnapshotView(from: view.convert(rect, to: collectionView),
-                                                               afterScreenUpdates: false, withCapInsets: .zero) else { return }
+              let source: UIView = (metalView.map { !$0.isHidden } ?? false) ? metalView! : collectionView,
+              let image = source.resizableSnapshotView(from: view.convert(rect, to: source),
+                                                       afterScreenUpdates: false, withCapInsets: .zero) else { return }
         let clip = UIView()
         clip.clipsToBounds = true
         clip.isUserInteractionEnabled = false
@@ -2739,6 +2782,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             collectionView.transform = CGAffineTransform(translationX: finger.x - center.x - t * (laid.finger.x - center.x),
                                                          y: finger.y - center.y - t * (laid.finger.y - center.y))
                 .scaledBy(x: t, y: t)
+            if let metal = metalView, !metal.isHidden { metal.transform = collectionView.transform }
             // 칩은 사진과 함께 움직이되 크기는 그대로
             let inverse = CGAffineTransform(scaleX: 1 / t, y: 1 / t)
             for chip in boundaryChips.values { chip.transform = inverse }
@@ -2858,6 +2902,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         pinch = nil
         pinchLaid = nil
         collectionView.transform = .identity
+        metalView?.transform = .identity
         for chip in boundaryChips.values { chip.transform = .identity }
         let index = (toTarget ? state.target : nil) ?? state.base
         let newColumns = levels[index]
@@ -3386,6 +3431,59 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let empty: UIColor = gapped ? .systemBackground : .secondarySystemBackground
         strip.draw(tiles: tiles, size: frame.size, scale: traitCollection.displayScale,
                    empty: empty.resolvedColor(with: traitCollection).cgColor)
+    }
+
+    // MARK: Metal 로 그리기
+
+    private var metalView: GridMetalView?
+    /// 사진 차례 → ThumbTable 칸 번호 (모르면 -2). 목록이 바뀌면 비움
+    private var metalSlots: [Int32] = []
+    private var metalSlotsVersion = -1
+    #if DEBUG
+    private var metalLogged = -1
+    #endif
+
+    /// 칸 셀 없이 그리는 중이면 보이는 칸들을 Metal 뷰에 넘김 (스크롤·배치가 바뀔 때마다)
+    private func refreshMetal() {
+        guard let metal = metalView, collectionView != nil else { return }
+        let active = gridLayout.tilesHidden && moments == nil && !list.isEmpty
+        if metal.isHidden == active { metal.isHidden = !active }
+        guard active else { return }
+        // 격자 바로 밑에 따로 붙임 (격자의 배경 뷰 자리는 빈 목록 글자가 씀). 핀치 중 격자에 걸린 변형도 똑같이
+        if metal.superview !== view, collectionView.superview === view { view.insertSubview(metal, belowSubview: collectionView) }
+        let grid = gridFrame
+        if metal.bounds.size != grid.size { metal.bounds = CGRect(origin: .zero, size: grid.size) }
+        if metal.center != collectionView.center { metal.center = collectionView.center }
+        if metal.transform != collectionView.transform { metal.transform = collectionView.transform }
+        if metalSlotsVersion != list.version || metalSlots.count != list.count {
+            metalSlots = [Int32](repeating: -2, count: list.count)
+            metalSlotsVersion = list.version
+        }
+        let bounds = collectionView.bounds
+        var tiles: [(frame: CGRect, slot: Int32)] = []
+        tiles.reserveCapacity(2400)
+        var missing = false
+        gridLayout.forEachTile(in: bounds) { section, item, frame in
+            guard section < sections.count else { return }
+            let index = sections[section].range.lowerBound + item
+            guard index < metalSlots.count else { return }
+            var slot = metalSlots[index]
+            if slot < 0 {
+                // 아직 표에 없는 사진은 다음에 다시 물어봄 (뒤에서 채워지는 중일 수 있음)
+                slot = ThumbStore.shared.instantSlot(list[index]).map { Int32($0) } ?? -1
+                if slot >= 0 { metalSlots[index] = slot } else { missing = true }
+            }
+            tiles.append((frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY), slot))
+        }
+        if missing, gridLayout.zoom == nil {
+            stripMissing = true
+            if !collectionView.isDragging, !collectionView.isDecelerating { scheduleStripCheck(after: 0.45) }
+        }
+        #if DEBUG
+        if metalLogged != tiles.count { metalLogged = tiles.count; NSLog("GALDBG metal tiles %d missing %d frame %@ hidden %d", tiles.count, missing ? 1 : 0, NSCoder.string(for: metal.frame), metal.isHidden ? 1 : 0) }
+        #endif
+        metal.show(tiles, background: UIColor.systemBackground.resolvedColor(with: traitCollection),
+                   empty: UIColor.secondarySystemBackground.resolvedColor(with: traitCollection))
     }
 
     // MARK: 줄 모드 (31칸을 빠르게 넘기는 동안만)
