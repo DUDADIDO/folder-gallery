@@ -377,6 +377,10 @@ final class PhotoGridLayout: UICollectionViewLayout {
         var anchorX: CGFloat
         /// 칸 사이를 이만큼 띄움 (틈 없는 촘촘한 배치를 키울 때 틈이 생기게)
         var gap: CGFloat = 0
+        /// 키우고 줄인 뒤 옆으로 더 옮김 (손가락 밑 사진을 손가락 밑에 두고, 화면 가장자리가 비지 않게)
+        var shiftX: CGFloat = 0
+        /// 줄여서 화면보다 좁아지면 왼쪽 빈 곳을 앞 차례 사진으로 이어 채움 (순정)
+        var ribbon = false
     }
 
     private struct Geometry {
@@ -440,6 +444,16 @@ final class PhotoGridLayout: UICollectionViewLayout {
                      geometry, items: &items, headers: &headers)
             for path in items {
                 var frame = zoomedItemFrame(section: path.section, item: path.item, geometry, zoom)
+                // 줄 맨 앞 칸이면 왼쪽 빈 곳을 앞 차례 사진으로 이어 붙임
+                if zoom.ribbon, path.item % geometry.columns == 0, frame.minX > rect.minX + 0.5, frame.maxY > rect.minY, frame.minY < rect.maxY {
+                    let step = (geometry.side + geometry.spacing) * zoom.scale
+                    var extra = frame, item = path.item - 1
+                    while item >= 0, extra.minX > rect.minX, step > 1 {
+                        extra = extra.offsetBy(dx: -step, dy: 0)
+                        body(path.section, item, zoom.gap > 0 ? extra.insetBy(dx: zoom.gap / 2, dy: zoom.gap / 2) : extra)
+                        item -= 1
+                    }
+                }
                 guard frame.intersects(rect) else { continue }
                 if zoom.gap > 0 { frame = frame.insetBy(dx: zoom.gap / 2, dy: zoom.gap / 2) }
                 body(path.section, path.item, frame)
@@ -633,7 +647,7 @@ final class PhotoGridLayout: UICollectionViewLayout {
     private func zoomedItemFrame(section: Int, item: Int, _ geometry: Geometry, _ zoom: Zoom) -> CGRect {
         let frame = itemFrame(section: section, item: item, geometry)
         let scale = zoom.scale
-        return CGRect(x: zoom.anchorX + (frame.minX - zoom.anchorX) * scale,
+        return CGRect(x: zoom.anchorX + (frame.minX - zoom.anchorX) * scale + zoom.shiftX,
                       y: zoomedY(frame.minY, section: section, geometry, scale),
                       width: frame.width * scale, height: frame.height * scale)
     }
@@ -907,6 +921,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         /// 손가락 아래 사진과 그 사진 안에서 손가락의 세로 위치 (0 위 ~ 1 아래)
         var anchor: IndexPath
         var anchorFraction: CGFloat
+        /// 그 사진 안에서 손가락의 가로 위치 (0 왼쪽 ~ 1 오른쪽)
+        var anchorFractionX: CGFloat = 0.5
         /// 손가락의 세로 위치 (격자 화면 위쪽 기준)
         var fingerY: CGFloat
         /// 손가락 사이의 가로 위치 (격자 좌표). 칸이 이 점을 중심으로 옆으로 커지고 작아짐
@@ -2582,8 +2598,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         stripCheckToken += 1
         gridLayout.strips = false   // 핀치 중 줄로 그릴지는 applyPinch 가 정함 (zoomStrips)
         stripMissing = false
+        let fractionX = frame.width > 0 ? min(1, max(0, (point.x - frame.minX) / frame.width)) : 0.5
         pinch = PinchState(base: base, startScale: max(0.01, gesture.scale), target: nil, progress: 0,
-                           anchor: anchor, anchorFraction: fraction,
+                           anchor: anchor, anchorFraction: fraction, anchorFractionX: fractionX,
                            fingerY: point.y - collectionView.contentOffset.y, fingerX: point.x, shown: base)
         applyPinch()
     }
@@ -2660,9 +2677,18 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             let sparse = dense == target ? state.base : target
             // 적은 쪽 배치를 지금 크기로 그리면 화면 너비의 얼마를 덮나 (1 이면 꽉 참)
             let coverage = pinchSide(state) / levelSide(sparse)
-            // 적은 쪽 배치는 화면을 거의 다 덮을 때만 (덜 덮으면 양옆이 빔)
-            if state.shown == sparse { shown = coverage < 0.96 ? dense : sparse }
-            else { shown = coverage >= 0.985 ? sparse : dense }
+            if metalView != nil, isRoot, !Prefs.aspectGrid {
+                // 순정: 많은 쪽 배치는 2.5배까지만 키워 씀 (alphaMaxAcceptableScale). 그보다 커야 하면 적은 쪽 배치를 줄여서 보여 줌.
+                // 다 가면(적은 쪽이 화면을 꽉 채움) 적은 쪽으로
+                let denseScale = pinchSide(state) / max(1, levelSide(dense))
+                if state.shown == sparse { shown = (denseScale > 2.42 || coverage >= 0.96) ? sparse : dense }
+                else { shown = (denseScale > 2.5 || coverage >= 0.985) ? sparse : dense }
+            } else if state.shown == sparse {
+                // 적은 쪽 배치는 화면을 거의 다 덮을 때만 (덜 덮으면 양옆이 빔)
+                shown = coverage < 0.96 ? dense : sparse
+            } else {
+                shown = coverage >= 0.985 ? sparse : dense
+            }
         } else if let target = state.target {
             if state.shown == target {
                 if state.progress < 0.2 { shown = state.base }
@@ -2782,7 +2808,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             if PhotoGridLayout.isCompact(columns), !gridLayout.zoomStrips || exact {
                 gap = min(2, max(0, (want - 1) * 1.5)) * scale / want
             }
-            gridLayout.zoom = PhotoGridLayout.Zoom(columns: columns, scale: scale, anchorX: state.fingerX, gap: gap)
+            gridLayout.zoom = metalPinch ? pinchZoom(shown, side: pinchSide(state), state)
+                : PhotoGridLayout.Zoom(columns: columns, scale: scale, anchorX: state.fingerX, gap: gap)
             setPinchOffset(anchoredOffset(columns: columns, scale: scale, state))
             pinchLaid = (columns, scale, finger)
             if columnsChanged, gridLayout.zoomStrips {
@@ -2814,13 +2841,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             var layers: [(zoom: PhotoGridLayout.Zoom, offset: CGFloat, alpha: Float, blur: Float)] = []
             let side = pinchSide(state)
             func layer(_ index: Int, _ alpha: Float, _ blur: Float) {
-                let count = levels[index]
-                let scale = side / max(1, levelSide(index))
-                var gap: CGFloat = 0
-                if PhotoGridLayout.isCompact(count) { gap = min(2, max(0, (scale - 1) * 1.5)) }
-                let zoom = PhotoGridLayout.Zoom(columns: count, scale: scale, anchorX: state.fingerX, gap: gap)
-                layers.append((zoom, anchoredOffset(columns: count, scale: scale, state), alpha, blur))
+                let zoom = pinchZoom(index, side: side, state)
+                layers.append((zoom, anchoredOffset(columns: zoom.columns, scale: zoom.scale, state), alpha, blur))
             }
+            metalBlurCenter = CGPoint(x: state.fingerX - collectionView.contentOffset.x, y: state.fingerY)
             let shown = levels.indices.contains(state.shown) ? state.shown : state.base
             if let fade = metalFade, fade.from != shown, levels.indices.contains(fade.from), levels[fade.from] > 1 {
                 let t = (CACurrentMediaTime() - fade.start) / 0.3
@@ -2848,6 +2872,36 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         }
         if let fade = pinchFade { placePinchFade(fade, state) }
     }
+
+    /// 그 칸 수 배치를 칸 한 변이 side 가 되게 키우거나 줄인 것. 순정 녹화(번호가 다 다른 사진)에서 읽은 대로:
+    /// 손가락 밑 사진이 어느 배치에서든 손가락 밑에 오게 하고, 화면 가장자리가 비지 않게 옆으로만 밀어 맞춤.
+    /// 화면보다 좁아지면 오른쪽 끝에 붙이고 왼쪽은 앞 차례 사진으로 이어 채움
+    private func pinchZoom(_ index: Int, side: CGFloat, _ state: PinchState) -> PhotoGridLayout.Zoom {
+        let count = levels[index]
+        let scale = side / max(1, levelSide(index))
+        var gap: CGFloat = 0
+        if PhotoGridLayout.isCompact(count) { gap = min(2, max(0, (scale - 1) * 1.5)) }
+        var zoom = PhotoGridLayout.Zoom(columns: count, scale: scale, anchorX: state.fingerX, gap: gap)
+        guard let frame = gridLayout.itemFrame(state.anchor, columns: count, scale: 1) else { return zoom }
+        let anchorX = frame.minX + frame.width * state.anchorFractionX
+        zoom.anchorX = anchorX
+        var shift = state.fingerX - anchorX
+        let left = collectionView.safeAreaInsets.left > 0 && traitCollection.userInterfaceIdiom == .pad ? collectionView.safeAreaInsets.left : 0
+        let right = collectionView.bounds.width
+            - (traitCollection.userInterfaceIdiom == .pad ? collectionView.safeAreaInsets.right : 0)
+        let newLeft = anchorX + (left - anchorX) * scale + shift
+        let newRight = anchorX + (right - anchorX) * scale + shift
+        if scale >= 1 {
+            if newLeft > left { shift -= newLeft - left } else if newRight < right { shift += right - newRight }
+        } else {
+            shift += right - newRight
+            zoom.ribbon = true
+        }
+        zoom.shiftX = shift
+        return zoom
+    }
+    /// 흐림을 걸 때의 기준점 (손가락. 이 뷰 좌표). 여기서 멀수록 두 배치의 사진이 어긋나서 더 흐림
+    private var metalBlurCenter: CGPoint = .zero
 
     /// 핀치 중 마지막으로 칸 자리를 잡은 배치 (칸 수, 배율, 그때 손가락의 화면 자리)
     private var pinchLaid: (columns: Int, scale: CGFloat, finger: CGPoint)?
@@ -3553,7 +3607,15 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 slot = ThumbStore.shared.instantSlot(list[index]).map { Int32($0) } ?? -1
                 if slot >= 0 { metalSlots[index] = slot } else { missing = true }
             }
-            tiles.append(GridMetalView.Tile(frame: frame, slot: slot, alpha: alpha, layer: layer, blur: blur))
+            // 표에 없는 사진: 차례로 만든 번호를 써서 고화질 층에서 따로 받아 그림 (빈 칸으로 두지 않음)
+            if slot < 0 { slot = Int32(GridMetalView.looseBase + index) }
+            var radius = blur
+            if blur > 0 {
+                // 손가락 근처는 두 배치의 사진이 거의 같은 자리라 또렷하게, 멀수록 흐리게
+                let distance = hypot(frame.midX - metalBlurCenter.x, frame.midY - metalBlurCenter.y)
+                radius = blur * Float(min(1, max(0, (distance - 40) / 160)))
+            }
+            tiles.append(GridMetalView.Tile(frame: frame, slot: slot, alpha: alpha, layer: layer, blur: radius))
             indexes.append(index)
         }
         if pinch != nil, !metalLayers.isEmpty {
@@ -3576,7 +3638,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                                 empty: UIColor.secondarySystemBackground.resolvedColor(with: traitCollection))
         guard !(wanted.hi.isEmpty && wanted.big.isEmpty) else { return }
         var indexOf: [Int32: Int] = [:]
-        for (position, tile) in tiles.enumerated() where tile.slot >= 0 { indexOf[tile.slot] = indexes[position] }
+        for (position, tile) in tiles.enumerated() { indexOf[tile.slot] = indexes[position] }
         let version = list.version
         func arrived(_ slot: Int32, _ data: Data?, _ side: Int) {
             guard let data, list.version == version else { return }
@@ -3594,9 +3656,23 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         for slot in wanted.hi where !metalHiPending.contains(slot) {
             guard metalHiPending.count < 600, let index = indexOf[slot], index < list.count else { continue }
             metalHiPending.insert(slot)
-            ThumbStore.shared.pixels(list[index], side: GridMetalView.hiTile) { [weak self] data in
-                self?.metalHiPending.remove(slot)
-                arrived(slot, data, GridMetalView.hiTile)
+            let asset = list[index]
+            ThumbStore.shared.pixels(asset, side: GridMetalView.hiTile) { [weak self] data in
+                if let data {
+                    self?.metalHiPending.remove(slot)
+                    arrived(slot, data, GridMetalView.hiTile)
+                    return
+                }
+                // 디스크 썸네일도 아직 없으면 사진 앱에서
+                let side = GridMetalView.hiTile
+                Thumbs.manager.requestImage(for: asset, targetSize: CGSize(width: side, height: side), contentMode: .aspectFill,
+                                            options: GridViewController.metalBigOptions) { image, _ in
+                    let made = image?.cgImage.flatMap { GridViewController.squarePixels($0, side: side) }
+                    DispatchQueue.main.async {
+                        self?.metalHiPending.remove(slot)
+                        arrived(slot, made, side)
+                    }
+                }
             }
         }
         // 240화소: 사진 앱에 요청 (3·5칸 배치를 그릴 때)
@@ -3635,6 +3711,19 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private var metalHiPending = Set<Int32>()
     private var metalBigPending = Set<Int32>()
     private var metalRedrawQueued = false
+    /// 가운데를 정사각형으로 잘라 side 화소의 BGRX 로
+    private static func squarePixels(_ image: CGImage, side: Int) -> Data? {
+        guard let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+              let bytes = context.data else { return nil }
+        let width = CGFloat(image.width), height = CGFloat(image.height)
+        let scale = max(CGFloat(side) / width, CGFloat(side) / height)
+        context.draw(image, in: CGRect(x: (CGFloat(side) - width * scale) / 2, y: (CGFloat(side) - height * scale) / 2,
+                                       width: width * scale, height: height * scale))
+        return Data(bytes: bytes, count: side * side * 4)
+    }
+
     private static let metalBigOptions: PHImageRequestOptions = {
         let options = PHImageRequestOptions()
         options.deliveryMode = .highQualityFormat   // 한 번만 옴

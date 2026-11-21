@@ -1315,6 +1315,8 @@ final class GridMetalView: MTKView, MTKViewDelegate {
     fileprivate static let pageSide = tile * perRow
     private static let perPage = perRow * perRow
     static let hiTile = 80, bigTile = 240
+    /// 이 번호부터는 ThumbTable 에 없는 사진 (화면 쪽에서 차례로 만든 번호). 40화소 표 대신 고화질 층에서만 그림
+    static let looseBase = 1_000_000_000
     private static let hiPage = 1000, bigPage = 1001
 
     private var queue: MTLCommandQueue?
@@ -1457,6 +1459,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
                 return SIMD4(radius, 0, 0, min(1, tile.alpha))
             }
             var placed = false
+            let inTable = slot >= 0 && slot < GridMetalView.looseBase
             if slot >= 0 {
                 // 한 칸이 클수록 큰 그림. 없으면 한 단계 작은 그림을 늘려 그리고 요청함
                 if rect.z > 120 {
@@ -1468,7 +1471,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
                         wantBig.append(tile.slot)
                     }
                 }
-                if !placed, rect.z > 44 {
+                if !placed, rect.z > 44 || !inTable {
                     if let place = hi.placeOf[slot] {
                         hi.used[place] = drawCount
                         groups[tile.layer, default: [:]][GridMetalView.hiPage, default: []].append(Instance(rect: rect, uv: hi.uv(place), color: color(GridMetalView.hiTile)))
@@ -1477,7 +1480,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
                         wantHi.append(tile.slot)
                     }
                 }
-                if !placed, upload(slot) {
+                if !placed, inTable, upload(slot) {
                     let index = slot % GridMetalView.perPage
                     let x = Float(index % GridMetalView.perRow) * side, y = Float(index / GridMetalView.perRow) * side
                     // 옆 칸 그림이 번지지 않게 반 화소 안쪽
