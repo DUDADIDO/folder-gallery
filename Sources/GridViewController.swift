@@ -445,7 +445,7 @@ final class PhotoGridLayout: UICollectionViewLayout {
             for path in items {
                 var frame = zoomedItemFrame(section: path.section, item: path.item, geometry, zoom)
                 guard frame.intersects(rect) else { continue }
-                if zoom.gap > 0 { frame = frame.insetBy(dx: zoom.gap / 2, dy: zoom.gap / 2) }
+                if zoom.gap != 0 { frame = frame.insetBy(dx: zoom.gap / 2, dy: zoom.gap / 2) }
                 body(path.section, path.item, frame)
             }
         } else {
@@ -560,6 +560,8 @@ final class PhotoGridLayout: UICollectionViewLayout {
     }
 
     private var originX: CGFloat { sideInsets.left }
+    /// 사진이 놓이는 너비
+    var contentWidth: CGFloat { width }
 
     private func geometry(_ columns: Int) -> Geometry {
         let width = self.width
@@ -606,6 +608,52 @@ final class PhotoGridLayout: UICollectionViewLayout {
         geometry.tops.append(y)
         cache[columns] = geometry
         return geometry
+    }
+
+    /// 1칸 배치에서 사진 비율을 정사각형 쪽으로 amount(0 원래 비율 ~ 1 정사각형) 만큼 당긴 자리 (1배 좌표).
+    /// 잡은 사진의 위쪽 끝은 원래 자리 그대로 두고 위·아래로 이어 놓음. 같은 묶음 안 사진 사이는 spacing.
+    /// range(세로) 안에 드는 사진만 돌려줌
+    func morphedOneColumn(anchor: IndexPath, amount: CGFloat, spacing: CGFloat,
+                          range: ClosedRange<CGFloat>) -> (anchor: CGRect, items: [(section: Int, item: Int, frame: CGRect)])? {
+        guard anchor.section < counts.count, anchor.item >= 0, anchor.item < counts[anchor.section] else { return nil }
+        let g = geometry(1)
+        let total = (starts.last ?? 0) + (counts.last ?? 0)
+        guard g.itemHeights.count == total else { return nil }
+        func height(_ flat: Int) -> CGFloat {
+            let h = g.itemHeights[flat]
+            return h + (g.width - h) * amount
+        }
+        let first = starts[anchor.section] + anchor.item
+        let top = g.itemTops[first]
+        let anchorFrame = CGRect(x: g.x, y: top, width: g.width, height: height(first))
+        var items: [(section: Int, item: Int, frame: CGRect)] = []
+        // 아래로
+        var section = anchor.section, item = anchor.item, flat = first, y = top
+        while flat < total, y <= range.upperBound {
+            let h = height(flat)
+            if y + h >= range.lowerBound { items.append((section, item, CGRect(x: g.x, y: y, width: g.width, height: h))) }
+            y += h
+            flat += 1
+            item += 1
+            if item < counts[section] {
+                y += spacing
+            } else {
+                while section < counts.count, item >= counts[section] { section += 1; item = 0 }
+            }
+        }
+        // 위로
+        section = anchor.section; item = anchor.item; flat = first; y = top
+        while flat > 0, y >= range.lowerBound {
+            flat -= 1
+            item -= 1
+            var same = true
+            while item < 0, section > 0 { section -= 1; item = counts[section] - 1; same = false }
+            guard item >= 0 else { break }
+            let h = height(flat)
+            y -= h + (same ? spacing : 0)
+            if y <= range.upperBound { items.append((section, item, CGRect(x: g.x, y: y, width: g.width, height: h))) }
+        }
+        return (anchorFrame, items)
     }
 
     /// 그 칸 수에서 사진 한 칸의 너비 (1칸은 화면 너비)
@@ -827,7 +875,7 @@ final class PhotoGridLayout: UICollectionViewLayout {
         let attributes = UICollectionViewLayoutAttributes(forCellWith: path)
         if let zoom {
             let frame = zoomedItemFrame(section: path.section, item: path.item, geometry, zoom)
-            attributes.frame = zoom.gap > 0 ? frame.insetBy(dx: zoom.gap / 2, dy: zoom.gap / 2) : frame
+            attributes.frame = zoom.gap != 0 ? frame.insetBy(dx: zoom.gap / 2, dy: zoom.gap / 2) : frame
         } else {
             attributes.frame = itemFrame(section: path.section, item: path.item, geometry)
         }
@@ -958,6 +1006,14 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         var phasedFor: Int?
     }
     private var pinch: PinchState?
+    /// 순정 방식 핀치 (3칸 이상을 Metal 로 그릴 때). 있으면 pinch 의 단계 계산 대신 이걸 씀
+    private var stockZoom: StockZoom?
+    private var stockLink: CADisplayLink?
+    /// stockZoom 의 단계 차례 → levels 차례
+    private var stockLevels: [Int] = []
+    /// 핀치 시작 때 잡은 사진 안의 점 (0 ~ 1) 과 그 점이 있던 화면 세로 위치. 핀치 내내 그대로 (순정: 손가락을 따라가지 않음)
+    private var stockAnchorPoint: CGPoint = .zero
+    private var stockTargetY: CGFloat = 0
     /// 배치가 바뀌는 순간 떠 둔 바로 전 화면. 바뀐 격자 위에서 짧게 사라짐 (손가락을 따라 커지고 작아지며).
     /// clip 은 격자 위에 놓이고 앨범 표지 아래부터만 보이게 자름.
     /// rect·finger 는 뜰 때의 자리와 손가락 (이 화면 좌표), side 는 그때의 칸 한 변
@@ -2596,11 +2652,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         case .began:
             beginPinch(gesture)
         case .changed:
-            updatePinch(gesture)
+            if stockZoom != nil { stockChanged(gesture) } else { updatePinch(gesture) }
         case .ended:
-            endPinch(velocity: gesture.velocity, cancelled: false)
+            if stockZoom != nil { stockEnded(velocity: gesture.velocity) } else { endPinch(velocity: gesture.velocity, cancelled: false) }
         case .cancelled, .failed:
-            endPinch(velocity: 0, cancelled: true)
+            if stockZoom != nil { stockEnded(velocity: 0) } else { endPinch(velocity: 0, cancelled: true) }
         default:
             break
         }
@@ -2628,6 +2684,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         pinch = PinchState(base: base, startScale: max(0.01, gesture.scale), target: nil, progress: 0,
                            anchor: anchor, anchorFraction: fraction, anchorFractionX: fractionX,
                            fingerY: point.y - collectionView.contentOffset.y, fingerX: point.x, shown: base)
+        if metalView != nil, isRoot, !Prefs.aspectGrid {
+            startStockPinch(gesture, base: base, anchor: anchor, frame: frame, point: point)
+            return
+        }
         applyPinch()
     }
 
@@ -3119,6 +3179,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     /// 칸 수를 정함 (손가락 아래 사진은 그 자리 그대로). 바뀌었으면 저장하고 그 크기에 맞는 썸네일을 다시 받음
     private func commitPinch(toTarget: Bool) {
+        stockLink?.invalidate()
+        stockLink = nil
+        stockZoom = nil
         settleLink?.invalidate()
         settleLink = nil
         settle = nil
@@ -3185,6 +3248,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             settleLink = nil
             settle = nil
             removePinchFade()
+            return
+        }
+        if let zoom = stockZoom {
+            stockCommit(level: zoom.target ?? zoom.closestLinear(zoom.displayWidth))
             return
         }
         // 자리 잡는 중이면 그 끝으로, 아니면 지금 그리는 배치로
@@ -3679,7 +3746,19 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     #endif
 
     /// 핀치 중 Metal 로 겹쳐 그릴 배치들 (아래부터). 비어 있으면 지금 배치 하나
-    private var metalLayers: [(zoom: PhotoGridLayout.Zoom, offset: CGFloat, alpha: Float, blur: Float)] = []
+    private var metalLayers: [(zoom: PhotoGridLayout.Zoom, offset: CGFloat, alpha: Float, blur: Float)] = [] {
+        didSet { if metalExtras.count != metalLayers.count { metalExtras = [] } }
+    }
+    /// 순정 방식 핀치에서 층마다 더 하는 것 (metalLayers 와 같은 차례).
+    /// stretch: 세로로 더 늘림 (center 의 화면 세로 자리를 중심으로. 1칸 사진 비율에 맞춰 다른 배치 칸도 늘어남),
+    /// tiles: 자리를 직접 정한 칸들 (1칸 배치. 화면 좌표), fit: 사진 원래 비율 그림으로
+    struct MetalExtra {
+        var stretch: CGFloat = 1
+        var center: CGFloat = 0
+        var tiles: [(section: Int, item: Int, frame: CGRect)]?
+        var fit = false
+    }
+    private var metalExtras: [MetalExtra] = []
     /// 핀치 중 배치가 바뀐 순간 (그 전 배치와 시각). 0.3초 동안 흐려지며 바뀜
     private var metalFade: (from: Int, start: CFTimeInterval)?
     private var metalFadeLink: CADisplayLink?
@@ -3714,7 +3793,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         var indexes: [Int] = []
         indexes.reserveCapacity(2400)
         var missing = false
-        func add(_ section: Int, _ item: Int, _ frame: CGRect, _ alpha: Float, _ layer: Int, _ blur: Float) {
+        func add(_ section: Int, _ item: Int, _ frame: CGRect, _ alpha: Float, _ layer: Int, _ blur: Float, fit: Bool = false) {
             guard section < sections.count else { return }
             let index = sections[section].range.lowerBound + item
             guard index < metalSlots.count else { return }
@@ -3732,14 +3811,25 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 let distance = hypot(frame.midX - metalBlurCenter.x, frame.midY - metalBlurCenter.y)
                 radius = blur * Float(min(1, max(0, (distance - 40) / 160)))
             }
-            tiles.append(GridMetalView.Tile(frame: frame, slot: slot, alpha: alpha, layer: layer, blur: radius))
+            tiles.append(GridMetalView.Tile(frame: frame, slot: slot, alpha: alpha, layer: layer, blur: radius, fit: fit))
             indexes.append(index)
         }
         if pinch != nil, !metalLayers.isEmpty {
+            let extras = metalExtras.count == metalLayers.count ? metalExtras : []
             for (layer, entry) in metalLayers.enumerated() {
-                let rect = CGRect(x: bounds.minX, y: entry.offset, width: bounds.width, height: bounds.height)
+                let extra = extras.isEmpty ? MetalExtra() : extras[layer]
+                if let own = extra.tiles {
+                    for tile in own { add(tile.section, tile.item, tile.frame, entry.alpha, layer, entry.blur, fit: extra.fit) }
+                    continue
+                }
+                let k = max(0.05, extra.stretch), c = extra.center
+                // 세로로 늘인 만큼 찾는 범위도 (화면 0 ~ 높이 → 늘이기 전 자리)
+                let top = c - c / k, bottom = c + (bounds.height - c) / k
+                let rect = CGRect(x: bounds.minX, y: entry.offset + top, width: bounds.width, height: max(1, bottom - top))
                 gridLayout.forEachTile(in: rect, as: entry.zoom) { section, item, frame in
-                    add(section, item, frame.offsetBy(dx: -rect.minX, dy: -rect.minY), entry.alpha, layer, entry.blur)
+                    var f = frame.offsetBy(dx: -bounds.minX, dy: -entry.offset)
+                    if k != 1 { f = CGRect(x: f.minX, y: c + (f.minY - c) * k, width: f.width, height: f.height * k) }
+                    add(section, item, f, entry.alpha, layer, entry.blur, fit: extra.fit)
                 }
             }
         } else {
@@ -3753,7 +3843,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         }
         let wanted = metal.show(tiles, background: UIColor.systemBackground.resolvedColor(with: traitCollection),
                                 empty: UIColor.secondarySystemBackground.resolvedColor(with: traitCollection))
-        guard !(wanted.hi.isEmpty && wanted.big.isEmpty) else { return }
+        guard !(wanted.hi.isEmpty && wanted.big.isEmpty && wanted.full.isEmpty) else { return }
         var indexOf: [Int32: Int] = [:]
         for (position, tile) in tiles.enumerated() { indexOf[tile.slot] = indexes[position] }
         let version = list.version
@@ -3822,6 +3912,48 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 }
             }
         }
+        // 1칸용: 사진 원래 비율로 512 화소 안에 담아 (1칸 배치가 보일 때만, 몇 장 안 됨)
+        for slot in wanted.full where !metalFullPending.contains(slot) {
+            guard metalFullPending.count < 24, let index = indexOf[slot], index < list.count else { continue }
+            metalFullPending.insert(slot)
+            let side = GridMetalView.fullTile
+            Thumbs.manager.requestImage(for: list[index], targetSize: CGSize(width: side, height: side), contentMode: .aspectFit,
+                                        options: GridViewController.metalBigOptions) { [weak self] image, _ in
+                guard let cg = image?.cgImage else {
+                    DispatchQueue.main.async { self?.metalFullPending.remove(slot) }
+                    return
+                }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let made = GridViewController.fitPixels(cg, side: side)
+                    DispatchQueue.main.async {
+                        self?.metalFullPending.remove(slot)
+                        guard let made, self?.list.version == version else { return }
+                        self?.metalView?.putFull(Int(slot), made.data, aspect: made.aspect)
+                        if self?.metalRedrawQueued == false {
+                            self?.metalRedrawQueued = true
+                            DispatchQueue.main.async {
+                                self?.metalRedrawQueued = false
+                                self?.refreshMetal()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    private var metalFullPending = Set<Int32>()
+    /// 사진 전체를 원래 비율로 side 화소 정사각형 가운데에 담음 (남는 곳은 검정). aspect = 너비 ÷ 높이
+    private static func fitPixels(_ image: CGImage, side: Int) -> (data: Data, aspect: CGFloat)? {
+        guard image.width > 0, image.height > 0,
+              let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+              let bytes = context.data else { return nil }
+        let width = CGFloat(image.width), height = CGFloat(image.height)
+        let scale = min(CGFloat(side) / width, CGFloat(side) / height)
+        context.draw(image, in: CGRect(x: (CGFloat(side) - width * scale) / 2, y: (CGFloat(side) - height * scale) / 2,
+                                       width: width * scale, height: height * scale))
+        return (Data(bytes: bytes, count: side * side * 4), width / height)
     }
     /// 핀치 한 프레임 안에서 배치·스크롤이 바뀔 때마다 그리지 않고 끝에 한 번만
     private var metalRefreshHeld = false
@@ -5074,5 +5206,544 @@ final class DenseThumbs {
     func clear() {
         images.removeAll()
         order.removeAll()
+    }
+}
+
+// MARK: - 순정 핀치 줌 (3칸 이상, Metal)
+
+/// 순정 사진 앱의 칸 수 줌을 그대로 옮긴 계산 (시뮬레이터 런타임 GridZero.framework 의
+/// PXZoomablePhotosViewModel · PXZoomablePhotosAlphaAnimator · PXZoomablePhotosLayout 동작에서 읽은 규칙과 값).
+/// 칸 너비 w = 1 ÷ 칸 수. 움직이는 값은 모두 L(w) = log10(1 + 1000w) 로 바꾼 값
+struct StockZoom {
+    /// 칸 수 (적은 쪽부터)
+    let columns: [Int]
+    let widths: [Double]
+
+    // 손가락
+    var initialW: Double
+    var baseline: CGFloat
+    var events = 0
+    var lastEvent: CFTimeInterval
+    var scale: Double = 1
+    var pinching = true
+    var startIndex: Int
+    /// 시작 단계보다 촘촘한 쪽으로 간 적 있음 (3칸에서 벌리면 1칸 쪽 옛 방식으로 넘김)
+    var wentDenser = false
+
+    // 줌 값 (로그). value 는 목표, presentation 은 지금 그리는 값
+    var value: Double
+    var presentation: Double
+    /// 손가락을 1/30초 동안 쫓아감 (pinchSmoothingDuration)
+    var tween: (from: Double, to: Double, start: CFTimeInterval)?
+    /// 손을 뗀 뒤 단계로 가는 스프링 (stiffness 150, damping 1)
+    var spring: (target: Double, x0: Double, v0: Double, start: CFTimeInterval)?
+    var pinchVelocity = 0.0
+    var lastSample: (time: CFTimeInterval, value: Double)?
+    var target: Int?
+    var lastTick: CFTimeInterval = 0
+
+    var alpha: StockAlpha
+
+    init(columns: [Int], start: Int, baseline: CGFloat, now: CFTimeInterval) {
+        self.columns = columns
+        widths = columns.map { 1 / Double($0) }
+        initialW = widths[start]
+        startIndex = start
+        self.baseline = baseline
+        lastEvent = now
+        value = StockZoom.log(widths[start])
+        presentation = value
+        alpha = StockAlpha(columns: columns)
+        alpha.reset(index: Double(start))
+    }
+
+    static func log(_ w: Double) -> Double { (w < 0 ? -1 : 1) * log10(1 + 1000 * abs(w)) }
+    static func unlog(_ v: Double) -> Double { (v < 0 ? -1 : 1) * (pow(10, abs(v)) - 1) / 1000 }
+
+    /// 끝을 넘으면 버티며 늘어남 (PXSoftClamp)
+    static func softClamp(_ low: Double, _ v: Double, _ high: Double, _ k: Double) -> Double {
+        if v < low { return low - k * Foundation.log((low - v) / k + 1) }
+        if v > high { return high + k * Foundation.log((v - high) / k + 1) }
+        return v
+    }
+
+    /// 칸 너비 → 단계 차례 (단계 사이는 너비에 선형)
+    func index(forWidth w: Double) -> Double {
+        var a = 0
+        for (i, width) in widths.enumerated() where width >= w { a = i }
+        guard let b = widths.firstIndex(where: { $0 <= w }) else { return Double(a) }
+        if a == b { return Double(a) }
+        let wa = widths[a], wb = widths[b]
+        return Double(a) + min(1, max(0, (wa - w) / (wa - wb)))
+    }
+
+    func closestLinear(_ w: Double) -> Int {
+        widths.indices.min { abs(widths[$0] - w) < abs(widths[$1] - w) } ?? 0
+    }
+
+    func closestLog(_ v: Double) -> Int {
+        widths.indices.min { abs(StockZoom.log(widths[$0]) - v) < abs(StockZoom.log(widths[$1]) - v) } ?? 0
+    }
+
+    var targetWidth: Double { StockZoom.unlog(value) }
+    var presentationWidth: Double { StockZoom.unlog(presentation) }
+    /// 그리는 칸 너비: 끝을 넘으면 늘어나다 버팀 (적은 칸 쪽은 느슨하게 0.5, 촘촘한 쪽은 뻣뻣하게 0.005)
+    var displayWidth: Double {
+        let p1 = StockZoom.softClamp(0, presentation, StockZoom.log(widths[0]), 0.5)
+        let p2 = StockZoom.softClamp(StockZoom.log(widths[widths.count - 1]), p1, 6.0000004, 0.005)
+        return StockZoom.unlog(p2)
+    }
+
+    /// 손가락이 움직임
+    mutating func pinch(recognizerScale: CGFloat, now: CFTimeInterval) {
+        // 처음 세 번은 이벤트 사이가 0.016초보다 길면 기준을 지금 벌림으로 (시작 순간 튀지 않게)
+        if events <= 2, now - lastEvent > 0.016 {
+            baseline = recognizerScale + (baseline - recognizerScale) * 0.001
+        }
+        events += 1
+        lastEvent = now
+        scale = baseline > 0.0001 ? Double(recognizerScale / baseline) : Double(recognizerScale)
+        if !(scale.isNormal && scale > 0) { scale = 1 }
+        let goal = StockZoom.log(initialW * scale)
+        if abs(goal - value) > 1e-9 {
+            value = goal
+            tween = (presentation, goal, now)
+            spring = nil
+        }
+        // 손가락 속도 (로그 값 / 초, 반씩 섞음)
+        let v = StockZoom.log(scale * initialW)
+        if let last = lastSample {
+            let dt = abs(now - last.time)
+            if dt > 0.003, abs(v - last.value) > 1e-12 {
+                pinchVelocity = 0.5 * pinchVelocity + 0.5 * (v - last.value) / dt
+                lastSample = (now, v)
+            }
+        } else {
+            pinchVelocity *= 0.5
+            lastSample = (now, v)
+        }
+    }
+
+    /// 손을 뗌: 갈 단계를 정하고 스프링 시작
+    mutating func release(recognizerVelocity: CGFloat, now: CFTimeInterval) {
+        pinching = false
+        let releaseW = initialW * scale
+        let r = 0.992 * 0.001
+        let projected = max(1e-5, StockZoom.log(releaseW) + pinchVelocity / 1000 * r / (1 - r))
+        let start = closestLinear(initialW)
+        let projectedIndex = closestLog(projected)
+        var goal: Int
+        if projectedIndex != start {
+            goal = projectedIndex
+        } else {
+            // 손가락 방향과 놓는 속도 방향이 같으면 한 단계 (크기 기준 없음)
+            let dir = releaseW > initialW ? 1 : (releaseW < initialW ? -1 : 0)
+            let vs = recognizerVelocity > 0 ? 1 : (recognizerVelocity < 0 ? -1 : 0)
+            if vs == dir || (vs == 0 && abs(releaseW / initialW - 1) > 0.1) {
+                goal = start - dir
+            } else {
+                goal = start
+            }
+        }
+        goal = min(columns.count - 1, max(0, goal))
+        target = goal
+        let to = StockZoom.log(widths[goal])
+        value = to
+        tween = nil
+        spring = (to, presentation - to, pinchVelocity, now)
+    }
+
+    /// 프레임마다: 값을 움직이고 알파를 진행
+    mutating func tick(now: CFTimeInterval) {
+        let dt = lastTick > 0 ? max(1.0 / 240, min(0.05, now - lastTick)) : 1.0 / 120
+        lastTick = now
+        if let tween {
+            let t = min(1, (now - tween.start) / (1.0 / 30))
+            presentation = tween.from + (tween.to - tween.from) * t
+            if t >= 1 { self.tween = nil }
+        } else if let spring {
+            let omega = 150.0.squareRoot()
+            let s = now - spring.start
+            let x = (spring.x0 + (spring.v0 + omega * spring.x0) * s) * exp(-omega * s)
+            presentation = spring.target + x
+            let velocity = (spring.v0 - omega * (spring.v0 + omega * spring.x0) * s) * exp(-omega * s)
+            if (abs(x) < 2e-4 && abs(velocity) < 0.02) || s > 1.5 {
+                presentation = spring.target
+                self.spring = nil
+            }
+        }
+        let targetW = targetWidth, presW = presentationWidth
+        alpha.set(columnIndex: index(forWidth: presW + (targetW - presW) * 0.0001), animated: true)
+        alpha.targetIndex = index(forWidth: targetW)
+        alpha.autoFadeAmount = pinching ? 1 : 0
+        alpha.tick(dt: dt)
+        if index(forWidth: displayWidth) > Double(startIndex) + 0.05 { wentDenser = true }
+    }
+
+    /// 손을 떼고 단계에 다 왔고 겹침도 끝남
+    var settled: Bool { !pinching && tween == nil && spring == nil && !alpha.isAnimating }
+}
+
+/// 순정 PXZoomablePhotosAlphaAnimator: 위에 얹은 적은 칸 배치를 언제 얼마나 옅게 할지
+struct StockAlpha {
+    /// 이웃한 두 단계 i, i+1 마다 겹쳐 바꾸는 구간 [i+A, i+B]
+    var bands: [(start: Double, end: Double)] = []
+    var columnIndex = 0.0
+    var targetIndex = 0.0
+    var autoFadeAmount = 0.0
+    /// 겹침 모드 정도 (0 이면 위치에 비례, 1 이면 구간을 넘을 때 시간으로)
+    var p = 0.0
+    /// 겹침이 쫓아가는 값
+    var f = 0.0
+    var direction = 0
+    var reference = 0.0
+    var accumulated = 0.0
+    var velocity = 0.0
+
+    init(columns: [Int]) {
+        let m = 0.3, s = 2.5, c = 0.5
+        for i in 0..<max(0, columns.count - 1) {
+            let r = Double(columns[i]) / Double(columns[i + 1])
+            var a = max(1 - min(1, max(0, s * r)), 0.1)
+            if m + a > 1 { a = 1 - m }
+            var b = columns[i] == 1 ? 0.7 : 1 - min(1, max(0, (c - r) / (1 - r)))
+            b = min(b, 0.9)
+            b = max(b, m + a)
+            bands.append((Double(i) + a, Double(i) + b))
+        }
+    }
+
+    mutating func reset(index: Double) {
+        columnIndex = index
+        targetIndex = index
+        reference = index
+        f = index
+        p = autoFadeAmount
+        accumulated = 0
+    }
+
+    private func band(_ v: Double) -> (Int, (start: Double, end: Double))? {
+        guard !bands.isEmpty else { return nil }
+        let i = min(bands.count - 1, max(0, Int(floor(v))))
+        return (i, bands[i])
+    }
+
+    mutating func set(columnIndex new: Double, animated: Bool) {
+        let delta = new - columnIndex
+        if animated { accumulated += delta }
+        let sign = delta > 0 ? 1 : (delta < 0 ? -1 : 0)
+        if sign == direction {
+            reference = new
+        } else if abs(reference - new) >= 0.025 {
+            direction = sign
+            reference = new
+        }
+        columnIndex = new
+    }
+
+    /// 움직이는 방향으로 구간에 들어서면 그 방향 끝 단계로 넘어가기로 함
+    var thresholdTarget: Double {
+        let c = columnIndex
+        guard let (_, band) = band(c) else { return c }
+        if direction > 0 {
+            return c <= band.start ? c : max(c, band.end)
+        }
+        return c >= band.end ? c : min(c, band.start)
+    }
+
+    mutating func tick(dt: Double) {
+        let raw = dt > 0 ? accumulated / dt : 0
+        let frameDelta = accumulated
+        accumulated = 0
+        velocity = 0.8 * velocity + 0.2 * raw
+        let goal = thresholdTarget
+        let before = f
+        let speed = min(1 / 0.2, max(1 / 1.5, abs(velocity)))
+        var step = (goal > f ? 1.0 : (goal < f ? -1.0 : 0)) * speed * dt
+        if step != 0, frameDelta != 0, (step > 0) == (frameDelta > 0), abs(frameDelta) > abs(step) { step = frameDelta }
+        if abs(f - goal) <= 0.001 || abs(step) > abs(goal - f) { f = goal } else { f += step }
+        // 모드 (0.3초에 걸쳐)
+        if p != autoFadeAmount {
+            let decreasing = autoFadeAmount < p
+            let move = (autoFadeAmount > p ? 1.0 : -1.0) * dt / 0.3
+            var snap = abs(p - autoFadeAmount) <= 0.01 || abs(move) >= abs(autoFadeAmount - p)
+            if f == goal, abs(goal - goal.rounded()) <= 0.001 { snap = true }
+            if decreasing, floor(before) != floor(f) || abs(f - f.rounded()) <= 0.001 { snap = true }
+            let hold = decreasing && (p == 0 || p == 1) && abs(f - targetIndex) <= 0.5
+            if snap { p = autoFadeAmount } else if !hold { p += move }
+            p = min(1, max(0, p))
+        }
+    }
+
+    var isAnimating: Bool { abs(f - thresholdTarget) > 0.001 || autoFadeAmount != p }
+
+    /// 겹침에 쓰는 값: 위치 그대로(p 0) 와 구간 안 진행(p 1) 사이
+    var presentation: Double {
+        guard let (i, band) = band(f) else { return columnIndex }
+        let snapped = Double(i) + min(1, max(0, (f - band.start) / max(0.0001, band.end - band.start)))
+        return columnIndex + (snapped - columnIndex) * p
+    }
+}
+
+/// 순정 getBestAnchorColumns: 핀치를 시작할 때 모든 칸 수 배치에서 잡은 사진이 놓일 열을 한 번에 정함.
+/// columns 는 단계별 칸 수(적은 쪽부터), base 는 지금 단계, baseColumn 은 지금 배치에서 잡은 사진의 열,
+/// fraction 은 그 사진 안에서 손가락의 가로 위치 (0 ~ 1)
+func stockAnchorColumns(columns: [Int], base: Int, baseColumn: Int, fraction: Double) -> [Int] {
+    func near(_ a: Double, _ b: Double) -> Bool { abs(a - b) <= 1e-9 }
+    let b = Double(columns[base])
+    let first = columns.firstIndex { $0 > 1 } ?? 0
+    let fCols = columns[first]
+    let candidates: [Int] = base == first ? [baseColumn] : Array(0..<fCols)
+    let bw = 1 / b
+    let baseCentre = bw * Double(baseColumn) + bw * 0.5
+    let s = bw * Double(baseColumn) + fraction * bw
+    let fw = 1 / Double(fCols)
+    let ratio = fw / bw
+    var best: (cost: Double, columns: [Int])?
+    for k in candidates {
+        let pivot = near(ratio, 1) ? s : ((fw * Double(k) + fw * 0.5) - baseCentre * ratio) / (1 - ratio)
+        var cost = 0.0
+        var d = 0.0
+        var previous: Double?
+        var out: [Int] = []
+        var ok = true
+        for (j, count) in columns.enumerated() {
+            let c = Double(count)
+            let w = 1 / c
+            let rj = w / bw
+            let x = pivot + (baseCentre - pivot) * rj
+            var col = max(0, min(count - 1, Int(floor(x * c))))
+            var location = 0, length = count
+            if j > 0, columns[j - 1] > 1, let prev = previous, prev != 0 {
+                if near(w * Double(col) + w * 0.5, prev) {
+                } else if d > 0 {
+                    location = Int(ceil((prev - 0.025 - w * 0.5) * c))
+                } else if d < 0 {
+                    location = 0
+                    length = Int(floor((prev + 0.025 - w * 0.5) * c)) + 1
+                }
+                let low = max(location, 0), high = min(location + length, count)
+                location = low
+                length = max(0, high - low)
+            }
+            if length == 0 { ok = false; break }
+            col = max(location, min(col, location + length - 1))
+            let ideal = s + (baseCentre - s) * rj
+            let centre = w * Double(col) + w * 0.5
+            var piece = abs(centre - ideal)
+            if j == base, !(location <= baseColumn && baseColumn < location + length) { piece += 1000 }
+            out.append(col)
+            previous = centre
+            if j != base, d == 0, count >= 2, !near(centre, baseCentre) {
+                let sign: Double = baseCentre - centre > 0 ? 1 : (baseCentre - centre < 0 ? -1 : 0)
+                d = j > base ? -sign : sign
+            }
+            cost += piece
+        }
+        guard ok else { continue }
+        if best == nil || cost < best!.cost { best = (cost, out) }
+    }
+    return best?.columns ?? columns.map { _ in 0 }
+}
+
+extension GridViewController {
+    /// 순정 방식 핀치 시작: 잡은 사진과 그 안의 점, 모든 단계에서 그 사진이 놓일 열을 정함
+    fileprivate func startStockPinch(_ gesture: UIPinchGestureRecognizer, base: Int, anchor: IndexPath, frame: CGRect, point: CGPoint) {
+        stockLevels = Array(levels.indices)
+        guard let start = stockLevels.firstIndex(of: base) else { return }
+        let now = CACurrentMediaTime()
+        stockZoom = StockZoom(columns: stockLevels.map { levels[$0] }, start: start, baseline: max(0.01, gesture.scale), now: now)
+        stockAnchorPoint = CGPoint(x: frame.width > 0 ? (point.x - frame.minX) / frame.width : 0.5,
+                                   y: frame.height > 0 ? (point.y - frame.minY) / frame.height : 0.5)
+        stockTargetY = point.y - collectionView.contentOffset.y
+        // 모든 단계의 열을 한 번에 (지금 단계는 그대로)
+        let baseColumn = gridLayout.column(of: anchor, columns: levels[base])
+        let fraction = min(1, max(0, Double(stockAnchorPoint.x)))
+        let chosen = stockAnchorColumns(columns: levels, base: base, baseColumn: baseColumn, fraction: fraction)
+        for (index, column) in chosen.enumerated() where index != base && levels[index] > 1 {
+            gridLayout.setPhase(columns: levels[index], placing: anchor, inColumn: column)
+        }
+        let link = CADisplayLink(target: self, selector: #selector(stockTick))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        stockLink = link
+        stockRender()
+    }
+
+    fileprivate func stockChanged(_ gesture: UIPinchGestureRecognizer) {
+        guard var zoom = stockZoom else { return }
+        zoom.pinch(recognizerScale: gesture.scale, now: CACurrentMediaTime())
+        stockZoom = zoom
+    }
+
+    fileprivate func stockEnded(velocity: CGFloat) {
+        collectionView.panGestureRecognizer.isEnabled = true
+        guard var zoom = stockZoom else { return }
+        zoom.release(recognizerVelocity: velocity, now: CACurrentMediaTime())
+        stockZoom = zoom
+    }
+
+    @objc fileprivate func stockTick() {
+        guard var zoom = stockZoom, pinch != nil else {
+            stockLink?.invalidate()
+            stockLink = nil
+            return
+        }
+        zoom.tick(now: CACurrentMediaTime())
+        stockZoom = zoom
+        if zoom.settled, let target = zoom.target {
+            stockCommit(level: target)
+            return
+        }
+        stockRender()
+    }
+
+    /// 단계에 다 왔음: 그 칸 수로 정함 (잡은 사진은 시작 때 화면 세로 자리 그대로, 끝을 넘지 않게)
+    fileprivate func stockCommit(level: Int) {
+        guard var state = pinch, stockLevels.indices.contains(level) else {
+            commitPinch(toTarget: false)
+            return
+        }
+        state.base = stockLevels[level]
+        state.target = nil
+        state.anchorFraction = stockAnchorPoint.y
+        state.fingerY = stockTargetY
+        pinch = state
+        commitPinch(toTarget: false)
+    }
+
+    /// 지금 줌 값대로 그림. 순정 PXZoomablePhotosLayout:
+    ///  · 칸 너비 w 사이의 두 단계 lo(적은 칸)·hi(많은 칸). 모든 배치의 화면 칸 간격이 W × w 로 같음
+    ///  · 겹침 a: lo 는 1 − a 로 위에, hi 와 그 다음 단계는 1 로 밑에
+    ///  · 잡은 사진의 점이 놓이는 자리 Q = 두 단계에서 쉬는 자리(끝을 넘지 않게 맞춘 자리) 사이를 진행만큼. 가로도 손가락이 아니라 두 단계의 사진 자리 사이
+    ///  · 1칸 배치: 사진 비율이 w 가 3칸 너비일 때 정사각형 → 1칸 너비일 때 원래 비율로. 다른 배치 칸은 잡은 사진의 1칸 비율만큼 세로로 늘어남
+    fileprivate func stockRender() {
+        guard let zoom = stockZoom, var state = pinch else { return }
+        let count = stockLevels.count
+        let display = zoom.displayWidth
+        let fractional = zoom.index(forWidth: display)
+        let lo = min(count - 1, max(0, Int(floor(fractional))))
+        let hi = min(count - 1, max(0, Int(ceil(fractional))))
+        let t = CGFloat(fractional - Double(lo))
+        let a = min(1, max(0, zoom.alpha.presentation - Double(lo)))
+        var alphas: [Int: Double] = [:]
+        alphas[lo] = 1 - a
+        alphas[hi] = 1
+        if hi + 1 < count { alphas[hi + 1] = 1 }
+
+        let insets = collectionView.adjustedContentInset
+        let boundsHeight = collectionView.bounds.height
+        let width = gridLayout.contentWidth
+        let anchor = state.anchor
+        let n = stockAnchorPoint
+        func columnsOf(_ level: Int) -> Int { levels[stockLevels[level]] }
+        func spacing(_ level: Int) -> CGFloat { PhotoGridLayout.isCompact(columnsOf(level)) ? 0 : PhotoGridLayout.spacing }
+        // 1칸 배치의 사진 비율: 1 이면 정사각형, 0 이면 원래 비율
+        let second = count > 1 ? 1 / Double(columnsOf(1)) : 1
+        let amount = CGFloat(1 - min(1, max(0, (display - second) / max(0.0001, 1 - second))))
+        let oneLevel = (0..<count).first { columnsOf($0) == 1 }
+        /// 1칸 배치에서 잡은 사진 자리 (1배)
+        func oneAnchor(spacing: CGFloat) -> CGRect? {
+            gridLayout.morphedOneColumn(anchor: anchor, amount: amount, spacing: spacing, range: 0...0)?.anchor
+        }
+        func anchorFrame(_ level: Int) -> CGRect? {
+            if columnsOf(level) == 1 { return oneAnchor(spacing: spacing(level)) }
+            return gridLayout.itemFrame(anchor, columns: columnsOf(level), scale: 1)
+        }
+        /// 그 단계를 쉬는 크기로 그렸을 때 잡은 사진의 점의 화면 자리 (끝을 넘지 않게 맞춘 스크롤에서)
+        func rest(_ level: Int) -> CGPoint? {
+            let columns = columnsOf(level)
+            guard let frame = anchorFrame(level) else { return nil }
+            let p = CGPoint(x: frame.minX + n.x * frame.width, y: frame.minY + n.y * frame.height)
+            let top = -insets.top
+            let bottom = max(top, gridLayout.contentHeight(columns: columns, scale: 1) + insets.bottom - boundsHeight)
+            let offset = min(max(p.y - stockTargetY, top), bottom)
+            return CGPoint(x: p.x - collectionView.contentOffset.x, y: p.y - offset)
+        }
+        guard let restLo = rest(lo), let restHi = rest(hi) else { return }
+        let q = CGPoint(x: restLo.x + (restHi.x - restLo.x) * t, y: restLo.y + (restHi.y - restLo.y) * t)
+
+        // 사이 간격: 두 단계의 간격을 겹침만큼 섞은 것 중 큰 값 (화소에 맞추고, 0 이 아니면 1pt 이상)
+        let screenScale = traitCollection.displayScale
+        var g = max(CGFloat(alphas[lo] ?? 0) * spacing(lo), CGFloat(alphas[hi] ?? 0) * spacing(hi))
+        g = (g * screenScale).rounded() / screenScale
+        if g > 0, g < 1 { g = 1 }
+        let pitch = width * CGFloat(display)
+        func gapOf(_ level: Int) -> CGFloat { level == lo ? spacing(level) : min(g, spacing(level)) }
+
+        // 다른 배치 칸을 세로로 늘리는 정도 (잡은 사진의 1칸 모양에 맞춤)
+        var stretch: CGFloat = 1
+        if oneLevel != nil, let one = oneAnchor(spacing: PhotoGridLayout.spacing), one.height > 0, one.width > 0 {
+            stretch = one.height / one.width
+        }
+
+        func place(_ level: Int) -> (zoom: PhotoGridLayout.Zoom, offset: CGFloat)? {
+            let columns = columnsOf(level)
+            let step = gridLayout.side(columns: columns) + spacing(level)
+            let scale = columns == 1 ? CGFloat(display) : pitch / max(0.01, step)
+            let gap = columns == 1 ? 0 : gridLayout.side(columns: columns) * scale - (pitch - gapOf(level))
+            guard let flat = gridLayout.itemFrame(anchor, columns: columns, scale: 1),
+                  let zoomed = gridLayout.itemFrame(anchor, columns: columns, scale: scale) else { return nil }
+            let px = flat.minX + n.x * flat.width
+            var placed = PhotoGridLayout.Zoom(columns: columns, scale: scale, anchorX: px, gap: gap)
+            placed.shiftX = q.x + collectionView.contentOffset.x - px
+            let py = zoomed.minY + n.y * zoomed.height
+            return (placed, py - q.y)
+        }
+
+        /// 1칸 배치의 칸들 (화면 좌표)
+        func oneTiles(_ level: Int) -> [(section: Int, item: Int, frame: CGRect)] {
+            let sx = CGFloat(display)
+            let layoutSpacing = gapOf(level) / max(0.01, sx)
+            guard let base = gridLayout.morphedOneColumn(anchor: anchor, amount: amount, spacing: layoutSpacing, range: 0...0) else { return [] }
+            let p = CGPoint(x: base.anchor.minX + n.x * base.anchor.width, y: base.anchor.minY + n.y * base.anchor.height)
+            let low = p.y + (0 - q.y) / sx, high = p.y + (boundsHeight - q.y) / sx
+            guard let found = gridLayout.morphedOneColumn(anchor: anchor, amount: amount, spacing: layoutSpacing,
+                                                          range: min(low, high)...max(low, high)) else { return [] }
+            return found.items.map { tile in
+                let f = tile.frame
+                return (tile.section, tile.item, CGRect(x: q.x + (f.minX - p.x) * sx, y: q.y + (f.minY - p.y) * sx,
+                                                        width: f.width * sx, height: f.height * sx))
+            }
+        }
+
+        // 격자(칩·셀)는 목표에 가장 가까운 단계로
+        let primary = zoom.closestLinear(zoom.targetWidth)
+        metalRefreshHeld = true
+        collectionView.transform = .identity
+        metalView?.transform = .identity
+        for chip in boundaryChips.values { chip.transform = .identity }
+        if let main = place(primary) {
+            let changed = gridLayout.zoom?.columns != main.zoom.columns
+            gridLayout.zoomStrips = true
+            gridLayout.zoom = main.zoom
+            setPinchOffset(main.offset)
+            if changed {
+                let kind = PhotoGridLayout.stripKind
+                for path in collectionView.indexPathsForVisibleSupplementaryElements(ofKind: kind) {
+                    if let strip = collectionView.supplementaryView(forElementKind: kind, at: path) as? StripView {
+                        configure(strip, section: path.section, row: path.item)
+                    }
+                }
+            }
+        }
+        state.shown = stockLevels[primary]
+        pinch = state
+        // 밑에서부터: 촘촘한 단계 먼저
+        var layers: [(zoom: PhotoGridLayout.Zoom, offset: CGFloat, alpha: Float, blur: Float)] = []
+        var extras: [MetalExtra] = []
+        for level in alphas.keys.sorted(by: >) {
+            guard let alpha = alphas[level], alpha > 0.003, let placed = place(level) else { continue }
+            layers.append((placed.zoom, placed.offset, Float(alpha), 0))
+            if columnsOf(level) == 1 {
+                extras.append(MetalExtra(tiles: oneTiles(level), fit: true))
+            } else {
+                extras.append(MetalExtra(stretch: stretch, center: q.y))
+            }
+        }
+        metalLayers = layers
+        metalExtras = extras
+        metalRefreshHeld = false
+        refreshMetal()
     }
 }

@@ -1255,6 +1255,8 @@ final class GridMetalView: MTKView, MTKViewDelegate {
         var alpha: Float = 1
         var layer: Int = 0      // 작은 것부터 그림 (위에 겹침)
         var blur: Float = 0     // 흐림 반경 (pt)
+        /// 사진 원래 비율로 그리는 칸 (1칸 배치). 비율대로 담은 큰 그림이 있으면 그걸 칸 모양으로 잘라 그림
+        var fit = false
     }
 
     private struct Instance {
@@ -1265,19 +1267,20 @@ final class GridMetalView: MTKView, MTKViewDelegate {
 
     /// 크기가 정해진 그림을 정해진 장수만큼 들고 있는 텍스처 한 장
     private final class Tier {
-        let tile: Int, perRow: Int, capacity: Int
+        let tile: Int, perRow: Int, capacity: Int, page: Int
         var texture: MTLTexture?
         var placeOf: [Int: Int] = [:]
         var owner: [Int] = []
         var used: [Int] = []
-        init(tile: Int) {
+        init(tile: Int, page: Int = GridMetalView.pageSide) {
             self.tile = tile
-            perRow = GridMetalView.pageSide / tile
+            self.page = page
+            perRow = page / tile
             capacity = perRow * perRow
         }
 
         func uv(_ place: Int) -> SIMD4<Float> {
-            let step = 1 / Float(GridMetalView.pageSide), side = Float(tile)
+            let step = 1 / Float(page), side = Float(tile)
             let x = Float(place % perRow) * side, y = Float(place / perRow) * side
             return SIMD4((x + 0.5) * step, (y + 0.5) * step, (x + side - 0.5) * step, (y + side - 0.5) * step)
         }
@@ -1285,8 +1288,8 @@ final class GridMetalView: MTKView, MTKViewDelegate {
         func put(_ key: Int, _ data: Data, device: MTLDevice, now: Int) {
             guard data.count == tile * tile * 4 else { return }
             if texture == nil {
-                let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: GridMetalView.pageSide,
-                                                                          height: GridMetalView.pageSide, mipmapped: false)
+                let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: page,
+                                                                          height: page, mipmapped: false)
                 descriptor.usage = .shaderRead
                 texture = device.makeTexture(descriptor: descriptor)
             }
@@ -1314,10 +1317,10 @@ final class GridMetalView: MTKView, MTKViewDelegate {
     private static let tile = ThumbTable.side, perRow = 100
     fileprivate static let pageSide = tile * perRow
     private static let perPage = perRow * perRow
-    static let hiTile = 80, bigTile = 240
+    static let hiTile = 80, bigTile = 240, fullTile = 512
     /// 이 번호부터는 ThumbTable 에 없는 사진 (화면 쪽에서 차례로 만든 번호). 40화소 표 대신 고화질 층에서만 그림
     static let looseBase = 1_000_000_000
-    private static let hiPage = 1000, bigPage = 1001
+    private static let hiPage = 1000, bigPage = 1001, fullPage = 1002
 
     private var queue: MTLCommandQueue?
     private var pipeline: MTLRenderPipelineState?
@@ -1328,6 +1331,9 @@ final class GridMetalView: MTKView, MTKViewDelegate {
     private var ranges: [(page: Int, start: Int, count: Int)] = []
     private let hi = Tier(tile: GridMetalView.hiTile)
     private let big = Tier(tile: GridMetalView.bigTile)
+    /// 1칸 배치용: 사진을 원래 비율로 512 화소 안에 담은 그림 (가운데, 남는 곳은 비움)
+    private let full = Tier(tile: GridMetalView.fullTile, page: GridMetalView.fullTile * 6)
+    private var fullAspect: [Int: Float] = [:]
     private var drawCount = 0
 
     static func make() -> GridMetalView? {
@@ -1436,12 +1442,33 @@ final class GridMetalView: MTKView, MTKViewDelegate {
         (side == GridMetalView.bigTile ? big : hi).put(key, data, device: device, now: drawCount)
     }
 
+    /// 1칸용 큰 그림을 올림 (aspect: 사진의 너비 ÷ 높이)
+    func putFull(_ key: Int, _ data: Data, aspect: CGFloat) {
+        guard let device else { return }
+        full.put(key, data, device: device, now: drawCount)
+        fullAspect[key] = Float(aspect)
+    }
+
+    /// 그림(비율 aspect)을 칸 모양(너비 ÷ 높이 = shape)으로 가운데를 잘라 그리는 텍스처 좌표
+    private static func crop(_ uv: SIMD4<Float>, aspect: Float, shape: Float) -> SIMD4<Float> {
+        guard aspect > 0, shape > 0, abs(aspect - shape) > 0.001 else { return uv }
+        var r = uv
+        if shape > aspect {
+            let h = (uv.w - uv.y) * aspect / shape, mid = (uv.y + uv.w) / 2
+            r.y = mid - h / 2; r.w = mid + h / 2
+        } else {
+            let w = (uv.z - uv.x) * shape / aspect, mid = (uv.x + uv.z) / 2
+            r.x = mid - w / 2; r.z = mid + w / 2
+        }
+        return r
+    }
+
     /// 이번에 그릴 칸들. 돌려주는 값: 칸이 커서 더 큰 그림이 필요한데 아직 없는 칸 번호들 (80화소용, 240화소용)
     @discardableResult
-    func show(_ tiles: [Tile], background: UIColor, empty: UIColor) -> (hi: [Int32], big: [Int32]) {
-        guard let device else { return ([], []) }
+    func show(_ tiles: [Tile], background: UIColor, empty: UIColor) -> (hi: [Int32], big: [Int32], full: [Int32]) {
+        guard let device else { return ([], [], []) }
         drawCount += 1
-        var wantHi: [Int32] = [], wantBig: [Int32] = []
+        var wantHi: [Int32] = [], wantBig: [Int32] = [], wantFull: [Int32] = []
         var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
         background.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
         clearColor = MTLClearColor(red: Double(red), green: Double(green), blue: Double(blue), alpha: 1)
@@ -1462,12 +1489,33 @@ final class GridMetalView: MTKView, MTKViewDelegate {
             }
             var placed = false
             let inTable = slot >= 0 && slot < GridMetalView.looseBase
-            if slot >= 0 {
+            let shape = rect.w > 0 ? rect.z / rect.w : 1
+            if slot >= 0, tile.fit {
+                if let place = full.placeOf[slot], let aspect = fullAspect[slot] {
+                    full.used[place] = drawCount
+                    // 담은 그림이 차지하는 곳 → 칸 모양으로 자름
+                    var uv = full.uv(place)
+                    let width = uv.z - uv.x, height = uv.w - uv.y
+                    if aspect >= 1 {
+                        let h = height / aspect
+                        uv.y += (height - h) / 2; uv.w = uv.y + h
+                    } else {
+                        let w = width * aspect
+                        uv.x += (width - w) / 2; uv.z = uv.x + w
+                    }
+                    groups[tile.layer, default: [:]][GridMetalView.fullPage, default: []].append(
+                        Instance(rect: rect, uv: GridMetalView.crop(uv, aspect: aspect, shape: shape), color: color(GridMetalView.fullTile)))
+                    placed = true
+                } else {
+                    wantFull.append(tile.slot)
+                }
+            }
+            if slot >= 0, !placed {
                 // 한 칸이 클수록 큰 그림. 없으면 한 단계 작은 그림을 늘려 그리고 요청함
                 if rect.z > 120 {
                     if let place = big.placeOf[slot] {
                         big.used[place] = drawCount
-                        groups[tile.layer, default: [:]][GridMetalView.bigPage, default: []].append(Instance(rect: rect, uv: big.uv(place), color: color(GridMetalView.bigTile)))
+                        groups[tile.layer, default: [:]][GridMetalView.bigPage, default: []].append(Instance(rect: rect, uv: GridMetalView.crop(big.uv(place), aspect: 1, shape: shape), color: color(GridMetalView.bigTile)))
                         placed = true
                     } else {
                         wantBig.append(tile.slot)
@@ -1476,7 +1524,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
                 if !placed, rect.z > 44 || !inTable {
                     if let place = hi.placeOf[slot] {
                         hi.used[place] = drawCount
-                        groups[tile.layer, default: [:]][GridMetalView.hiPage, default: []].append(Instance(rect: rect, uv: hi.uv(place), color: color(GridMetalView.hiTile)))
+                        groups[tile.layer, default: [:]][GridMetalView.hiPage, default: []].append(Instance(rect: rect, uv: GridMetalView.crop(hi.uv(place), aspect: 1, shape: shape), color: color(GridMetalView.hiTile)))
                         placed = true
                     } else {
                         wantHi.append(tile.slot)
@@ -1487,7 +1535,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
                     let x = Float(index % GridMetalView.perRow) * side, y = Float(index / GridMetalView.perRow) * side
                     // 옆 칸 그림이 번지지 않게 반 화소 안쪽
                     let uv = SIMD4((x + 0.5) * step, (y + 0.5) * step, (x + side - 0.5) * step, (y + side - 0.5) * step)
-                    groups[tile.layer, default: [:]][slot / GridMetalView.perPage, default: []].append(Instance(rect: rect, uv: uv, color: color(GridMetalView.tile)))
+                    groups[tile.layer, default: [:]][slot / GridMetalView.perPage, default: []].append(Instance(rect: rect, uv: GridMetalView.crop(uv, aspect: 1, shape: shape), color: color(GridMetalView.tile)))
                     placed = true
                 }
             }
@@ -1515,7 +1563,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
             if drawableSize.width <= 0 { layoutIfNeeded() }   // 막 붙어서 그릴 판 크기가 아직 0
             if drawableSize.width > 0 { draw() }
         }
-        return (wantHi, wantBig)
+        return (wantHi, wantBig, wantFull)
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -1538,7 +1586,8 @@ final class GridMetalView: MTKView, MTKViewDelegate {
             if let sampler { encoder.setFragmentSamplerState(sampler, index: 0) }
             for range in ranges where range.count > 0 {
                 var texture: MTLTexture?
-                if range.page == GridMetalView.bigPage { texture = big.texture }
+                if range.page == GridMetalView.fullPage { texture = full.texture }
+                else if range.page == GridMetalView.bigPage { texture = big.texture }
                 else if range.page == GridMetalView.hiPage { texture = hi.texture }
                 else if range.page >= 0, range.page < pages.count { texture = pages[range.page] }
                 guard let bound = texture ?? pages.first ?? hi.texture ?? big.texture else { continue }
