@@ -505,7 +505,21 @@ final class PhotoGridLayout: UICollectionViewLayout {
     /// 그 묶음의 첫 줄 앞에 비워 두는 칸 수
     private func pad(_ section: Int, _ columns: Int) -> Int {
         guard alignsToEnd, columns > 1, section < counts.count else { return 0 }
+        if let phase = phases[columns] { return ((phase % columns) + columns) % columns }
         return (columns - counts[section] % columns) % columns
+    }
+    /// 칸 수마다 첫 줄 앞에 비워 두는 칸 수 (정해 두지 않은 칸 수는 맨 끝 줄이 꽉 차게).
+    /// 순정은 칸 수를 바꿀 때 잡은 사진이 손가락 쪽 열에 오도록 이 값을 바꿈
+    private var phases: [Int: Int] = [:]
+
+    /// 그 칸 수 배치에서 그 사진이 column 열에 오게 줄 시작을 밀어 둠
+    func setPhase(columns: Int, placing path: IndexPath, inColumn column: Int) {
+        guard alignsToEnd, columns > 1 else { return }
+        let value = (((column - path.item) % columns) + columns) % columns
+        guard phases[columns] != value else { return }
+        phases[columns] = value
+        cache[columns] = nil
+        invalidateLayout()
     }
     /// 그 사진이 놓이는 열
     func column(of path: IndexPath, columns: Int) -> Int {
@@ -585,7 +599,7 @@ final class PhotoGridLayout: UICollectionViewLayout {
                     y += height + (item < count - 1 ? spacing : 0)
                 }
             } else if count > 0 {
-                let rows = (count + perRow - 1) / perRow
+                let rows = (count + pad(section, perRow) + perRow - 1) / perRow
                 y += CGFloat(rows) * side + CGFloat(rows - 1) * spacing
             }
         }
@@ -940,6 +954,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         var shown: Int
         /// 5칸 ↔ 15칸 사이: 지금 칸 크기에 화면을 꽉 채우는 칸 수(14 ~ 6)의 배치를 그림. nil 이면 shown 그대로
         var midColumns: Int?
+        /// 줄 시작을 맞춰 둔 가는 칸 수 (levels 안의 차례)
+        var phasedFor: Int?
     }
     private var pinch: PinchState?
     /// 배치가 바뀌는 순간 떠 둔 바로 전 화면. 바뀐 격자 위에서 짧게 사라짐 (손가락을 따라 커지고 작아지며).
@@ -2665,9 +2681,32 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             state.progress = min(1, max(0, progress))
             break
         }
+        phaseTarget(&state)
         chooseShown(&state)
         pinch = state
         applyPinch()
+    }
+
+    /// 가는 칸 수가 정해지면 그 배치의 줄 시작을 맞춰 둠. 순정 녹화(번호 사진, 손가락을 왼쪽·가운데·오른쪽에 두고)에서 읽은 규칙:
+    ///  · 칸이 많아지는 쪽(5 → 15): 화면을 나눈 구역(15 ÷ 5 = 3구역) 가운데 손가락이 있는 구역에 지금 보던 줄이 그대로 들어가게
+    ///  · 칸이 적어지는 쪽(15 → 5): 잡은 사진이 손가락 밑 열에 오게
+    private func phaseTarget(_ state: inout PinchState) {
+        guard metalView != nil, isRoot, !Prefs.aspectGrid, let target = state.target, state.phasedFor != target,
+              levels[target] > 1, levels[state.base] > 1 else { return }
+        state.phasedFor = target
+        let from = levels[state.base], to = levels[target]
+        let width = max(1, collectionView.bounds.width)
+        let x = min(width - 1, max(0, state.fingerX))
+        var column: Int
+        if to > from, to % from == 0 {
+            let blocks = to / from
+            let block = min(blocks - 1, Int(x / width * CGFloat(blocks)))
+            column = block * from + gridLayout.column(of: state.anchor, columns: from)
+        } else {
+            column = Int(x / width * CGFloat(to))
+        }
+        column = min(to - 1, max(0, column))
+        gridLayout.setPhase(columns: to, placing: state.anchor, inColumn: column)
     }
 
     /// 지금 진행에서 그릴 배치를 정함 (바뀌면 바로 전 화면을 짧게 겹쳐 바꿈).
@@ -2911,7 +2950,15 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         if PhotoGridLayout.isCompact(count) { gap = min(2, max(0, (scale - 1) * 1.5)) }
         var zoom = PhotoGridLayout.Zoom(columns: count, scale: scale, anchorX: state.fingerX, gap: gap)
         guard let frame = gridLayout.itemFrame(state.anchor, columns: count, scale: 1) else { return zoom }
-        let anchorX = frame.minX + frame.width * state.anchorFractionX
+        // 사진 안에서 손가락이 짚은 점. 다 갔을 때 가는 배치가 제자리(밀지 않은 자리)에 딱 놓이도록,
+        // 가는 동안 그 점을 조금씩 옮김 (칸 하나 안팎이라 눈에 안 띔)
+        var fraction = state.anchorFractionX
+        if partner == nil, let target = state.target,
+           let final = gridLayout.itemFrame(state.anchor, columns: levels[target], scale: 1), final.width > 0 {
+            let last = (state.fingerX - final.minX) / final.width
+            fraction += (last - fraction) * min(1, max(0, state.progress))
+        }
+        let anchorX = frame.minX + frame.width * fraction
         zoom.anchorX = anchorX
         if let partner, partner != index, let other = gridLayout.itemFrame(state.anchor, columns: levels[partner], scale: 1) {
             // 촘촘한 쪽에서 잡은 사진 칸의 왼쪽 끝이 화면 어디에 오는지 → 이쪽의 그 칸도 거기에
@@ -2928,6 +2975,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let newRight = anchorX + (right - anchorX) * scale + shift
         if scale >= 1 {
             if newLeft > left { shift -= newLeft - left } else if newRight < right { shift += right - newRight }
+        } else if state.target != nil {
+            // (가는 중의 촘촘한 배치는 1배보다 작아지지 않음. 혹시 그러면 그대로 둠)
         } else {
             shift += right - newRight
         }
@@ -3078,6 +3127,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         guard let state = pinch else { return }
         pinch = nil
         pinchLaid = nil
+        shownChipsKey = (-1, 0, 0)
         metalLayers = []
         metalFade = nil
         metalFadeLink?.invalidate()
