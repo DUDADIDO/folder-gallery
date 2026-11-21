@@ -1398,6 +1398,8 @@ final class GridMetalView: MTKView, MTKViewDelegate {
         isOpaque = true
         isUserInteractionEnabled = false
         delegate = self
+        // 칸 셀이 빠지고 들어오는 것과 같은 프레임에 나오게 (안 그러면 한 프레임 하얗게 번쩍임)
+        (layer as? CAMetalLayer)?.presentsWithTransaction = true
         // 그림이 새로 적힌 칸은 다시 올림
         ThumbTable.shared.onWrite = { [weak self] slot in
             DispatchQueue.main.async {
@@ -1546,7 +1548,8 @@ final class GridMetalView: MTKView, MTKViewDelegate {
             }
         }
         encoder.endEncoding()
-        commands.present(drawable)
         commands.commit()
+        commands.waitUntilScheduled()
+        drawable.present()
     }
 }

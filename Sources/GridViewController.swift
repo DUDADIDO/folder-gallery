@@ -2604,6 +2604,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         collectionView.panGestureRecognizer.isEnabled = false
         let fraction = frame.height > 0 ? min(1, max(0, (point.y - frame.minY) / frame.height)) : 0.5
         pinchLaid = nil
+        pinchRubber = 0.75
         stripCheckToken += 1
         gridLayout.strips = false   // 핀치 중 줄로 그릴지는 applyPinch 가 정함 (zoomStrips)
         stripMissing = false
@@ -2818,9 +2819,20 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             if PhotoGridLayout.isCompact(columns), !gridLayout.zoomStrips || exact {
                 gap = min(2, max(0, (want - 1) * 1.5)) * scale / want
             }
-            gridLayout.zoom = metalPinch ? pinchZoom(shown, side: pinchSide(state), state)
-                : PhotoGridLayout.Zoom(columns: columns, scale: scale, anchorX: state.fingerX, gap: gap)
-            setPinchOffset(anchoredOffset(columns: columns, scale: scale, state))
+            if metalPinch {
+                // 보이는 배치가 적은 쪽이면 촘촘한 쪽에 맞춰 놓은 자리로
+                var partner: Int?
+                if let target = state.target {
+                    let dense = levels[target] > levels[state.base] ? target : state.base
+                    if dense != shown { partner = dense }
+                }
+                let placed = pinchPlacement(shown, pitch: pinchPitch(state), state, partner: partner)
+                gridLayout.zoom = placed.zoom
+                setPinchOffset(placed.offset)
+            } else {
+                gridLayout.zoom = PhotoGridLayout.Zoom(columns: columns, scale: scale, anchorX: state.fingerX, gap: gap)
+                setPinchOffset(anchoredOffset(columns: columns, scale: scale, state))
+            }
             pinchLaid = (columns, scale, finger)
             if columnsChanged, gridLayout.zoomStrips {
                 // 같은 줄 번호라도 칸 수가 바뀌면 담기는 사진이 달라서 다시 그림
@@ -2850,9 +2862,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             // 전에는 손가락 진행에 따라 두 배치를 오래 겹쳐서 사진이 이중으로 보이고 밀리는 것처럼 보였음
             var layers: [(zoom: PhotoGridLayout.Zoom, offset: CGFloat, alpha: Float, blur: Float)] = []
             let side = pinchSide(state)
-            func layer(_ index: Int, _ alpha: Float, _ blur: Float) {
-                let zoom = pinchZoom(index, side: side, state)
-                layers.append((zoom, anchoredOffset(columns: zoom.columns, scale: zoom.scale, state), alpha, blur))
+            let pitch = pinchPitch(state)
+            func layer(_ index: Int, _ alpha: Float, _ blur: Float, partner: Int? = nil) {
+                let placed = pinchPlacement(index, pitch: pitch, state, partner: partner)
+                layers.append((placed.zoom, placed.offset, alpha, blur))
             }
             metalBlurCenter = CGPoint(x: state.fingerX - collectionView.contentOffset.x, y: state.fingerY)
             // 순정 녹화(번호 사진, 맨 아래): 촘촘한 쪽 배치를 늘 밑에 깔고, 적은 쪽 배치를 그 위에 얹음.
@@ -2868,7 +2881,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 let sparse = dense == target ? state.base : target
                 let sparseAlpha = shown == sparse ? top : 1 - top
                 if sparseAlpha < 0.999 || side < levelSide(sparse) - 0.5 { layer(dense, 1, 0) }
-                if sparseAlpha > 0.003 { layer(sparse, sparseAlpha, 0) }
+                if sparseAlpha > 0.003 { layer(sparse, sparseAlpha, 0, partner: dense) }
             } else {
                 layer(shown, 1, 0)
             }
@@ -2881,33 +2894,54 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         if let fade = pinchFade { placePinchFade(fade, state) }
     }
 
-    /// 그 칸 수 배치를 칸 한 변이 side 가 되게 키우거나 줄인 것. 순정 녹화(번호가 다 다른 사진)에서 읽은 대로:
-    /// 손가락 밑 사진이 어느 배치에서든 손가락 밑에 오게 하고, 화면 가장자리가 비지 않게 옆으로만 밀어 맞춤.
-    /// 화면보다 좁아지면 오른쪽 끝에 붙이고 왼쪽은 앞 차례 사진으로 이어 채움
-    private func pinchZoom(_ index: Int, side: CGFloat, _ state: PinchState) -> PhotoGridLayout.Zoom {
+    /// 그 칸 수 배치의 칸 간격 (한 변 + 사이 틈)
+    private func levelPitch(_ index: Int) -> CGFloat {
+        levelSide(index) + (PhotoGridLayout.isCompact(levels[index]) ? 0 : PhotoGridLayout.spacing)
+    }
+
+    /// 핀치 중 그 칸 수 배치를 어떻게 놓을지. 순정 녹화(번호가 다 다른 사진, 전환 구간을 잘게)에서 읽은 대로:
+    ///  · 두 배치의 칸 간격을 똑같이 맞춤 (pitch)
+    ///  · 촘촘한 쪽(partner 없음): 손가락 밑 사진을 손가락 밑에 두고, 화면 가장자리가 비지 않게 옆으로만 밀어 맞춤
+    ///  · 적은 쪽(partner = 촘촘한 쪽): 잡은 사진의 칸이 촘촘한 쪽의 그 사진 칸과 정확히 포개지게 놓음
+    ///    → 겹칠 때 칸은 안 움직이고 안의 사진만 바뀜. 잡은 사진이 있는 줄은 두 배치가 같은 사진
+    private func pinchZoom(_ index: Int, pitch: CGFloat, _ state: PinchState, partner: Int? = nil) -> PhotoGridLayout.Zoom {
         let count = levels[index]
-        let scale = side / max(1, levelSide(index))
+        let scale = pitch / max(1, levelPitch(index))
         var gap: CGFloat = 0
         if PhotoGridLayout.isCompact(count) { gap = min(2, max(0, (scale - 1) * 1.5)) }
         var zoom = PhotoGridLayout.Zoom(columns: count, scale: scale, anchorX: state.fingerX, gap: gap)
         guard let frame = gridLayout.itemFrame(state.anchor, columns: count, scale: 1) else { return zoom }
         let anchorX = frame.minX + frame.width * state.anchorFractionX
         zoom.anchorX = anchorX
+        if let partner, partner != index, let other = gridLayout.itemFrame(state.anchor, columns: levels[partner], scale: 1) {
+            // 촘촘한 쪽에서 잡은 사진 칸의 왼쪽 끝이 화면 어디에 오는지 → 이쪽의 그 칸도 거기에
+            let dense = pinchZoom(partner, pitch: pitch, state)
+            let target = dense.anchorX + (other.minX - dense.anchorX) * dense.scale + dense.shiftX
+            zoom.shiftX = target - (anchorX + (frame.minX - anchorX) * scale)
+            return zoom
+        }
         var shift = state.fingerX - anchorX
-        let left = collectionView.safeAreaInsets.left > 0 && traitCollection.userInterfaceIdiom == .pad ? collectionView.safeAreaInsets.left : 0
-        let right = collectionView.bounds.width
-            - (traitCollection.userInterfaceIdiom == .pad ? collectionView.safeAreaInsets.right : 0)
+        let pad = traitCollection.userInterfaceIdiom == .pad
+        let left = pad ? collectionView.safeAreaInsets.left : 0
+        let right = collectionView.bounds.width - (pad ? collectionView.safeAreaInsets.right : 0)
         let newLeft = anchorX + (left - anchorX) * scale + shift
         let newRight = anchorX + (right - anchorX) * scale + shift
         if scale >= 1 {
             if newLeft > left { shift -= newLeft - left } else if newRight < right { shift += right - newRight }
         } else {
-            // 화면보다 좁아지면 오른쪽 끝에 붙임 (왼쪽은 밑에 깔린 촘촘한 배치가 보임)
             shift += right - newRight
         }
         zoom.shiftX = shift
         return zoom
     }
+
+    /// 지금 칸 간격: 기준 칸 수와 가는 칸 수 사이를 progress 만큼
+    private func pinchPitch(_ state: PinchState) -> CGFloat {
+        let base = levelPitch(state.base)
+        guard let target = state.target else { return base }
+        return base + (levelPitch(target) - base) * min(1, max(0, state.progress))
+    }
+
     /// 흐림을 걸 때의 기준점 (손가락. 이 뷰 좌표). 여기서 멀수록 두 배치의 사진이 어긋나서 더 흐림
     private var metalBlurCenter: CGPoint = .zero
 
@@ -2949,7 +2983,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     /// 그 칸 수의 사진 줄이 scale 배일 때 손가락 아래 사진의 같은 점이 손가락 아래에 오는 스크롤 위치 (내용 끝을 넘지 않게)
-    private func anchoredOffset(columns: Int, scale: CGFloat, _ state: PinchState) -> CGFloat {
+    private func anchoredOffset(columns: Int, scale: CGFloat, _ state: PinchState, rubber: CGFloat = 0) -> CGFloat {
         let insets = collectionView.adjustedContentInset
         let top = -insets.top
         let height = gridLayout.contentHeight(columns: columns, scale: scale)
@@ -2958,7 +2992,28 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             return min(max(top, collectionView.contentOffset.y), bottom)
         }
         let y = frame.minY + frame.height * state.anchorFraction - state.fingerY
-        return min(max(top, y), bottom)
+        // rubber: 끝을 넘어간 만큼의 이 비율은 그대로 둠 (순정: 맨 아래에서 줄이면 바닥에 딱 붙지 않고 떠오름)
+        if y > bottom { return bottom + (y - bottom) * rubber }
+        if y < top { return top + (y - top) * rubber }
+        return y
+    }
+
+    /// 핀치 중 끝을 넘어간 만큼을 얼마나 남길지. 순정 녹화에서 잡은 줄이 움직인 양으로 어림 (넘어간 만큼의 약 3/4 이 남음).
+    /// 손을 떼면 0 으로 잦아듦
+    private var pinchRubber: CGFloat = 0.75
+
+    /// 핀치 중 그 배치의 자리와 스크롤 위치. 적은 쪽(partner 있음)은 잡은 사진의 칸이 촘촘한 쪽과 세로로도 포개지게
+    private func pinchPlacement(_ index: Int, pitch: CGFloat, _ state: PinchState,
+                                partner: Int? = nil) -> (zoom: PhotoGridLayout.Zoom, offset: CGFloat) {
+        let zoom = pinchZoom(index, pitch: pitch, state, partner: partner)
+        if let partner, partner != index {
+            let dense = pinchPlacement(partner, pitch: pitch, state)
+            if let theirs = gridLayout.itemFrame(state.anchor, columns: dense.zoom.columns, scale: dense.zoom.scale),
+               let mine = gridLayout.itemFrame(state.anchor, columns: zoom.columns, scale: zoom.scale) {
+                return (zoom, mine.minY - (theirs.minY - dense.offset))
+            }
+        }
+        return (zoom, anchoredOffset(columns: zoom.columns, scale: zoom.scale, state, rubber: pinchRubber))
     }
 
     private func endPinch(velocity: CGFloat, cancelled: Bool) {
@@ -3001,6 +3056,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let offset = Double(settle.from - settle.to)
         let remaining = (offset + (Double(settle.velocity) + omega * offset) * seconds) * exp(-omega * seconds)
         let done = seconds > 1 || (seconds > 0.12 && abs(remaining) < 0.003)
+        pinchRubber = done ? 0 : 0.75 * CGFloat((1 + omega * seconds) * exp(-omega * seconds))
         let x: CGFloat = done ? 1 : 0
         // 가는 쪽을 지나쳐 넘어가지는 않게 (칸 수 단계 밖으로 나가면 배치가 없음)
         state.progress = done ? settle.to : min(1, max(0, settle.to + CGFloat(remaining)))
