@@ -1106,62 +1106,75 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             }
             return
         }
-        let visible = collectionView.bounds
-        var keep = Set<Int>()
-        // 한 줄에 해가 여럿 바뀌면 그 줄의 마지막 해 하나만, 줄 왼쪽에 (칩끼리 겹치지 않게)
-        var perRow: [CGFloat: (flat: Int, year: Int)] = [:]
-        for start in yearStarts {
-            guard let path = indexPath(forFlat: start.flat),
-                  let frame = gridLayout.layoutAttributesForItem(at: path)?.frame, frame.intersects(visible.insetBy(dx: 0, dy: -40)) else { continue }
-            perRow[frame.minY] = start
+        // 순정 iOS 27 (시뮬 캡처로 확인):
+        //  · 해가 바뀌는 자리마다 칩을 두되, 앞 칩에서 80pt(31칸의 7줄쯤) 넘게 떨어져야 보임
+        //    → 한두 장짜리 해가 이어지면 그 첫 해 하나만. 보관함 첫 해에는 칩이 없음
+        //  · 해가 줄 가운데서 바뀌면 칩은 그다음 줄 왼쪽에
+        //  · 화면 위로 지나간 마지막 칩은 제목 밑에 붙어 있다가, 다음 칩이 오면 밀려 올라감
+        let width = collectionView.bounds.width
+        if shownChipsKey.version != list.version || shownChipsKey.columns != columns || shownChipsKey.width != width {
+            shownChipsKey = (list.version, columns, width)
+            shownChips.removeAll()
+            var lastY: CGFloat = 0
+            for start in yearStarts where start.flat > 0 {
+                guard let path = indexPath(forFlat: start.flat) else { continue }
+                let column = path.item % columns
+                let rowFlat = column == 0 ? start.flat : min(list.count - 1, start.flat + columns - column)
+                guard let rowPath = indexPath(forFlat: rowFlat),
+                      let frame = gridLayout.layoutAttributesForItem(at: rowPath)?.frame else { continue }
+                guard frame.minY - lastY >= 80 else { continue }
+                lastY = frame.minY
+                shownChips.append((flat: start.flat, year: start.year, y: frame.minY - 4))
+            }
         }
-        for (rowY, start) in perRow {
-            keep.insert(start.flat)
-            let frame = CGRect(x: collectionView.safeAreaInsets.left, y: rowY, width: 0, height: 0)
-            let chip = boundaryChips[start.flat] ?? {
+        let visible = collectionView.bounds
+        let pinY = visible.minY + titleOverlay.frame.maxY - 9   // 순정 캡처: 화면 위에서 약 145pt
+        // 붙어 있을 칩: 제자리가 붙는 선보다 위인 마지막 칩
+        var sticky: Int?
+        for (index, chip) in shownChips.enumerated() {
+            if chip.y <= pinY { sticky = index } else { break }
+        }
+        var keep = Set<Int>()
+        let height: CGFloat = 27
+        for (index, entry) in shownChips.enumerated() {
+            var y = entry.y
+            if index == sticky {
+                y = pinY
+                if index + 1 < shownChips.count { y = min(y, shownChips[index + 1].y - height - 4) }
+            }
+            guard y + height > visible.minY - 40, y < visible.maxY + 40 else { continue }
+            keep.insert(entry.flat)
+            let chip = boundaryChips[entry.flat] ?? {
                 let label = ChipLabel()
-                label.font = .systemFont(ofSize: 13, weight: .semibold)
+                label.insets = UIEdgeInsets(top: 3, left: 7, bottom: 3, right: 7)
+                label.font = .systemFont(ofSize: 17, weight: .semibold)
                 label.textColor = .label
                 label.backgroundColor = UIColor.systemBackground.withAlphaComponent(0.85)
-                label.layer.cornerRadius = 11
+                label.layer.cornerRadius = 10
                 label.layer.cornerCurve = .continuous
                 label.clipsToBounds = true
-                label.text = "\(start.year)년"
+                label.text = "\(entry.year)년"
                 label.sizeToFit()
+                label.layer.zPosition = 10
                 collectionView.addSubview(label)
-                boundaryChips[start.flat] = label
+                boundaryChips[entry.flat] = label
                 return label
             }()
-            chip.frame = CGRect(x: frame.minX + 6, y: frame.minY + 4, width: chip.bounds.width, height: 22)
-            chip.layer.zPosition = 10
+            let frame = CGRect(x: collectionView.safeAreaInsets.left + 15, y: y, width: chip.bounds.width, height: height)
+            if chip.frame != frame { chip.frame = frame }
         }
         for (flat, chip) in boundaryChips where !keep.contains(flat) {
             chip.removeFromSuperview()
             boundaryChips[flat] = nil
         }
     }
+    private var shownChips: [(flat: Int, year: Int, y: CGFloat)] = []
+    private var shownChipsKey: (version: Int, columns: Int, width: CGFloat) = (-1, 0, 0)
 
     private func updateYearChip() {
+        // 제목 밑에 붙는 칩도 updateBoundaryChips 가 놓음 (순정: 따로 떠 있는 칩이 아니라 지나간 마지막 칩이 붙음)
         updateBoundaryChips()
-        guard folder.id == "all", collectionView != nil else { return }
-        // 한 화면에 다 들어오면(아래에 붙은 짧은 목록) 칩 없이
-        let show = PhotoGridLayout.isCompact(columns) && moments == nil && !list.isEmpty
-            && collectionView.contentInset.top < 1
-        yearChip.isHidden = !show
-        guard show else { return }
-        let inset = collectionView.adjustedContentInset
-        let probeY = collectionView.contentOffset.y + max(inset.top, titleOverlay.frame.maxY) + 4
-        let path = itemPath(at: CGPoint(x: 10, y: probeY)) ?? collectionView.indexPathsForVisibleItems.min()
-        guard let path, let date = list[flatIndex(path)].creationDate else { return }
-        let text = "\(Calendar.current.component(.year, from: date))년"
-        if yearChip.text != text { yearChip.text = text }
-        yearChip.sizeToFit()
-        let chipFrame = CGRect(x: view.safeAreaInsets.left + 12, y: titleOverlay.frame.maxY + 4,
-                               width: yearChip.bounds.width, height: 22)
-        if yearChip.frame != chipFrame { yearChip.frame = chipFrame }
-        if yearChip.superview == nil { view.addSubview(yearChip) }
-        // 같은 일은 다시 안 함 (스크롤 중 프레임마다 화면 전체를 다시 배치하게 만들지 않게)
-        if view.subviews.last !== yearChip { view.bringSubviewToFront(yearChip) }
+        if !yearChip.isHidden { yearChip.isHidden = true }
     }
 
     private func updateModeBar() {
