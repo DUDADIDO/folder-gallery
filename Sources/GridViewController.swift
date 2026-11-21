@@ -375,6 +375,8 @@ final class PhotoGridLayout: UICollectionViewLayout {
         var scale: CGFloat
         /// 가로로 키우고 줄이는 중심 (격자 좌표의 x). 넘치는 칸은 화면 밖으로 잘림 (옆으로 스크롤하지 않음)
         var anchorX: CGFloat
+        /// 칸 사이를 이만큼 띄움 (틈 없는 촘촘한 배치를 키울 때 틈이 생기게)
+        var gap: CGFloat = 0
     }
 
     private struct Geometry {
@@ -753,7 +755,8 @@ final class PhotoGridLayout: UICollectionViewLayout {
     private func itemAttributes(_ path: IndexPath, _ geometry: Geometry, zoom: Zoom?) -> UICollectionViewLayoutAttributes {
         let attributes = UICollectionViewLayoutAttributes(forCellWith: path)
         if let zoom {
-            attributes.frame = zoomedItemFrame(section: path.section, item: path.item, geometry, zoom)
+            let frame = zoomedItemFrame(section: path.section, item: path.item, geometry, zoom)
+            attributes.frame = zoom.gap > 0 ? frame.insetBy(dx: zoom.gap / 2, dy: zoom.gap / 2) : frame
         } else {
             attributes.frame = itemFrame(section: path.section, item: path.item, geometry)
         }
@@ -892,7 +895,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private var pinchFade: PinchFade?
     /// 손을 뗀 뒤 가까운 칸 수로 자리 잡는 움직임
     private var settleLink: CADisplayLink?
-    private var settle: (from: CGFloat, to: CGFloat, start: CFTimeInterval, duration: CFTimeInterval)?
+    private var settle: (from: CGFloat, to: CGFloat, start: CFTimeInterval, velocity: CGFloat)?
     /// 화면 전환(확대 전환 포함) 중인지. 이때 온 보관함 변경은 전환이 끝난 뒤에 반영
     private var transitioning = false
     private var reloadPending = false
@@ -2605,35 +2608,18 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     ///  · 5칸 → 15칸: 그 반대 (진행 0.38 에서 15칸 배치를 키운 것)
     private func chooseShown(_ state: inout PinchState) {
         var shown = state.shown
-        var mid: Int?
+        let mid: Int? = nil
         if let target = state.target, levels[target] > 1, levels[state.base] > 1 {
+            // 순정(PXZoomablePhotosSettings, 시뮬 런타임에서 읽은 값): 칸 수 단계마다 배치가 따로 있고,
+            // 사이에서는 칸 수가 많은 쪽 배치를 키워서 보여 주다가(alphaMaxAcceptableScale 2.5 까지 허용)
+            // 적은 쪽 배치로 겹쳐 바꿈. 사이에서 사진이 다른 줄로 옮겨 다니지 않음 (전에는 14 → 13 → … 칸으로 계속 다시 배치했음)
             let dense = levels[target] > levels[state.base] ? target : state.base
             let sparse = dense == target ? state.base : target
-            if PhotoGridLayout.isCompact(levels[dense]), !PhotoGridLayout.isCompact(levels[sparse]) {
-                // 촘촘한 쪽에서 얼마나 멀어졌나
-                let away = dense == target ? 1 - state.progress : state.progress
-                let inDense = state.shown == dense && state.midColumns == nil
-                // 가는 쪽으로 0.3 쯤 가면 그쪽 모양으로 (오므릴 때는 0.3 부터 촘촘한 배치, 벌릴 때는 0.3 까지 촘촘한 배치)
-                let limit: CGFloat = dense == target ? 0.7 : 0.3
-                if inDense ? away < limit + 0.03 : away < limit - 0.03 {
-                    shown = dense
-                } else {
-                    shown = sparse
-                    // 지금 칸 크기로 화면을 꽉 채우는 칸 수 (올림 → 조금 키워 그려서 옆이 안 빔)
-                    let width = max(1, collectionView.bounds.width)
-                    let fit = Int((width / max(1, pinchSide(state) + PhotoGridLayout.spacing)).rounded(.up))
-                    let columns = min(PhotoGridLayout.compactColumns - 1, max(levels[sparse], fit))
-                    mid = columns == levels[sparse] ? nil : columns
-                }
-            } else if dense == target {
-                // 둘 다 틈이 같은 배치: 늘 칸 수가 많은 쪽을 키워서 그림
-                if state.shown == target { if state.progress < 0.02 { shown = state.base } }
-                else if state.progress > 0.06 { shown = target }
-            } else {
-                if state.shown == target { if state.progress < 0.9 { shown = state.base } }
-                else if state.progress > 0.97 { shown = target }
-                else { shown = state.base }
-            }
+            // 적은 쪽 배치를 지금 크기로 그리면 화면 너비의 얼마를 덮나 (1 이면 꽉 참)
+            let coverage = pinchSide(state) / levelSide(sparse)
+            // 적은 쪽 배치는 화면을 거의 다 덮을 때만 (덜 덮으면 양옆이 빔)
+            if state.shown == sparse { shown = coverage < 0.96 ? dense : sparse }
+            else { shown = coverage >= 0.985 ? sparse : dense }
         } else if let target = state.target {
             if state.shown == target {
                 if state.progress < 0.2 { shown = state.base }
@@ -2649,12 +2635,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             // 모양이 바뀔 때(촘촘 ↔ 틈 있음, 칸 수 단계)는 순정처럼 길게 겹쳐 녹임:
             // 순정 녹화에서 손가락이 멈춘 뒤에도 0.59초 더 겹쳐 있었음 (전체 약 0.65초).
             // 한 줄 칸 수만 하나 바뀌는 것(8 → 7칸)은 짧게
-            let styleChanged = shown != state.shown
-            if !styleChanged, pinchFade != nil {
-                // 길게 녹는 중이면 그 밑에서 칸 수만 바꿈 (새로 뜨면 녹던 것이 끊김)
-            } else {
-                switchShown(to: shown, &state, duration: styleChanged ? 0.65 : 0.22)
-            }
+            // 순정 alphaModeTransitionDuration 0.3
+            switchShown(to: shown, &state, duration: 0.3)
             state.midColumns = mid
         }
     }
@@ -2719,15 +2701,25 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let finger = CGPoint(x: origin.x + state.fingerX - collectionView.contentOffset.x, y: origin.y + state.fingerY)
         // 칸 자리를 프레임마다 다시 잡으면(15·31칸은 수백~2천 칸) 손가락을 못 따라가 버벅임.
         // 자리는 가끔만 잡고(조금 작게 잡아 둠), 그 사이는 격자 전체를 손가락 중심으로 키워서 보여 줌
+        let wantsStrips = isRoot && CGFloat(columns) / want >= 12 && PhotoGridLayout.isCompact(columns)
+            && !Prefs.aspectGrid && !GridViewController.oldThumbPath
         let needsLayout = pinchLaid?.columns != columns || want < (pinchLaid?.scale ?? 0) || want > (pinchLaid?.scale ?? 0) * 1.7
+            || wantsStrips != gridLayout.zoomStrips
         if needsLayout {
             // 칸이 적으면(크게 보임) 여유를 적게 둬서 덜 흐리게
             let scale = want * (columns >= 9 ? 0.8 : 0.92)
             let columnsChanged = pinchLaid?.columns != columns
             collectionView.transform = .identity
             // 한 줄 12칸부터는 줄로 (칸 셀을 수백 개 만드느라 끊기지 않게. 손을 떼면 칸으로 선명하게)
-            gridLayout.zoomStrips = isRoot && columns >= 12 && !Prefs.aspectGrid && !GridViewController.oldThumbPath
-            gridLayout.zoom = PhotoGridLayout.Zoom(columns: columns, scale: scale, anchorX: state.fingerX)
+            // 화면 한 줄에 12칸 넘게 보일 때 (15칸 배치를 1.25배까지 키운 것, 31칸 배치는 2.5배까지)
+            gridLayout.zoomStrips = isRoot && CGFloat(columns) / want >= 12 && PhotoGridLayout.isCompact(columns)
+                && !Prefs.aspectGrid && !GridViewController.oldThumbPath
+            // 촘촘한 배치(틈 없음)를 키우면 틈이 서서히 생김: 1배에 0, 약 2.3배부터 화면에서 2pt (순정 녹화: 키운 배치에 흰 줄)
+            var gap: CGFloat = 0
+            if PhotoGridLayout.isCompact(columns), !gridLayout.zoomStrips {
+                gap = min(2, max(0, (want - 1) * 1.5)) * scale / want
+            }
+            gridLayout.zoom = PhotoGridLayout.Zoom(columns: columns, scale: scale, anchorX: state.fingerX, gap: gap)
             setPinchOffset(anchoredOffset(columns: columns, scale: scale, state))
             pinchLaid = (columns, scale, finger)
             if columnsChanged, gridLayout.zoomStrips {
@@ -2811,12 +2803,14 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             commitPinch(toTarget: false)
             return
         }
-        // 0.3 을 넘겼거나, 빠르게 벌리거나 오므리며 놓아서 조금 더 갔을 자리가 0.3 을 넘으면 가는 칸 수로
+        // 놓는 속도로 조금 더 갔을 자리가 0.3 을 넘으면 가는 칸 수로.
+        // 더 가는 거리는 순정 zoomDecelerationRate 0.992(1ms 마다)로 계산: 속도 × 0.992 ÷ 0.008 ms = 속도 × 0.124초
         var finish = false
+        var speed: CGFloat = 0
         if !cancelled {
             let ratio = levelSide(target) / levelSide(state.base)
-            let speed = abs(ratio - 1) > 0.001 ? velocity / state.startScale / (ratio - 1) : 0   // 초당 진행
-            finish = state.progress + speed * 0.15 > 0.3
+            speed = abs(ratio - 1) > 0.001 ? velocity / state.startScale / (ratio - 1) : 0   // 초당 진행
+            finish = state.progress + speed * 0.124 > 0.3
         }
         let goal: CGFloat = finish ? 1 : 0
         let distance = abs(goal - state.progress)
@@ -2824,7 +2818,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             commitPinch(toTarget: finish)
             return
         }
-        settle = (from: state.progress, to: goal, start: CACurrentMediaTime(), duration: 0.22 + 0.2 * Double(distance))
+        settle = (from: state.progress, to: goal, start: CACurrentMediaTime(), velocity: speed)
         let link = CADisplayLink(target: self, selector: #selector(settleTick))
         link.add(to: .main, forMode: .common)
         settleLink = link
@@ -2835,12 +2829,16 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             commitPinch(toTarget: false)
             return
         }
-        // 순정 녹화에서 잰 것: 손을 뗀 뒤 남은 거리가 프레임마다 약 0.85배로 줄어듦 (시간 상수 약 0.105초, 0.45초쯤에 멈춤).
-        // 튕기거나 탁 붙지 않고 부드럽게 잦아듦. 전에는 0.1초 남짓에 탁 붙어서 쫀득하게 보였음
+        // 순정 값: zoomSpringStiffness 150, zoomSpringDamping 1 → 튕기지 않는 스프링 (각속도 √150 ≈ 12.2/초).
+        // 놓는 순간의 속도를 그대로 이어받아 잦아듦. (녹화로 잰 "프레임마다 0.85배"와도 맞음)
         let seconds = CACurrentMediaTime() - settle.start
-        let x: CGFloat = seconds >= 0.5 ? 1 : 0
-        let eased = seconds >= 0.5 ? 1 : CGFloat(1 - exp(-seconds / 0.105))
-        state.progress = settle.from + (settle.to - settle.from) * eased
+        let omega = 150.0.squareRoot()
+        let offset = Double(settle.from - settle.to)
+        let remaining = (offset + (Double(settle.velocity) + omega * offset) * seconds) * exp(-omega * seconds)
+        let done = seconds > 1 || (seconds > 0.12 && abs(remaining) < 0.003)
+        let x: CGFloat = done ? 1 : 0
+        // 가는 쪽을 지나쳐 넘어가지는 않게 (칸 수 단계 밖으로 나가면 배치가 없음)
+        state.progress = done ? settle.to : min(1, max(0, settle.to + CGFloat(remaining)))
         chooseShown(&state)
         pinch = state
         applyPinch()
