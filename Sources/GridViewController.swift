@@ -5358,9 +5358,14 @@ struct StockZoom {
         let dt = lastTick > 0 ? max(1.0 / 240, min(0.05, now - lastTick)) : 1.0 / 120
         lastTick = now
         if let tween {
-            let t = min(1, (now - tween.start) / (1.0 / 30))
-            presentation = tween.from + (tween.to - tween.from) * t
-            if t >= 1 { self.tween = nil }
+            // 손가락을 시간 기준으로 쫓아감 (1/30초 선형 따라가기와 같은 늦음 ≈ 1/60초).
+            // 이벤트마다 애니메이션을 새로 시작하면 실기기(120Hz, 이벤트가 프레임 직전에 옴)에서 매번 거의 처음부터라 한참 늦게 따라감
+            let k = 1 - exp(-dt / (1.0 / 60))
+            presentation += (tween.to - presentation) * k
+            if abs(tween.to - presentation) < 1e-5 {
+                presentation = tween.to
+                self.tween = nil
+            }
         } else if let spring {
             let omega = 150.0.squareRoot()
             let s = now - spring.start
