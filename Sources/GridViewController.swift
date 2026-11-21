@@ -2688,7 +2688,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     /// 가는 칸 수가 정해지면 그 배치의 줄 시작을 맞춰 둠. 순정 녹화(번호 사진, 손가락을 왼쪽·가운데·오른쪽에 두고)에서 읽은 규칙:
-    ///  · 칸이 많아지는 쪽(5 → 15): 화면을 나눈 구역(15 ÷ 5 = 3구역) 가운데 손가락이 있는 구역에 지금 보던 줄이 그대로 들어가게
+    ///  · 칸이 많아지는 쪽(5 → 15): 15 ÷ 5 = 3구역 가운데 손가락 쪽 구역에 지금 보던 줄이 그대로 들어가게 (직전 배치를 다시 쓰지 않음)
     ///  · 칸이 적어지는 쪽(15 → 5): 잡은 사진이 손가락 밑 열에 오게
     private func phaseTarget(_ state: inout PinchState) {
         guard metalView != nil, isRoot, !Prefs.aspectGrid, let target = state.target, state.phasedFor != target,
@@ -2700,7 +2700,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         var column: Int
         if to > from, to % from == 0 {
             let blocks = to / from
-            let block = min(blocks - 1, Int(x / width * CGFloat(blocks)))
+            // 구역 고르기: 웬만하면 가운데, 화면 끝에 바짝 붙어야 그쪽 구역 (순정: 3구역일 때 경계가 화면의 1/4, 3/4 지점.
+            // x = 45 → 왼쪽, 100·118·197·275·293 → 가운데, 300 → 오른쪽)
+            let block = min(blocks - 1, max(0, Int((x / width * CGFloat(blocks - 1)).rounded())))
             column = block * from + gridLayout.column(of: state.anchor, columns: from)
         } else {
             column = Int(x / width * CGFloat(to))
