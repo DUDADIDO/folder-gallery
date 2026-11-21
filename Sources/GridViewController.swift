@@ -1972,6 +1972,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             holder.registerForTraitChanges([UITraitTabAccessoryEnvironment.self]) { [weak self] (view: UIView, _: UITraitCollection) in
                 guard let self, view.traitCollection.tabAccessoryEnvironment == .regular,
                       !self.accessoryAlwaysNeeded else { return }
+                // 위로 넘기는 중에는 그대로 둠: 막 붙였을 때(탭 막대가 아직 안 줄어듦)도 여기로 와서,
+                // 빼면 다음 프레임에 또 붙이고 빼기를 되풀이해 스크롤이 느려짐. 멈추면 그때 봄
+                if self.scrollingUp, self.collectionView.isTracking || self.collectionView.isDecelerating { return }
                 self.showAccessory(false)
             }
         }
@@ -2014,6 +2017,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     private var lastOffsetForAccessory: CGFloat = 0
+    private var scrollingUp = false
 
     /// 위로(옛 사진 쪽) 스크롤하기 시작하면 붙여 둠 → 시스템이 탭 막대를 줄이며 옆에 붙임
     private func trackScrollForAccessory() {
@@ -2025,7 +2029,12 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // 맨 아래 근처(끝에서 튕겨 돌아오는 것 포함)는 위로 가는 것으로 치지 않음:
         // 거기서는 탭 막대가 펴져 있어서 붙이면 두 줄이 됨
         let bottom = collectionView.contentSize.height - collectionView.bounds.height + collectionView.adjustedContentInset.bottom
-        if y < lastOffsetForAccessory - 2, y < bottom - 80 { showAccessory(true) }
+        if y < lastOffsetForAccessory - 2, y < bottom - 80 {
+            scrollingUp = true
+            showAccessory(true)
+        } else if y > lastOffsetForAccessory + 2 {
+            scrollingUp = false
+        }
         lastOffsetForAccessory = y
     }
 
