@@ -2744,22 +2744,23 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let finger = CGPoint(x: origin.x + state.fingerX - collectionView.contentOffset.x, y: origin.y + state.fingerY)
         // 칸 자리를 프레임마다 다시 잡으면(15·31칸은 수백~2천 칸) 손가락을 못 따라가 버벅임.
         // 자리는 가끔만 잡고(조금 작게 잡아 둠), 그 사이는 격자 전체를 손가락 중심으로 키워서 보여 줌
-        let wantsStrips = isRoot && CGFloat(columns) / want >= 12 && PhotoGridLayout.isCompact(columns)
-            && !Prefs.aspectGrid && !GridViewController.oldThumbPath
-        let needsLayout = pinchLaid?.columns != columns || want < (pinchLaid?.scale ?? 0) || want > (pinchLaid?.scale ?? 0) * 1.7
+        // Metal 로 그리면 촘촘한 배치(15·31칸)는 얼마나 키우든 Metal 로, 프레임마다 정확한 크기로 (뷰가 없어서 쌈)
+        let exact = metalView != nil && isRoot && PhotoGridLayout.isCompact(columns) && !Prefs.aspectGrid
+        let wantsStrips = exact || (isRoot && CGFloat(columns) / want >= 12 && PhotoGridLayout.isCompact(columns)
+            && !Prefs.aspectGrid && !GridViewController.oldThumbPath)
+        let needsLayout = exact || pinchLaid?.columns != columns || want < (pinchLaid?.scale ?? 0) || want > (pinchLaid?.scale ?? 0) * 1.7
             || wantsStrips != gridLayout.zoomStrips
         if needsLayout {
             // 칸이 적으면(크게 보임) 여유를 적게 둬서 덜 흐리게
-            let scale = want * (columns >= 9 ? 0.8 : 0.92)
+            let scale = exact ? want : want * (columns >= 9 ? 0.8 : 0.92)
             let columnsChanged = pinchLaid?.columns != columns
             collectionView.transform = .identity
             // 한 줄 12칸부터는 줄로 (칸 셀을 수백 개 만드느라 끊기지 않게. 손을 떼면 칸으로 선명하게)
             // 화면 한 줄에 12칸 넘게 보일 때 (15칸 배치를 1.25배까지 키운 것, 31칸 배치는 2.5배까지)
-            gridLayout.zoomStrips = isRoot && CGFloat(columns) / want >= 12 && PhotoGridLayout.isCompact(columns)
-                && !Prefs.aspectGrid && !GridViewController.oldThumbPath
+            gridLayout.zoomStrips = wantsStrips
             // 촘촘한 배치(틈 없음)를 키우면 틈이 서서히 생김: 1배에 0, 약 2.3배부터 화면에서 2pt (순정 녹화: 키운 배치에 흰 줄)
             var gap: CGFloat = 0
-            if PhotoGridLayout.isCompact(columns), !gridLayout.zoomStrips {
+            if PhotoGridLayout.isCompact(columns), !gridLayout.zoomStrips || exact {
                 gap = min(2, max(0, (want - 1) * 1.5)) * scale / want
             }
             gridLayout.zoom = PhotoGridLayout.Zoom(columns: columns, scale: scale, anchorX: state.fingerX, gap: gap)
@@ -2908,7 +2909,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let newColumns = levels[index]
         let offset = anchoredOffset(columns: newColumns, scale: 1, state)
         // 31칸으로 끝나면 바로 줄 모드로 (칸 2천 개를 만들지 않음. 표에 없는 사진이 있으면 뒤에 칸으로 되돌아감)
-        gridLayout.strips = newColumns == PhotoGridLayout.denseColumns && isRoot && moments == nil && !selecting
+        gridLayout.strips = (newColumns == PhotoGridLayout.denseColumns || (metalView != nil && PhotoGridLayout.isCompact(newColumns)))
+            && isRoot && moments == nil && !selecting
             && !Prefs.aspectGrid && !GridViewController.oldThumbPath
         gridLayout.zoom = nil
         gridLayout.zoomStrips = false
@@ -3462,6 +3464,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let bounds = collectionView.bounds
         var tiles: [(frame: CGRect, slot: Int32)] = []
         tiles.reserveCapacity(2400)
+        var indexes: [Int] = []
+        indexes.reserveCapacity(2400)
         var missing = false
         gridLayout.forEachTile(in: bounds) { section, item, frame in
             guard section < sections.count else { return }
@@ -3474,6 +3478,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 if slot >= 0 { metalSlots[index] = slot } else { missing = true }
             }
             tiles.append((frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY), slot))
+            indexes.append(index)
         }
         if missing, gridLayout.zoom == nil {
             stripMissing = true
@@ -3482,15 +3487,41 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         #if DEBUG
         if metalLogged != tiles.count { metalLogged = tiles.count; NSLog("GALDBG metal tiles %d missing %d frame %@ hidden %d", tiles.count, missing ? 1 : 0, NSCoder.string(for: metal.frame), metal.isHidden ? 1 : 0) }
         #endif
-        metal.show(tiles, background: UIColor.systemBackground.resolvedColor(with: traitCollection),
-                   empty: UIColor.secondarySystemBackground.resolvedColor(with: traitCollection))
+        let wanted = metal.show(tiles, background: UIColor.systemBackground.resolvedColor(with: traitCollection),
+                                empty: UIColor.secondarySystemBackground.resolvedColor(with: traitCollection))
+        // 큰 칸에 필요한 고화질 그림을 디스크 썸네일에서 풀어 올림 (한꺼번에 너무 많이 걸지 않음)
+        guard !wanted.isEmpty, metalHiPending.count < 300 else { return }
+        var indexOf: [Int32: Int] = [:]
+        for (position, tile) in tiles.enumerated() where tile.slot >= 0 { indexOf[tile.slot] = indexes[position] }
+        let version = list.version
+        for slot in wanted where !metalHiPending.contains(slot) {
+            guard metalHiPending.count < 600, let index = indexOf[slot], index < list.count else { continue }
+            metalHiPending.insert(slot)
+            ThumbStore.shared.pixels(list[index], side: GridMetalView.hiTile) { [weak self] data in
+                guard let self else { return }
+                self.metalHiPending.remove(slot)
+                guard let data, self.list.version == version else { return }
+                self.metalView?.putHi(Int(slot), data)
+                // 여러 장이 한꺼번에 와도 한 번만 다시 그림
+                if !self.metalRedrawQueued {
+                    self.metalRedrawQueued = true
+                    DispatchQueue.main.async { [weak self] in
+                        self?.metalRedrawQueued = false
+                        self?.refreshMetal()
+                    }
+                }
+            }
+        }
     }
+    private var metalHiPending = Set<Int32>()
+    private var metalRedrawQueued = false
 
     // MARK: 줄 모드 (31칸을 빠르게 넘기는 동안만)
 
     /// 줄 모드로 그려도 되는 상태: 끝까지 오므린 보관함, 고르는 중·칸 크기 바꾸는 중 아님, 정사각형으로 채우는 칸
     private var canUseStrips: Bool {
-        isRoot && columns == PhotoGridLayout.denseColumns && moments == nil && !selecting && !isPinching
+        isRoot && (columns == PhotoGridLayout.denseColumns || (metalView != nil && PhotoGridLayout.isCompact(columns)))
+            && moments == nil && !selecting && !isPinching
             && gridLayout.zoom == nil && !Prefs.aspectGrid && !GridViewController.oldThumbPath
             && view.window != nil && navigationController?.topViewController === self && presentedViewController == nil
     }
