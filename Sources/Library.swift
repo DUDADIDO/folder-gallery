@@ -1,3 +1,4 @@
+import ImageIO
 import Photos
 import UIKit
 
@@ -858,17 +859,19 @@ final class ThumbStore {
     static let pixel: CGFloat = 80
 
     private let folder: URL
-    private let io = DispatchQueue(label: "gallery.thumbstore.io", qos: .userInitiated, attributes: .concurrent)
     private let builder = DispatchQueue(label: "gallery.thumbstore.build", qos: .utility)
     private let memory = NSCache<NSString, UIImage>()
     private let lock = NSLock()
     private var token = 0
+    /// 촘촘한 칸이 그림 없이 나온 횟수 (빠른 스크롤에서 빈 칸이 보이는 정도. 측정용)
+    static var misses = 0
 
     private init() {
         folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("thumbs", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        memory.countLimit = 8000
+        memory.countLimit = 12000
+        memory.totalCostLimit = 120 << 20   // 풀어 둔 그림 120MB 까지
         NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil,
                                                queue: .main) { [weak self] _ in self?.memory.removeAllObjects() }
     }
@@ -880,27 +883,123 @@ final class ThumbStore {
         return "\(id)_\(stamp).jpg"
     }
 
+    /// 메모리에 둘 한 변 (화소): 31칸(약 39화소)은 절반으로 줄여 풀어 둠 (메모리 1/4, 풀기도 빠름)
+    static func side(for size: CGSize) -> Int { size.width <= 40 ? 40 : Int(pixel) }
+
+    private func memoryKey(_ name: String, _ side: Int) -> NSString { "\(side)|\(name)" as NSString }
+
+    /// 풀린 화소 표에 있는 아주 작은 그림 (읽거나 푸는 일 없이 바로)
+    func instant(_ asset: PHAsset) -> UIImage? { ThumbTable.shared.image(name(asset)) }
+
     /// 이미 메모리에 풀어 둔 것 (바로)
-    func cached(_ asset: PHAsset) -> UIImage? {
-        memory.object(forKey: name(asset) as NSString)
+    func cached(_ asset: PHAsset, side: Int) -> UIImage? {
+        memory.object(forKey: memoryKey(name(asset), side))
     }
 
+    // MARK: 디스크에서 읽기
+    // 애플 문서(UIImage.preparingForDisplay): 많은 그림을 동시 큐에서 풀면 스레드가 너무 많아져 느려짐 → 직렬 큐 하나.
+    // 지금 화면이 부른 것(급한 것)은 나중에 부른 것부터, 스크롤 앞쪽 미리 올리기는 그 뒤에 차례로.
+
+    private struct Job { let asset: PHAsset; let side: Int; let key: String? }
+    private let work = DispatchQueue(label: "gallery.thumbstore.decode", qos: .userInitiated)
+    private var urgent: [Job] = []          // lock
+    private var ahead: [Job] = []           // lock
+    private var aheadAt = 0                 // lock
+    private var wanted = Set<String>()      // lock
+    private var running = false             // lock
+    private var callbacks: [String: [(UIImage?) -> Void]] = [:]   // 메인 스레드만
+
     /// 디스크에서 읽음 (없으면 nil). done 은 메인 스레드에서
-    func load(_ asset: PHAsset, done: @escaping (UIImage?) -> Void) {
-        let key = name(asset)
-        if let image = memory.object(forKey: key as NSString) {
+    func load(_ asset: PHAsset, side: Int, done: @escaping (UIImage?) -> Void) {
+        let key = memoryKey(name(asset), side)
+        if let image = memory.object(forKey: key) {
             done(image)
             return
         }
-        let url = folder.appendingPathComponent(key)
-        io.async { [weak self] in
-            guard let data = try? Data(contentsOf: url), let image = UIImage(data: data)?.preparingForDisplay() else {
-                DispatchQueue.main.async { done(nil) }
-                return
-            }
-            self?.memory.setObject(image, forKey: key as NSString)
-            DispatchQueue.main.async { done(image) }
+        let id = key as String
+        if callbacks[id] != nil {
+            callbacks[id]?.append(done)
+            return
         }
+        callbacks[id] = [done]
+        lock.lock()
+        wanted.insert(id)
+        urgent.append(Job(asset: asset, side: side, key: id))
+        let start = !running
+        running = true
+        lock.unlock()
+        if start { work.async { [weak self] in self?.drain() } }
+    }
+
+    /// 화면에서 나간 칸이 부른 것은 읽지 않음
+    func cancel(_ asset: PHAsset, side: Int) {
+        let id = memoryKey(name(asset), side) as String
+        // 그 칸만 기다리던 것일 때만 (다른 곳도 기다리면 그대로 읽음)
+        guard callbacks[id]?.count == 1 else { return }
+        callbacks[id] = nil
+        lock.lock(); wanted.remove(id); lock.unlock()
+    }
+
+    /// 스크롤 앞쪽을 미리 메모리에 (차례 = 급한 순서). 새로 부르면 앞의 목록은 버림
+    func preheat(_ assets: [PHAsset], side: Int) {
+        lock.lock()
+        ahead = assets.map { Job(asset: $0, side: side, key: nil) }
+        aheadAt = 0
+        let start = !running && !ahead.isEmpty
+        if start { running = true }
+        lock.unlock()
+        if start { work.async { [weak self] in self?.drain() } }
+    }
+
+    private func drain() {
+        var finished: [(String, UIImage?)] = []
+        func flush() {
+            guard !finished.isEmpty else { return }
+            let batch = finished
+            finished.removeAll()
+            // 한 장마다 메인으로 넘기면 2천 번 → 한 번에 묶어서
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                for (id, image) in batch { self.callbacks.removeValue(forKey: id)?.forEach { $0(image) } }
+            }
+        }
+        while true {
+            lock.lock()
+            var job: Job?
+            while let last = urgent.popLast() {
+                if let key = last.key, wanted.remove(key) != nil { job = last; break }
+            }
+            let isUrgent = job != nil
+            if job == nil, aheadAt < ahead.count {
+                job = ahead[aheadAt]
+                aheadAt += 1
+            }
+            if job == nil { running = false }
+            lock.unlock()
+            if !isUrgent || finished.count >= 64 { flush() }
+            guard let job else { return }
+            autoreleasepool {
+                let file = name(job.asset)
+                let key = memoryKey(file, job.side)
+                var image = memory.object(forKey: key)
+                if image == nil, let made = decode(folder.appendingPathComponent(file), side: job.side) {
+                    memory.setObject(made, forKey: key, cost: job.side * job.side * 4)
+                    image = made
+                }
+                if let id = job.key { finished.append((id, image)) }
+            }
+        }
+    }
+
+    /// 화면에 바로 그릴 수 있게 풀어서 (작은 칸은 풀 때부터 절반 크기로)
+    private func decode(_ url: URL, side: Int) -> UIImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                        kCGImageSourceShouldCacheImmediately: true,
+                                        kCGImageSourceCreateThumbnailWithTransform: true,
+                                        kCGImageSourceThumbnailMaxPixelSize: side]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
     }
 
     /// 없는 것만 뒤에서 조금씩 만듦 (최신 사진부터). 다 만들면 지워진 사진의 파일을 정리.
@@ -922,16 +1021,28 @@ final class ThumbStore {
             for index in stride(from: assets.count - 1, through: 0, by: -1) {
                 if self.cancelled(mine) { return }
                 let name = names[index]
-                if existing.contains(name) { continue }
+                if existing.contains(name) {
+                    // 전에 만든 JPEG 은 있는데 바로 그리는 표에는 없으면 채움
+                    if !ThumbTable.shared.has(name) {
+                        autoreleasepool {
+                            if let image = self.decode(folder.appendingPathComponent(name), side: Int(ThumbStore.pixel) * 2) {
+                                ThumbTable.shared.put(name, image)
+                            }
+                        }
+                    }
+                    continue
+                }
                 autoreleasepool {
                     var made: UIImage?
                     PHImageManager.default().requestImage(for: assets[index], targetSize: size, contentMode: .aspectFill,
                                                           options: options) { image, _ in made = image }
-                    if let data = made?.jpegData(compressionQuality: 0.6) {
+                    if let made, let data = made.jpegData(compressionQuality: 0.6) {
                         try? data.write(to: folder.appendingPathComponent(name), options: .atomic)
+                        ThumbTable.shared.put(name, made)
                     }
                 }
             }
+            ThumbTable.shared.keepOnly(Set(names))
             // 보관함에서 빠진 사진(지움·편집 전 것)의 파일 정리
             let keep = Set(names)
             for file in existing where !keep.contains(file) {
@@ -943,5 +1054,149 @@ final class ThumbStore {
     private func cancelled(_ mine: Int) -> Bool {
         lock.lock(); defer { lock.unlock() }
         return mine != token
+    }
+}
+
+/// 아주 작은 썸네일(한 변 40화소)을 풀린 화소 그대로 한 파일에 줄지어 두고, 메모리에 비춰(mmap) 바로 그림.
+/// JPEG 을 읽어 푸는 일이 없어서 31칸(화면에 2천 장)을 아무리 빨리 넘겨도 빈 칸이 안 나옴.
+/// 15칸에서는 선명한 그림이 오기 전에 먼저 보여 줄 그림으로 씀
+/// (애플 문서: 받는 동안은 바로 그릴 수 있는 작은 그림을 먼저 보여 줄 것).
+final class ThumbTable {
+    static let shared = ThumbTable()
+    static let side = 40
+    private static let slotBytes = side * side * 4
+    private static let grow = 4096   // 한 번에 늘리는 칸 수
+
+    private let dataURL: URL
+    private let indexURL: URL
+    private let lock = NSLock()
+    private var slots: [String: Int] = [:]
+    private var free: [Int] = []
+    private var count = 0            // 다음 새 칸 번호
+    private var fd: Int32 = -1
+    private var base: UnsafeMutableRawPointer?
+    private var capacity = 0         // 비춰 둔 칸 수
+    private var unsaved = 0
+    private let images = NSCache<NSNumber, UIImage>()
+    private let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    private let bitmap = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+
+    private init() {
+        let folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        dataURL = folder.appendingPathComponent("thumbtable40.bin")
+        indexURL = folder.appendingPathComponent("thumbtable40.plist")
+        images.countLimit = 6000
+        fd = open(dataURL.path, O_RDWR | O_CREAT, 0o644)
+        if fd >= 0, let data = try? Data(contentsOf: indexURL),
+           let saved = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+           let map = saved["slots"] as? [String: Int] {
+            var size = stat()
+            let onDisk = fstat(fd, &size) == 0 ? Int(size.st_size) / ThumbTable.slotBytes : 0
+            // 파일보다 큰 번호는 버림 (파일이 지워졌거나 잘린 때)
+            slots = map.filter { $0.value < onDisk }
+            free = (saved["free"] as? [Int] ?? []).filter { $0 < onDisk }
+            count = min(saved["count"] as? Int ?? 0, onDisk)
+        }
+        if fd >= 0 { map(count + ThumbTable.grow) }
+        NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil,
+                                               queue: .main) { [weak self] _ in self?.images.removeAllObjects() }
+    }
+
+    /// lock 을 잡은 채로 (또는 init 에서) 부름. 앞서 비춘 곳은 그대로 둠 (이미 만든 그림이 가리키고 있음)
+    private func map(_ wanted: Int) {
+        let bytes = wanted * ThumbTable.slotBytes
+        var size = stat()
+        if fstat(fd, &size) == 0, Int(size.st_size) < bytes { ftruncate(fd, off_t(bytes)) }
+        guard let pointer = mmap(nil, bytes, PROT_READ, MAP_SHARED, fd, 0), pointer != MAP_FAILED else { return }
+        base = pointer
+        capacity = wanted
+    }
+
+    func has(_ name: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return slots[name] != nil
+    }
+
+    /// 바로 그릴 수 있는 그림 (없으면 nil). 메인 스레드에서
+    func image(_ name: String) -> UIImage? {
+        lock.lock()
+        let slot = slots[name]
+        let base = self.base, capacity = self.capacity
+        lock.unlock()
+        guard let slot, let base, slot < capacity else { return nil }
+        let key = NSNumber(value: slot)
+        if let made = images.object(forKey: key) { return made }
+        let side = ThumbTable.side
+        guard let provider = CGDataProvider(dataInfo: nil, data: base + slot * ThumbTable.slotBytes, size: ThumbTable.slotBytes,
+                                            releaseData: { _, _, _ in }),
+              let cg = CGImage(width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: side * 4,
+                               space: space, bitmapInfo: bitmap, provider: provider, decode: nil,
+                               shouldInterpolate: true, intent: .defaultIntent) else { return nil }
+        let image = UIImage(cgImage: cg)
+        images.setObject(image, forKey: key)
+        return image
+    }
+
+    /// 가운데를 정사각형으로 잘라 40화소로 줄여 적음 (뒤 스레드에서)
+    func put(_ name: String, _ source: UIImage) {
+        let side = ThumbTable.side
+        guard fd >= 0, source.size.width > 0, source.size.height > 0 else { return }
+        // 방향까지 반영해 정사각형으로
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let square = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { _ in
+            let scale = max(CGFloat(side) / source.size.width, CGFloat(side) / source.size.height)
+            let size = CGSize(width: source.size.width * scale, height: source.size.height * scale)
+            source.draw(in: CGRect(x: (CGFloat(side) - size.width) / 2, y: (CGFloat(side) - size.height) / 2,
+                                   width: size.width, height: size.height))
+        }
+        guard let cg = square.cgImage,
+              let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+                                      space: space, bitmapInfo: bitmap.rawValue) else { return }
+        context.draw(cg, in: CGRect(x: 0, y: 0, width: side, height: side))
+        guard let pixels = context.data else { return }
+
+        lock.lock()
+        let slot: Int
+        if let old = slots[name] {
+            slot = old
+        } else if let reused = free.popLast() {
+            slot = reused
+        } else {
+            slot = count
+            count += 1
+        }
+        if slot >= capacity { map(slot + ThumbTable.grow) }
+        lock.unlock()
+        images.removeObject(forKey: NSNumber(value: slot))
+        guard pwrite(fd, pixels, ThumbTable.slotBytes, off_t(slot * ThumbTable.slotBytes)) == ThumbTable.slotBytes else { return }
+        lock.lock()
+        slots[name] = slot
+        unsaved += 1
+        let saveNow = unsaved >= 500
+        lock.unlock()
+        if saveNow { save() }
+    }
+
+    /// 보관함에 없는 사진의 칸은 비워 다음에 다시 씀
+    func keepOnly(_ names: Set<String>) {
+        lock.lock()
+        for (name, slot) in slots where !names.contains(name) {
+            slots[name] = nil
+            free.append(slot)
+        }
+        lock.unlock()
+        save()
+    }
+
+    func save() {
+        lock.lock()
+        let plist: [String: Any] = ["slots": slots, "free": free, "count": count]
+        unsaved = 0
+        lock.unlock()
+        if let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0) {
+            try? data.write(to: indexURL, options: .atomic)
+        }
     }
 }

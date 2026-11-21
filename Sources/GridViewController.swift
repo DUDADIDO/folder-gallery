@@ -70,6 +70,8 @@ final class AssetCell: UICollectionViewCell {
     }
 
     var assetID: String?
+    /// 디스크 썸네일을 기다리는 중인 사진 (촘촘한 칸)
+    var diskAsset: PHAsset?
     var requestID: PHImageRequestID = PHInvalidImageRequestID
 
     /// 확대 전환이 시작하고 돌아올 view
@@ -1644,6 +1646,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        #if DEBUG
+        if scrollView === collectionView { hitchStart() }
+        #endif
         if customBarHold, scrollView === collectionView {
             customBarHold = false
             // 넘길 때 [년 | 월 | 전체] 를 붙여 둠 (위로 스크롤하면 시스템이 줄이며 한 줄로 합침)
@@ -1765,11 +1770,19 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
         guard scrollView === collectionView else { return }
+        #if DEBUG
+        hitchStop()
+        #endif
+        dropAccessoryIfTabBarExpanded()
         warmDenseCache()
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
         guard scrollView === collectionView, !decelerate else { return }
+        #if DEBUG
+        hitchStop()
+        #endif
+        dropAccessoryIfTabBarExpanded()
         warmDenseCache()
     }
 
@@ -1780,6 +1793,102 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         updateYearChip()
         let text = overlaySubtitle()
         if text != titleOverlay.subtitle { titleOverlay.subtitle = text }
+        preheatDense()
+        #if DEBUG
+        let now = CACurrentMediaTime()
+        if now - missLogAt > 0.5, ThumbStore.misses != missLogged {
+            NSLog("GALDBG miss +%d (columns %d)", ThumbStore.misses - missLogged, columns)
+            missLogged = ThumbStore.misses
+            missLogAt = now
+        }
+        #endif
+    }
+    #if DEBUG
+    private var missLogAt: CFTimeInterval = 0
+    private var missLogged = 0
+    /// 측정용: 고치기 전 방식(표·미리 올리기 없이)으로 돌려 견줌
+    static let oldThumbPath = ProcessInfo.processInfo.environment["NOPREHEAT"] != nil
+    // 스크롤하는 동안 늦은 프레임 수 (25ms 넘게 걸린 것)
+    private var hitchLink: CADisplayLink?
+    private var hitchLast: CFTimeInterval = 0
+    private var hitchFrames = 0, hitchLong = 0
+    private var hitchWorst: CFTimeInterval = 0, hitchLost: CFTimeInterval = 0
+    @objc private func hitchTick(_ link: CADisplayLink) {
+        if hitchLast > 0 {
+            let gap = link.timestamp - hitchLast
+            hitchFrames += 1
+            if gap > 0.025 { hitchLong += 1; hitchLost += gap - 1.0 / 60 }
+            hitchWorst = max(hitchWorst, gap)
+        }
+        hitchLast = link.timestamp
+    }
+    private func hitchStart() {
+        guard hitchLink == nil else { return }
+        hitchLast = 0; hitchFrames = 0; hitchLong = 0; hitchWorst = 0; hitchLost = 0
+        let link = CADisplayLink(target: self, selector: #selector(hitchTick(_:)))
+        link.add(to: .main, forMode: .common)
+        hitchLink = link
+    }
+    private func hitchStop() {
+        guard let link = hitchLink else { return }
+        link.invalidate()
+        hitchLink = nil
+        NSLog("GALDBG hitch columns %d frames %d late %d lost %.0fms worst %.0fms", columns, hitchFrames, hitchLong,
+              hitchLost * 1000, hitchWorst * 1000)
+    }
+    #else
+    static let oldThumbPath = false
+    #endif
+
+    /// 촘촘한 칸(15·31칸): 스크롤하는 쪽 앞 화면들의 썸네일을 미리 메모리에 올려 둠.
+    /// 애플 PhotoKit 예제(preheat rect)와 같은 방식: 보이는 곳 앞뒤로 창을 두고, 창이 화면 1/3 넘게 움직이면 새로
+    private var preheatedAt: CGFloat?
+    private var preheatedColumns = 0
+    private func preheatDense(force: Bool = false) {
+        if GridViewController.oldThumbPath { return }
+        guard PhotoGridLayout.isCompact(columns), moments == nil, gridLayout.zoom == nil, !list.isEmpty,
+              !sections.isEmpty, collectionView.bounds.height > 0 else { return }
+        let bounds = collectionView.bounds
+        let y = bounds.minY
+        let down: Bool
+        if let last = preheatedAt, preheatedColumns == columns, !force {
+            guard abs(y - last) > bounds.height / 3 else { return }
+            down = y > last
+        } else {
+            down = false   // 처음: 최신이 아래라 위(옛 사진) 쪽으로 넘기는 일이 많음
+        }
+        preheatedAt = y
+        preheatedColumns = columns
+        // 화면 위·아래 끝의 칸 → 한 화면에 몇 장인지, 번호가 아래로 갈수록 커지는지
+        let inset = gridLayout.side(columns: columns) / 2
+        func index(at py: CGFloat) -> Int? {
+            for x in [bounds.midX, inset, bounds.maxX - inset] {
+                if let path = collectionView.indexPathForItem(at: CGPoint(x: x, y: py)) { return flatIndex(path) }
+            }
+            return nil
+        }
+        guard let top = index(at: bounds.minY + bounds.height * 0.3), let bottom = index(at: bounds.maxY - bounds.height * 0.3),
+              top != bottom else { return }
+        let perScreen = Int((CGFloat(abs(bottom - top)) / 0.4).rounded())
+        let grows = bottom > top
+        let middle = (top + bottom) / 2
+        // 가는 쪽으로 3화면, 반대쪽 1화면 (가까운 것부터)
+        let forward = (down == grows) ? 1 : -1
+        var order: [Int] = []
+        order.reserveCapacity(perScreen * 4)
+        let aheadCount = perScreen * 7 / 2, behindCount = perScreen * 3 / 2
+        for step in 0..<aheadCount {
+            let i = middle + forward * step
+            if i >= 0, i < list.count { order.append(i) }
+            if step > 0, step < behindCount {
+                let j = middle - forward * step
+                if j >= 0, j < list.count { order.append(j) }
+            }
+        }
+        // 31칸은 풀린 화소 표에서 바로 그려서 미리 올릴 것이 없음
+        let side = ThumbStore.side(for: thumbSize)
+        guard side > ThumbTable.side || Prefs.aspectGrid else { return }
+        ThumbStore.shared.preheat(order.map { list[$0] }, side: side)
     }
 
     /// 썸네일을 받을 크기: 지금 칸 수의 한 칸 (1칸이면 화면 너비). 칸 수가 정해질 때만 바뀜 (손가락을 움직이는 동안은 그대로)
@@ -1791,6 +1900,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         thumbSize = PhotoGridLayout.isCompact(columns) ? compactThumbSize(columns)
             : CGSize(width: max(40, view.bounds.width / CGFloat(columns)) * scale, height: max(40, view.bounds.width / CGFloat(columns)) * scale)
         warmDenseCache()
+        DispatchQueue.main.async { [weak self] in self?.preheatDense(force: true) }
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -1912,8 +2022,18 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             return
         }
         let y = collectionView.contentOffset.y
-        if y < lastOffsetForAccessory - 2 { showAccessory(true) }
+        // 맨 아래 근처(끝에서 튕겨 돌아오는 것 포함)는 위로 가는 것으로 치지 않음:
+        // 거기서는 탭 막대가 펴져 있어서 붙이면 두 줄이 됨
+        let bottom = collectionView.contentSize.height - collectionView.bounds.height + collectionView.adjustedContentInset.bottom
+        if y < lastOffsetForAccessory - 2, y < bottom - 80 { showAccessory(true) }
         lastOffsetForAccessory = y
+    }
+
+    /// 스크롤이 멈췄을 때 탭 막대가 펴져 있으면 [년 | 월 | 전체] 를 뺌 (순정: 펴진 탭 막대만)
+    private func dropAccessoryIfTabBarExpanded() {
+        guard usesNativeModeBar, #available(iOS 26.0, *), let tabs = tabBarController, tabs.bottomAccessory != nil,
+              accessorySegments.traitCollection.tabAccessoryEnvironment == .regular else { return }
+        showAccessory(false)
     }
 
     /// 다른 탭으로 가면 그 탭에는 [년 | 월 | 전체] 가 없고 탭 막대도 줄어들지 않음
@@ -2795,12 +2915,26 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 Thumbs.manager.cancelImageRequest(cell.requestID)
                 cell.requestID = PHInvalidImageRequestID
             }
-            if let ready = DenseThumbs.shared.image(for: id, size: thumbSize) ?? ThumbStore.shared.cached(asset) {
+            let side = ThumbStore.side(for: thumbSize)
+            if let waiting = cell.diskAsset, waiting.localIdentifier != id {
+                ThumbStore.shared.cancel(waiting, side: side)   // 화면에서 나간 칸이 부른 것
+            }
+            cell.diskAsset = nil
+            if let ready = DenseThumbs.shared.image(for: id, size: thumbSize) ?? ThumbStore.shared.cached(asset, side: side) {
                 cell.imageView.image = ready
                 return
             }
+            // 풀린 화소 표의 작은 그림은 바로 (31칸은 이게 제 크기, 15칸은 선명한 것이 뒤따라 옴)
+            if !cell.aspectFit, !GridViewController.oldThumbPath, let small = ThumbStore.shared.instant(asset) {
+                cell.imageView.image = small
+                if side <= ThumbTable.side { return }
+            } else {
+                ThumbStore.misses += 1
+            }
+            cell.diskAsset = asset
             // 디스크에 만들어 둔 작은 썸네일이 있으면 그것 (사진 앱에 묻는 것보다 훨씬 빠름), 없으면 사진 앱에
-            ThumbStore.shared.load(asset) { [weak self, weak cell] image in
+            ThumbStore.shared.load(asset, side: side) { [weak self, weak cell] image in
+                if let cell, cell.diskAsset?.localIdentifier == id { cell.diskAsset = nil }
                 guard let cell, cell.assetID == id else { return }
                 if let image {
                     cell.imageView.image = image
@@ -3973,7 +4107,7 @@ final class DenseThumbs {
             let id = key(asset.localIdentifier, size)
             guard images[id] == nil, !pending.contains(id) else { continue }
             pending.insert(id)
-            ThumbStore.shared.load(asset) { [weak self] disk in
+            ThumbStore.shared.load(asset, side: ThumbStore.side(for: size)) { [weak self] disk in
                 guard let self else { return }
                 if let disk {
                     self.pending.remove(id)
