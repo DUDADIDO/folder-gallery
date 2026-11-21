@@ -2697,6 +2697,14 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         removePinchFade()
         // Metal 로 두 배치를 직접 섞는 중이면 화면을 떠서 겹칠 필요가 없음
         if metalView != nil, isRoot, !Prefs.aspectGrid, levels[state.base] > 1, state.target.map({ levels[$0] > 1 }) ?? true {
+            if state.shown != index {
+                metalFade = (state.shown, CACurrentMediaTime())
+                if metalFadeLink == nil {
+                    let link = CADisplayLink(target: self, selector: #selector(metalFadeTick))
+                    link.add(to: .main, forMode: .common)
+                    metalFadeLink = link
+                }
+            }
             state.shown = index
             return
         }
@@ -2800,28 +2808,37 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             for chip in boundaryChips.values { chip.transform = inverse }
         }
         if metalPinch {
-            // 아래: 칸 수가 많은 쪽 배치를 키운 것 (화면을 늘 덮음). 위: 적은 쪽 배치, 화면을 덮어 갈수록 진해짐
-            var layers: [(zoom: PhotoGridLayout.Zoom, offset: CGFloat, alpha: Float)] = []
+            // 순정처럼: 늘 한 배치만 또렷하게 그리고(손가락 밑 줄은 제자리), 배치가 바뀌는 순간에만
+            // 0.3초 동안 흐려지며 바뀜 (순정 alphaModeTransitionDuration 0.3, maxBlurRadius 5).
+            // 전에는 손가락 진행에 따라 두 배치를 오래 겹쳐서 사진이 이중으로 보이고 밀리는 것처럼 보였음
+            var layers: [(zoom: PhotoGridLayout.Zoom, offset: CGFloat, alpha: Float, blur: Float)] = []
             let side = pinchSide(state)
-            func layer(_ index: Int, _ alpha: Float) {
+            func layer(_ index: Int, _ alpha: Float, _ blur: Float) {
                 let count = levels[index]
                 let scale = side / max(1, levelSide(index))
                 var gap: CGFloat = 0
                 if PhotoGridLayout.isCompact(count) { gap = min(2, max(0, (scale - 1) * 1.5)) }
                 let zoom = PhotoGridLayout.Zoom(columns: count, scale: scale, anchorX: state.fingerX, gap: gap)
-                layers.append((zoom, anchoredOffset(columns: count, scale: scale, state), alpha))
+                layers.append((zoom, anchoredOffset(columns: count, scale: scale, state), alpha, blur))
             }
-            if let target = state.target {
-                let dense = levels[target] > levels[state.base] ? target : state.base
-                let sparse = dense == target ? state.base : target
-                let coverage = side / max(1, levelSide(sparse))
-                // 적은 쪽이 화면의 55% 를 덮을 때부터 보이기 시작해 다 덮으면 불투명 (부드럽게)
-                let x = min(1, max(0, (coverage - 0.55) / 0.42))
-                let alpha = Float(x * x * (3 - 2 * x))
-                if alpha < 0.999 { layer(dense, 1) }
-                if alpha > 0.003 { layer(sparse, alpha) }
+            let shown = levels.indices.contains(state.shown) ? state.shown : state.base
+            if let fade = metalFade, fade.from != shown, levels.indices.contains(fade.from), levels[fade.from] > 1 {
+                let t = (CACurrentMediaTime() - fade.start) / 0.3
+                if t >= 1 {
+                    metalFade = nil
+                    layer(shown, 1, 0)
+                } else {
+                    let eased = Float(t * t * (3 - 2 * t))
+                    let blur = Float(sin(Double.pi * t)) * 5
+                    // 칸 수 많은 쪽을 아래에 (화면을 다 덮음), 적은 쪽을 위에
+                    let dense = levels[fade.from] > levels[shown] ? fade.from : shown
+                    let sparse = dense == shown ? fade.from : shown
+                    layer(dense, 1, blur)
+                    layer(sparse, sparse == shown ? eased : 1 - eased, blur)
+                }
             } else {
-                layer(state.base, 1)
+                metalFade = nil
+                layer(shown, 1, 0)
             }
             metalLayers = layers
             metalRefreshHeld = false
@@ -2944,6 +2961,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         pinch = nil
         pinchLaid = nil
         metalLayers = []
+        metalFade = nil
+        metalFadeLink?.invalidate()
+        metalFadeLink = nil
         collectionView.transform = .identity
         metalView?.transform = .identity
         for chip in boundaryChips.values { chip.transform = .identity }
@@ -3488,7 +3508,18 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     #endif
 
     /// 핀치 중 Metal 로 겹쳐 그릴 배치들 (아래부터). 비어 있으면 지금 배치 하나
-    private var metalLayers: [(zoom: PhotoGridLayout.Zoom, offset: CGFloat, alpha: Float)] = []
+    private var metalLayers: [(zoom: PhotoGridLayout.Zoom, offset: CGFloat, alpha: Float, blur: Float)] = []
+    /// 핀치 중 배치가 바뀐 순간 (그 전 배치와 시각). 0.3초 동안 흐려지며 바뀜
+    private var metalFade: (from: Int, start: CFTimeInterval)?
+    private var metalFadeLink: CADisplayLink?
+    @objc private func metalFadeTick() {
+        guard pinch != nil, metalFade != nil else {
+            metalFadeLink?.invalidate()
+            metalFadeLink = nil
+            return
+        }
+        applyPinch()
+    }
 
     /// 칸 셀 없이 그리는 중이면 보이는 칸들을 Metal 뷰에 넘김 (스크롤·배치가 바뀔 때마다)
     private func refreshMetal() {
@@ -3512,7 +3543,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         var indexes: [Int] = []
         indexes.reserveCapacity(2400)
         var missing = false
-        func add(_ section: Int, _ item: Int, _ frame: CGRect, _ alpha: Float, _ layer: Int) {
+        func add(_ section: Int, _ item: Int, _ frame: CGRect, _ alpha: Float, _ layer: Int, _ blur: Float) {
             guard section < sections.count else { return }
             let index = sections[section].range.lowerBound + item
             guard index < metalSlots.count else { return }
@@ -3522,19 +3553,19 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 slot = ThumbStore.shared.instantSlot(list[index]).map { Int32($0) } ?? -1
                 if slot >= 0 { metalSlots[index] = slot } else { missing = true }
             }
-            tiles.append(GridMetalView.Tile(frame: frame, slot: slot, alpha: alpha, layer: layer))
+            tiles.append(GridMetalView.Tile(frame: frame, slot: slot, alpha: alpha, layer: layer, blur: blur))
             indexes.append(index)
         }
         if pinch != nil, !metalLayers.isEmpty {
             for (layer, entry) in metalLayers.enumerated() {
                 let rect = CGRect(x: bounds.minX, y: entry.offset, width: bounds.width, height: bounds.height)
                 gridLayout.forEachTile(in: rect, as: entry.zoom) { section, item, frame in
-                    add(section, item, frame.offsetBy(dx: -rect.minX, dy: -rect.minY), entry.alpha, layer)
+                    add(section, item, frame.offsetBy(dx: -rect.minX, dy: -rect.minY), entry.alpha, layer, entry.blur)
                 }
             }
         } else {
             gridLayout.forEachTile(in: bounds) { section, item, frame in
-                add(section, item, frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY), 1, 0)
+                add(section, item, frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY), 1, 0, 0)
             }
         }
         if missing, gridLayout.zoom == nil {
