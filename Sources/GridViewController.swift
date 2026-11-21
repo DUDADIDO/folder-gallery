@@ -2598,7 +2598,15 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             shown = state.base
         }
         if shown != state.shown || mid != state.midColumns {
-            switchShown(to: shown, &state)
+            // 모양이 바뀔 때(촘촘 ↔ 틈 있음, 칸 수 단계)는 순정처럼 길게 겹쳐 녹임:
+            // 순정 녹화에서 손가락이 멈춘 뒤에도 0.59초 더 겹쳐 있었음 (전체 약 0.65초).
+            // 한 줄 칸 수만 하나 바뀌는 것(8 → 7칸)은 짧게
+            let styleChanged = shown != state.shown
+            if !styleChanged, pinchFade != nil {
+                // 길게 녹는 중이면 그 밑에서 칸 수만 바꿈 (새로 뜨면 녹던 것이 끊김)
+            } else {
+                switchShown(to: shown, &state, duration: styleChanged ? 0.65 : 0.22)
+            }
             state.midColumns = mid
         }
     }
@@ -2612,7 +2620,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     /// 그리는 배치를 바꿈: 바꾸기 바로 전 화면을 떠서 위에 얹고 짧게 사라지게 함 (순정처럼 0.2초 남짓, 손가락과 상관없이)
-    private func switchShown(to index: Int, _ state: inout PinchState) {
+    private func switchShown(to index: Int, _ state: inout PinchState, duration: TimeInterval = 0.18) {
         removePinchFade()
         let frame = collectionView.frame
         var top = frame.minY
@@ -2625,7 +2633,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         state.shown = index
         // 이 화면에서 뜸 (바탕까지 함께라 그림이 불투명함). 아직 그려지지 않은 바뀐 배치가 아니라 지금 보이는 화면
         guard rect.width > 1, rect.height > 1,
-              let image = view.resizableSnapshotView(from: rect, afterScreenUpdates: false, withCapInsets: .zero) else { return }
+              // 격자만 뜸 (제목·버튼까지 뜨면 길게 녹는 동안 작아진 제목이 화면 가운데 떠 보임)
+              let image = collectionView.resizableSnapshotView(from: view.convert(rect, to: collectionView),
+                                                               afterScreenUpdates: false, withCapInsets: .zero) else { return }
         let clip = UIView()
         clip.clipsToBounds = true
         clip.isUserInteractionEnabled = false
@@ -2636,7 +2646,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let fade = PinchFade(clip: clip, image: image, rect: rect, finger: finger, side: side)
         pinchFade = fade
         placePinchFade(fade, state)
-        UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut], animations: {
+        UIView.animate(withDuration: duration, delay: 0, options: [.curveEaseInOut, .allowUserInteraction], animations: {
             clip.alpha = 0
         }, completion: { [weak self] _ in
             clip.removeFromSuperview()
@@ -2748,8 +2758,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         settleLink?.invalidate()
         settleLink = nil
         settle = nil
-        // 떠 둔 그림은 어떻게 끝나든 치움
-        removePinchFade()
+        // 녹는 중인 전 화면은 끝까지 녹게 둠 (순정: 손을 뗀 뒤에도 이어서 사라짐)
         guard let state = pinch else { return }
         pinch = nil
         let index = (toTarget ? state.target : nil) ?? state.base
