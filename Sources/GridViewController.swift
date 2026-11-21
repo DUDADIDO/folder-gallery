@@ -2755,9 +2755,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             commitPinch(toTarget: false)
             return
         }
-        let elapsed = (CACurrentMediaTime() - settle.start) / max(0.01, settle.duration)
-        let x = CGFloat(min(1, max(0, elapsed)))
-        let eased = 1 - pow(1 - x, 3)
+        // 순정 녹화에서 잰 것: 손을 뗀 뒤 남은 거리가 프레임마다 약 0.85배로 줄어듦 (시간 상수 약 0.105초, 0.45초쯤에 멈춤).
+        // 튕기거나 탁 붙지 않고 부드럽게 잦아듦. 전에는 0.1초 남짓에 탁 붙어서 쫀득하게 보였음
+        let seconds = CACurrentMediaTime() - settle.start
+        let x: CGFloat = seconds >= 0.5 ? 1 : 0
+        let eased = seconds >= 0.5 ? 1 : CGFloat(1 - exp(-seconds / 0.105))
         state.progress = settle.from + (settle.to - settle.from) * eased
         chooseShown(&state)
         pinch = state
