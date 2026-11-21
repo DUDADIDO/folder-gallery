@@ -1442,6 +1442,16 @@ final class GridMetalView: MTKView, MTKViewDelegate {
         (side == GridMetalView.bigTile ? big : hi).put(key, data, device: device, now: drawCount)
     }
 
+    /// 그 칸의 그 크기 그림이 아직 없음 (side: 80 · 240 · 512)
+    func lacks(_ slot: Int32, side: Int) -> Bool {
+        let key = Int(slot)
+        switch side {
+        case GridMetalView.fullTile: return full.placeOf[key] == nil
+        case GridMetalView.bigTile: return big.placeOf[key] == nil
+        default: return hi.placeOf[key] == nil
+        }
+    }
+
     /// 1칸용 큰 그림을 올림 (aspect: 사진의 너비 ÷ 높이)
     func putFull(_ key: Int, _ data: Data, aspect: CGFloat) {
         guard let device else { return }

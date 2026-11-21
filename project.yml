@@ -28,6 +28,8 @@ targets:
         PHPhotoLibraryPreventAutomaticLimitedAccessAlert: true
         NSFaceIDUsageDescription: 숨긴 앨범을 열 때 Face ID 로 본인 확인을 합니다.
         UILaunchScreen: {}
+        # ProMotion 120Hz 로 그림 (없으면 아이폰에서 60Hz 로 막힘)
+        CADisableMinimumFrameDurationOnPhone: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
           UISceneConfigurations:
