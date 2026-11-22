@@ -1894,8 +1894,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             }
             collectionView.layoutIfNeeded()
             instantThumbs = false
-            if let id = anchor?.id, let path = indexPath(forAssetID: id), let cell = collectionView.cellForItem(at: path) {
-                newAnchor = cell.convert(cell.bounds, to: view)
+            if let id = anchor?.id, let spot = gridSpot(forAssetID: id) {
+                newAnchor = spot.frame
             }
         } else if let m = moments, let id = anchor?.id, let at = list.index(ofID: id), let date = list[at].creationDate,
                   let cell = m.focus(id: id, date: date) {
@@ -1939,8 +1939,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             var newItems: [String: (frame: CGRect, content: UIView, radius: CGFloat)] = [:]
             if new == .all {
                 for item in oldItems {
-                    guard let path = indexPath(forAssetID: item.id), let cell = collectionView.cellForItem(at: path) else { continue }
-                    newItems[item.id] = (cell.convert(cell.bounds, to: view), cell.contentView, 0)
+                    guard let spot = gridSpot(forAssetID: item.id) else { continue }
+                    newItems[item.id] = (spot.frame, spot.content ?? UIView(), 0)
                 }
             } else if let m = moments {
                 for card in m.visibleCards() {
@@ -2059,8 +2059,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         UIView.animate(withDuration: 0.45, delay: 0.05, options: []) { self.titleOverlay.alpha = 1 }   // 순정 0.05초 뒤 0.45초
         var flights: [(UIImageView, CGRect, UIView)] = []
         for cover in covers {
-            guard let path = indexPath(forAssetID: cover.id), let cell = collectionView.cellForItem(at: path) else { continue }
-            let target = cell.convert(cell.bounds, to: view)
+            guard let spot = gridSpot(forAssetID: cover.id) else { continue }
+            let target = spot.frame
+            let cellContent = spot.content ?? UIView()
             guard target.intersects(view.bounds), let image = cover.image else { continue }
             let flyer = UIImageView(image: image)
             flyer.contentMode = .scaleAspectFill
@@ -2069,8 +2070,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             flyer.layer.cornerRadius = cover.radius
             flyer.frame = cover.frame
             view.insertSubview(flyer, belowSubview: titleOverlay.superview === view ? titleOverlay : modeBar)
-            cell.contentView.alpha = 0
-            flights.append((flyer, target, cell.contentView))
+            cellContent.alpha = 0
+            flights.append((flyer, target, cellContent))
         }
         guard !flights.isEmpty else { return }
         let anim = UIViewPropertyAnimator(duration: duration, dampingRatio: 1) {
@@ -2130,9 +2131,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             }
             collectionView.layoutIfNeeded()
             instantThumbs = false
-            if let path = indexPath(forAssetID: anchor.id), let cell = collectionView.cellForItem(at: path) {
-                target = cell.convert(cell.bounds, to: view)
-                targetView = cell.contentView
+            if let spot = gridSpot(forAssetID: anchor.id) {
+                target = spot.frame
+                targetView = spot.content ?? UIView()
             }
         } else if let m = moments, let cell = m.focus(id: anchor.id, date: date) {
             target = cell.convert(cell.bounds, to: view)
@@ -2476,17 +2477,28 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         anim.startAnimation()
     }
 
+    /// 격자에서 그 사진 칸의 화면 자리. Metal 줄 모드엔 셀이 없어서 배치에서 계산 (셀이 있으면 그 내용 판도)
+    private func gridSpot(forAssetID id: String) -> (frame: CGRect, content: UIView?)? {
+        guard let path = indexPath(forAssetID: id) else { return nil }
+        collectionView.layoutIfNeeded()
+        if let cell = collectionView.cellForItem(at: path) {
+            return (cell.convert(cell.bounds, to: view), cell.contentView)
+        }
+        guard let frame = gridLayout.layoutAttributesForItem(at: path)?.frame else { return nil }
+        return (collectionView.convert(frame, to: view), nil)
+    }
+
     /// 월 보기에서 날 칸을 누름 (순정): 그 사진이 줄어들며 3칸 격자의 제자리로 날아가고, 월 화면은 겹쳐 사라짐
     private func openDay(_ id: String, from frame: CGRect = .zero, image: UIImage? = nil, radius: CGFloat = 0) {
         let monthsSnapshot = moments?.view.snapshotView(afterScreenUpdates: false)
         setLibraryMode(.all)
-        setColumnsDirectly(3)
+        // 1·3·5칸은 그대로, 15·31칸이었으면 5칸
+        if ![1, 3, 5].contains(columns) { setColumnsDirectly(5) }
         reveal(assetID: id)
         updateModeBar()
-        guard frame.width > 0, let image, let path = indexPath(forAssetID: id) else { return }
-        collectionView.layoutIfNeeded()
-        guard let cell = collectionView.cellForItem(at: path) else { return }
-        let target = cell.convert(cell.bounds, to: view)
+        guard frame.width > 0, let image, let spot = gridSpot(forAssetID: id) else { return }
+        let target = spot.frame
+        let cell = spot.content ?? UIView()
         // 월 화면을 위에 얹고 사라지게
         if let monthsSnapshot {
             monthsSnapshot.frame = view.bounds
@@ -2503,13 +2515,13 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         flyer.layer.cornerCurve = .continuous
         flyer.frame = frame
         view.addSubview(flyer)
-        cell.contentView.alpha = 0
+        cell.alpha = 0
         let anim = UIViewPropertyAnimator(duration: 0.34, dampingRatio: 0.88) {
             flyer.frame = target
             flyer.layer.cornerRadius = 0
         }
         anim.addCompletion { _ in
-            cell.contentView.alpha = 1
+            cell.alpha = 1
             flyer.removeFromSuperview()
         }
         anim.startAnimation()

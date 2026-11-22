@@ -671,7 +671,9 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
             let day = data.months[indexPath.section].days[indexPath.item]
             let cell = collectionView.cellForItem(at: indexPath) as? MomentCell
             let frame = cell.map { $0.convert($0.bounds, to: view) } ?? .zero
-            onPickDay?(day.firstID, frame, cell?.image, cell?.contentView.layer.cornerRadius ?? 0)
+            // 카드에 보이는 사진(순정 대표 사진)이 격자의 그 사진 자리로 날아감
+            let id = cell?.assetID ?? day.firstID
+            onPickDay?(id, frame, cell?.image, cell?.contentView.layer.cornerRadius ?? 0)
         }
     }
 }
