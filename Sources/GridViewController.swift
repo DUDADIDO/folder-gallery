@@ -1052,6 +1052,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     ///  · 기본: 넓은 창 f(176), 좁은 창 아이폰 3 · 아이패드 3 (가로가 더 길면 5)
     /// 앨범 안 칸 수 단계를 바꿀 때 (사진 정리 앱: 1·3·5·15). nil 이면 순정처럼 1·3·5
     static var albumLevels: [Int]?
+    /// 보관함형(isRoot) 격자의 최대 칸 수 (사진 정리 앱: 15). nil 이면 순정처럼 31칸까지
+    static var rootLevelLimit: Int?
 
     static func rootLevels(width: CGFloat, height: CGFloat, scale: CGFloat, regular: Bool,
                            pad: Bool) -> (levels: [Int], preferred: Int) {
@@ -1086,8 +1088,13 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         NSLog("GALDBG levels window %.0fx%.0f regular %d -> %@ (preferred %d)", window.width, window.height,
               traitCollection.horizontalSizeClass == .regular ? 1 : 0, computed.levels.map(String.init).joined(separator: ","), computed.preferred)
         #endif
-        guard computed.levels != levels else { return }
-        levels = computed.levels
+        var computedLevels = computed.levels
+        // (사진 정리 앱) 보관함형 격자도 정해 둔 칸 수까지만 (예: 1·3·5·15)
+        if let limit = GridViewController.rootLevelLimit {
+            computedLevels = computedLevels.filter { $0 <= limit }
+        }
+        guard computedLevels != levels else { return }
+        levels = computedLevels
         guard !levels.contains(columns) else { return }
         // 가장 가까운 단계 (칸 너비 비율로)
         let target = levels.min { abs(log(Double($0) / Double(columns))) < abs(log(Double($1) / Double(columns))) } ?? computed.preferred
@@ -1366,7 +1373,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         self.isRoot = isRoot
         // 보관함은 순정처럼 끝까지 오므리면 아주 촘촘한 칸(그때 아래에 [년 | 월 | 전체])
         // 보관함·미분류(탭 첫 화면)는 순정 보관함과 같은 칸 수
-        levels = isRoot ? [1, 3, 5, PhotoGridLayout.compactColumns, PhotoGridLayout.denseColumns]
+        levels = isRoot ? [1, 3, 5, PhotoGridLayout.compactColumns, PhotoGridLayout.denseColumns].filter { $0 <= (GridViewController.rootLevelLimit ?? .max) }
             : (GridViewController.albumLevels ?? [1, 3, 5])
         super.init(nibName: nil, bundle: nil)
         // 앨범 안에서도 순정처럼 아래 탭 막대를 그대로 둠 (닫히는 확대 전환 끝에서 화면이 덜컥이지 않게)
@@ -1380,7 +1387,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             let pad = UIDevice.current.userInterfaceIdiom == .pad
             let computed = GridViewController.rootLevels(width: screen.width, height: screen.height, scale: UIScreen.main.scale,
                                                          regular: pad, pad: pad)
-            levels = computed.levels
+            levels = computed.levels.filter { $0 <= (GridViewController.rootLevelLimit ?? .max) }
             columns = levels.contains(saved) ? saved : computed.preferred
         } else {
             // 순정 iOS 27 은 앨범 3칸이 기본 (아이패드 5칸)
@@ -2627,6 +2634,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        // 칸 바꾸기가 끝나 가는 중에 스크롤하면 고정된 표지 그림을 치움 (진짜 표지만 스크롤을 따라감)
+        if scrollView === collectionView, heroShot != nil, pinch == nil || !isPinching { endHeroDuringZoom() }
         // (사진 정리 앱) 열리고 아직 스크롤 안 했거나 위쪽 막대에서 시작한 아래로 끌기: 스크롤 대신 앨범 닫기.
         // 확대 전환의 끌어 닫기는 맨 위일 때만 받아서, 맨 아래에서 열린 긴 앨범은 여기서 직접 닫음
         if scrollView === collectionView, GridViewController.pullCloseFromTopBar, !isRoot, !selecting, !isPinching,
@@ -3304,7 +3313,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     /// 앨범 화면을 닫는 확대 전환을 시작해도 되는지. 왼쪽 가장자리에서 오른쪽으로 밀기, 또는 맨 위에서 아래로 끌기만.
     /// (가운데를 옆으로 쓸기는 안 됨)
     /// 밖에서 붙인 '아래로 끌어 닫기'를 해도 되는지 (고르는 중·칸 바꾸는 중이 아님)
-    var allowsPullClose: Bool { !selecting && !isPinching }
+    var allowsPullClose: Bool { !isRoot && !selecting && !isPinching }
 
     /// 위쪽 막대 자리에서 아래로 끌면 어디서든 닫을지 (순정은 맨 위일 때만. 사진 정리 앱이 켬)
     static var pullCloseFromTopBar = false
@@ -3981,12 +3990,13 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         #if DEBUG
         hitchStop()
         #endif
+        // 표지 그림은 핀치가 어떻게 끝나든 바로 치움 (남으면 진짜 표지와 두 겹으로 보임)
+        endHeroDuringZoom()
         // 녹는 중인 전 화면은 끝까지 녹게 둠 (순정: 손을 뗀 뒤에도 이어서 사라짐)
         guard let state = pinch else { return }
         pinch = nil
         pinchLaid = nil
         shownChipsKey = (-1, 0, 0)
-        endHeroDuringZoom()
         metalLayers = []
         metalFade = nil
         metalFadeLink?.invalidate()
