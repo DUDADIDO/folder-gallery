@@ -90,7 +90,8 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
     }
     static let screenOptions: PHImageRequestOptions = {
         let options = PHImageRequestOptions()
-        options.deliveryMode = .highQualityFormat
+        // iCloud 에만 있는 사진: 높은 화질만 기다리면 원본을 다 받을 때까지 빈 화면 → 빠른 미리보기 먼저, 받는 대로 선명하게
+        options.deliveryMode = .opportunistic
         options.resizeMode = .fast
         options.isNetworkAccessAllowed = true
         return options
@@ -1062,7 +1063,7 @@ final class ScrubberView: UIView, UICollectionViewDataSource, UICollectionViewDe
 final class VideoControlsView: UIView {
     private let playButton = UIButton(type: .system)
     private let muteButton = UIButton(type: .system)
-    private let slider = UISlider()
+    private let slider = ScrubSlider()
     private let elapsedLabel = UILabel()
     private let remainingLabel = UILabel()
 
@@ -1110,8 +1111,9 @@ final class VideoControlsView: UIView {
         // 순정 iOS 27: 시간 글자 없이 [재생] [막대] [소리]
         elapsedLabel.isHidden = true
         remainingLabel.isHidden = true
-        slider.setThumbImage(UIImage(), for: .normal)
-        slider.setThumbImage(UIImage(), for: .highlighted)
+        // 가운데 동그라미 (잡는 자리). 잡으면 조금 커짐
+        slider.setThumbImage(VideoControlsView.knob(14), for: .normal)
+        slider.setThumbImage(VideoControlsView.knob(20), for: .highlighted)
         slider.setMinimumTrackImage(VideoControlsView.track(.secondaryLabel), for: .normal)
         slider.setMaximumTrackImage(VideoControlsView.track(.label.withAlphaComponent(0.12)), for: .normal)
         let row = UIStackView(arrangedSubviews: [playButton, elapsedLabel, slider, remainingLabel, muteButton])
@@ -1136,6 +1138,16 @@ final class VideoControlsView: UIView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    /// 흰 동그라미 (그림자)
+    static func knob(_ side: CGFloat) -> UIImage {
+        let pad: CGFloat = 4
+        return UIGraphicsImageRenderer(size: CGSize(width: side + pad * 2, height: side + pad * 2)).image { ctx in
+            ctx.cgContext.setShadow(offset: CGSize(width: 0, height: 1), blur: 3, color: UIColor.black.withAlphaComponent(0.3).cgColor)
+            UIColor.white.setFill()
+            UIBezierPath(ovalIn: CGRect(x: pad, y: pad, width: side, height: side)).fill()
+        }
     }
 
     /// 두꺼운 둥근 막대 그림 (늘려 씀)
@@ -1170,6 +1182,24 @@ final class VideoControlsView: UIView {
     @objc private func sliderBegan() { onScrubBegin?() }
     @objc private func sliderChanged() { onScrub?(slider.value) }
     @objc private func sliderEnded() { onScrubEnd?() }
+}
+
+/// 막대 어디를 잡아도 그 자리로 옮겨 가며 끌리는 막대 (동그라미만 잡히는 기본 동작 대신)
+final class ScrubSlider: UISlider {
+    override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+        let point = touch.location(in: self)
+        let track = trackRect(forBounds: bounds)
+        let fraction = Float(min(1, max(0, (point.x - track.minX) / max(1, track.width))))
+        setValue(minimumValue + fraction * (maximumValue - minimumValue), animated: false)
+        sendActions(for: .valueChanged)
+        _ = super.beginTracking(touch, with: event)
+        return true
+    }
+
+    /// 손가락이 닿기 쉽게 위아래로 넓게
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        bounds.insetBy(dx: -4, dy: -14).contains(point)
+    }
 }
 
 // MARK: - 보기 화면
