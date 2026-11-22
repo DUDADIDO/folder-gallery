@@ -6,12 +6,15 @@ import UIKit
 /// 위·아래 막대와 탭 막대는 건드리지 않음 (두 화면이 평소의 시스템 호출로 숨기고 보임)
 /// (시스템 확대 전환은 보기 화면 전체를 둥근 카드처럼 키우고 줄여서 이 화면에는 쓰지 않음)
 enum PhotoTransition {
-    static let duration: TimeInterval = 0.3
+    static let duration: TimeInterval = 0.3   // 사진 스프링 (springAnimationDuration)
     /// 열 때 사진이 커지는 스프링 길이 (감쇠 1, 앞쪽에 몰리지 않게 springDuration 으로)
     static let openFlightDuration: TimeInterval = 0.3
     /// 열 때 뒤 격자가 사라지기 시작하는 때와 걸리는 시간
-    static let openFadeDelay: TimeInterval = 0.08
-    static let openFadeDuration: TimeInterval = 0.2
+    // 순정 PUTilingViewSettings: transitionDuration 0.2, transitionChromeDelay 0, 진행은 시간에 linear
+    // (녹화 60fps 측정: 누르자마자 일정한 속도로 바뀜)
+    // 화면에 보이는 건 순정 녹화 60fps 측정: 약 0.03초 뒤 시작해 0.13초 동안 일정한 속도
+    static let openFadeDelay: TimeInterval = 0.03
+    static let openFadeDuration: TimeInterval = 0.13
 
     /// 우리 전환을 쓰는 경우: 격자에서 보기 화면을 열 때와 보기 화면에서 격자로 닫을 때만
     static func handles(_ operation: UINavigationController.Operation, from: UIViewController, to: UIViewController) -> Bool {
@@ -157,9 +160,14 @@ final class PhotoTransitionAnimator: NSObject, UIViewControllerAnimatedTransitio
             return
         }
         // 순정처럼 짧게 (움직임이 보이는 건 0.2초 남짓), 튀지 않게 감쇠 1
-        UIView.animate(withDuration: PhotoTransition.duration, delay: 0, usingSpringWithDamping: 1, initialSpringVelocity: 0,
-                       options: [], animations: {
+        // 순정: 사진은 스프링 0.3초(감쇠 1), 바탕·막대는 0.2초 linear
+        let group = DispatchGroup()
+        group.enter()
+        UIView.animate(withDuration: PhotoTransition.openFadeDuration, delay: 0, options: [.curveLinear], animations: {
             self.apply(progress: opening ? 1 : 0)
+        }, completion: { _ in group.leave() })
+        group.enter()
+        UIView.animate(springDuration: PhotoTransition.duration, bounce: 0, initialSpringVelocity: 0, delay: 0, options: [], animations: {
             if opening {
                 self.placeFlight(self.fittedRect, cropped: false)
             } else if let thumb = self.thumbRect {
@@ -167,9 +175,10 @@ final class PhotoTransitionAnimator: NSObject, UIViewControllerAnimatedTransitio
             } else {
                 self.flight?.alpha = 0
             }
-        }, completion: { _ in
+        }, completion: { _ in group.leave() })
+        group.notify(queue: .main) {
             self.finish(completed: !transitionContext.transitionWasCancelled)
-        })
+        }
     }
 
     /// 격자에서 사진을 열 때 (iOS 27 순정 녹화와 맞춤):
@@ -184,7 +193,7 @@ final class PhotoTransitionAnimator: NSObject, UIViewControllerAnimatedTransitio
         }, completion: { _ in group.leave() })
         group.enter()
         UIView.animate(withDuration: PhotoTransition.openFadeDuration, delay: PhotoTransition.openFadeDelay,
-                       options: [.curveEaseInOut], animations: {
+                       options: [.curveLinear], animations: {
             self.apply(progress: 1)
         }, completion: { _ in group.leave() })
         group.notify(queue: .main) {
