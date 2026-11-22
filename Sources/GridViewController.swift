@@ -2099,7 +2099,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         coversRefinedVersion = version
         let ids = Set(list.array().map(\.localIdentifier))
         DispatchQueue.global(qos: .utility).async {
-            let refined = MomentsData.withCuratedCovers(data, ids: ids)
+            // 순정 달 화면 자료를 그대로. 못 받으면 하이라이트 대표 사진만
+            let refined = MomentsData.withStockMonths(data, ids: ids) ?? MomentsData.withCuratedCovers(data, ids: ids)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.momentsVersion == version else { return }
                 self.momentsData = refined

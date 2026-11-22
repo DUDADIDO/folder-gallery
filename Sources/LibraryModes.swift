@@ -34,6 +34,8 @@ struct MomentsData {
 
     var months: [Month] = []
     var years: [Year] = []
+    /// 모든 날 (yyyymmdd → 그날). 순정 자료로 달 화면을 다시 짤 때 그날 첫 사진·장수를 찾음
+    var allDays: [Int: Day] = [:]
 
     /// assets 는 오래된 것이 앞
     static func build(_ assets: [PHAsset]) -> MomentsData {
@@ -111,7 +113,36 @@ struct MomentsData {
             return Month(year: month.year, month: month.month, days: picked)
         }
         _ = ids
-        return MomentsData(months: shownMonths, years: years)
+        var allDays: [Int: Day] = [:]
+        for month in months { for day in month.days { allDays[month.year * 10000 + month.month * 100 + day.day] = day } }
+        return MomentsData(months: shownMonths, years: years, allDays: allDays)
+    }
+
+    /// 순정 달 화면 자료(PXCuratedLibraryAssetsDataSourceManager, 달 단계)를 그대로 씀:
+    /// 순정이 고른 날 카드와 그 대표 사진. 못 받으면 nil
+    static func withStockMonths(_ data: MomentsData, ids: Set<String>) -> MomentsData? {
+        guard let sections = StockLibrary.sections(forZoomLevel: 2, timeout: 10), !sections.isEmpty else { return nil }
+        let calendar = Calendar.current
+        var months: [Month] = []
+        var current: (year: Int, month: Int, days: [Day])?
+        func close() {
+            if let c = current, !c.days.isEmpty { months.append(Month(year: c.year, month: c.month, days: c.days)) }
+            current = nil
+        }
+        for section in sections where section.itemCount > 0 {
+            guard let key = section.keyAssets.first, ids.contains(key.localIdentifier), let date = key.creationDate else { continue }
+            let c = calendar.dateComponents([.year, .month, .day], from: date)
+            let y = c.year ?? 0, m = c.month ?? 0, d = c.day ?? 0
+            guard let day = data.allDays[y * 10000 + m * 100 + d] else { continue }
+            if current == nil || current!.year != y || current!.month != m { close(); current = (y, m, []) }
+            if current!.days.contains(where: { $0.day == d }) { continue }
+            current!.days.append(Day(day: d, cover: key, firstID: day.firstID, count: day.count))
+        }
+        close()
+        guard !months.isEmpty else { return nil }
+        var result = data
+        result.months = months
+        return result
     }
 
     /// 순정 월 카드 사진 = 그날 '하이라이트'의 큐레이션 대표 사진
@@ -445,8 +476,9 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
 
     /// 뒤에서 순정 대표 사진을 다 찾음: 배치는 그대로, 카드 사진만 바꿈
     func updateCovers(_ data: MomentsData) {
-        guard isViewLoaded, data.months.count == self.data.months.count else { return }
+        guard isViewLoaded else { return }
         self.data = data
+        collectionView.setCollectionViewLayout(makeLayout(), animated: false)
         let offset = collectionView.contentOffset
         collectionView.reloadData()
         collectionView.layoutIfNeeded()
