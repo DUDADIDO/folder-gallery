@@ -68,6 +68,20 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
     private(set) var infoProgress: CGFloat = 0
 
     private var requestID: PHImageRequestID = PHInvalidImageRequestID
+    /// 화면 크기 그림 요청 (이웃을 미리 받아 둔 캐시에서 바로 옴)
+    private var screenRequestID: PHImageRequestID = PHInvalidImageRequestID
+
+    /// 순정: 먼저 화면 크기 × 배율로 받음. 넘기기 전에 이웃도 같은 크기로 미리 받아 둠
+    static func screenTarget(_ size: CGSize, scale: CGFloat) -> CGSize {
+        CGSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
+    }
+    static let screenOptions: PHImageRequestOptions = {
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .highQualityFormat
+        options.resizeMode = .fast
+        options.isNetworkAccessAllowed = true
+        return options
+    }()
     private var liveRequestID: PHImageRequestID = PHInvalidImageRequestID
     private var videoRequestID: PHImageRequestID = PHInvalidImageRequestID
     private var loadedSize: CGSize = .zero
@@ -100,6 +114,7 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         for id in [requestID, liveRequestID, videoRequestID] where id != PHInvalidImageRequestID {
             manager.cancelImageRequest(id)
         }
+        if screenRequestID != PHInvalidImageRequestID { Thumbs.manager.cancelImageRequest(screenRequestID) }
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
         }
@@ -135,6 +150,8 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         zoomScroll.showsHorizontalScrollIndicator = false
         zoomScroll.contentInsetAdjustmentBehavior = .never
         zoomScroll.scrollsToTop = false
+        // 순정: 확대한 사진을 끌면 빨리 멈춤
+        zoomScroll.decelerationRate = .fast
         mediaClip.addSubview(zoomScroll)
 
         zoomScroll.addSubview(mediaView)
@@ -241,14 +258,20 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         }
         if !isZoomed {
             if progress <= 0 {
-                mediaView.frame = clipBounds
+                // 순정: 사진 자체만 확대 대상 (검은 여백으로 끌려 들어가지 않게). 가운데 맞춤은 여백(inset)으로
+                let fit = Geo.fit(mediaSize, in: clipBounds)
+                mediaView.frame = CGRect(origin: .zero, size: fit.size)
+                zoomScroll.contentSize = fit.size
+                updateMaximumZoom(fit: fit.size)
+                centerZoomContent(resetOffset: true)
             } else {
+                zoomScroll.contentInset = .zero
                 // 화면에 맞춘 크기(aspect fit)에서 위쪽을 꽉 채운 크기(aspect fill)로
                 let fit = Geo.fit(mediaSize, in: bounds)
                 let fill = Geo.fill(mediaSize, in: top)
                 mediaView.frame = Geo.lerp(fit, fill, progress).offsetBy(dx: -clip.minX, dy: -clip.minY)
+                zoomScroll.contentSize = clipBounds.size
             }
-            zoomScroll.contentSize = clipBounds.size
         }
 
         var contentHeight = bounds.height
@@ -370,7 +393,20 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         if requestID != PHInvalidImageRequestID {
             PHImageManager.default().cancelImageRequest(requestID)
         }
-        // 확대해도 볼 만하게 화면의 2.5배까지
+        if screenRequestID != PHInvalidImageRequestID {
+            Thumbs.manager.cancelImageRequest(screenRequestID)
+        }
+        // 1) 화면 크기 (미리 받아 둔 캐시에서 바로)
+        let screen = AssetPageViewController.screenTarget(size, scale: traitCollection.displayScale)
+        screenRequestID = Thumbs.manager.requestImage(for: asset, targetSize: screen, contentMode: .aspectFit,
+                                                      options: AssetPageViewController.screenOptions) { [weak self] image, _ in
+            guard let self, let image else { return }
+            // 더 선명한 그림이 먼저 왔으면 덮지 않음
+            if let current = self.imageView.image,
+               current.size.width * current.scale >= image.size.width * image.scale { return }
+            self.imageView.image = image
+        }
+        // 2) 확대해도 볼 만하게 화면의 2.5배까지
         let scale = traitCollection.displayScale * 2.5
         let target = CGSize(width: size.width * scale, height: size.height * scale)
         let options = PHImageRequestOptions()
@@ -378,7 +414,10 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         options.isNetworkAccessAllowed = true
         requestID = PHImageManager.default().requestImage(for: asset, targetSize: target, contentMode: .aspectFit,
                                                           options: options) { [weak self] image, _ in
-            if let image { self?.imageView.image = image }
+            guard let self, let image else { return }
+            if let current = self.imageView.image,
+               current.size.width * current.scale >= image.size.width * image.scale { return }
+            self.imageView.image = image
         }
     }
 
@@ -457,7 +496,8 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         guard player == nil else { return }
         let player = AVPlayer(playerItem: item)
         player.isMuted = AssetPageViewController.videoMuted
-        player.actionAtItemEnd = .pause
+        // 순정: 1초 이상 동영상은 반복 재생
+        player.actionAtItemEnd = .none
         let playerView = PlayerView(frame: mediaView.bounds)
         playerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         playerView.isUserInteractionEnabled = false
@@ -469,7 +509,15 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         self.player = player
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item,
                                                              queue: .main) { [weak self] _ in
-            self?.onPlaybackChange?()
+            guard let self, let player = self.player else { return }
+            let total = player.currentItem?.duration.seconds ?? 0
+            if total.isFinite, total >= 1 {
+                player.seek(to: .zero)
+                player.play()
+            } else {
+                player.pause()
+            }
+            self.onPlaybackChange?()
         }
         if isActive { play() }
         onPlaybackChange?()
@@ -535,6 +583,27 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         scrollView === zoomScroll ? mediaView : nil
     }
 
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        guard scrollView === zoomScroll, infoProgress <= 0 else { return }
+        centerZoomContent(resetOffset: false)
+    }
+
+    /// 사진이 화면보다 작은 쪽은 여백으로 가운데에 (확대해도 사진 밖으로 끌려가지 않음)
+    private func centerZoomContent(resetOffset: Bool) {
+        let bounds = zoomScroll.bounds.size, content = zoomScroll.contentSize
+        let x = max(0, (bounds.width - content.width) / 2), y = max(0, (bounds.height - content.height) / 2)
+        let inset = UIEdgeInsets(top: y, left: x, bottom: y, right: x)
+        if zoomScroll.contentInset != inset { zoomScroll.contentInset = inset }
+        if resetOffset { zoomScroll.contentOffset = CGPoint(x: -x, y: -y) }
+    }
+
+    /// 순정: 최대 확대 = 사진 원본 화소가 화면 화소와 1:1 이 되는 배율의 6배 (12MP 면 약 20배)
+    private func updateMaximumZoom(fit: CGSize) {
+        guard !isVideo, fit.width > 0 else { return }
+        let native = CGFloat(max(1, asset.pixelWidth)) / (fit.width * traitCollection.displayScale)
+        zoomScroll.maximumZoomScale = max(2.5, native * 6)
+    }
+
     func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
         guard scrollView === zoomScroll else { return }
         onZoomIn?()
@@ -559,11 +628,13 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
             zoomScroll.setZoomScale(1, animated: true)
         } else {
             let point = gesture.location(in: mediaView)
-            // 순정: 화면을 꽉 채우는 배율로 (이미 거의 꽉 차면 2배)
+            // 순정: 화면을 꽉 채우는 배율이 1.01 이하(이미 꽉 참)면 2.5배, 2 미만이면 2배, 아니면 꽉 채우는 배율.
+            // 최대 확대에 묶이지 않음
             let bounds = zoomScroll.bounds
-            let fit = Geo.fit(mediaSize, in: bounds)
+            let fit = mediaView.bounds
             let fillScale = fit.width > 0 && fit.height > 0 ? max(bounds.width / fit.width, bounds.height / fit.height) : 2
-            let targetScale = min(zoomScroll.maximumZoomScale, fillScale < 1.3 ? 2 : fillScale)
+            let targetScale = fillScale <= 1.01 ? 2.5 : (fillScale < 2 ? 2 : fillScale)
+            if targetScale > zoomScroll.maximumZoomScale { zoomScroll.maximumZoomScale = targetScale }
             onZoomIn?()
             let width = zoomScroll.bounds.width / targetScale
             let height = zoomScroll.bounds.height / targetScale
@@ -1068,7 +1139,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         self.currentIndex = start
         self.currentID = list.isEmpty ? "" : list[start].localIdentifier
         self.sourceAlbumID = sourceAlbumID
-        super.init(transitionStyle: .scroll, navigationOrientation: .horizontal, options: [.interPageSpacing: 16])
+        super.init(transitionStyle: .scroll, navigationOrientation: .horizontal, options: [.interPageSpacing: 40])   // 순정 페이지 사이 40pt
         // 아래 탭 막대는 iOS 18 부터 setTabBarHidden 으로 직접 숨기고 보임 (viewWillAppear·viewWillDisappear).
         // 그 전 버전에서만 예전 방식
         if #unavailable(iOS 18.0) {
@@ -1195,7 +1266,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             guard let page = child as? AssetPageViewController, page.isViewLoaded, page.view.window != nil,
                   let index = index(of: page) else { continue }
             let frame = page.view.convert(page.view.bounds, to: view)
-            let distance = (frame.midX - view.bounds.midX) / (width + 16)
+            let distance = (frame.midX - view.bounds.midX) / (width + 40)
             if best == nil || abs(distance) < abs(best?.distance ?? 0) {
                 best = (distance, CGFloat(index) - distance)
             }
@@ -1546,11 +1617,35 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
 
     /// 지금 사진이 바뀌었을 때 위·아래 표시를 맞춤
     private func pageDidChange(animated: Bool) {
+        prefetchNeighbours()
         updateTitle()
         updateLiveBadge()
         attachVideoControls()
         if !list.isEmpty { scrubber.setFocus(CGFloat(currentIndex), animated: animated) }
         applyChromeAlpha()
+    }
+
+    /// 순정: 앞뒤 사진을 화면 크기로 미리 받아 둠 (빠르게 넘겨도 빈 화면 없이)
+    private var prefetched: [PHAsset] = []
+    private func prefetchNeighbours() {
+        guard !list.isEmpty, view.bounds.width > 0 else { return }
+        let target = AssetPageViewController.screenTarget(view.bounds.size, scale: traitCollection.displayScale)
+        var wanted: [PHAsset] = []
+        for offset in [1, -1, 2, -2] {
+            let index = currentIndex + offset
+            guard index >= 0, index < list.count else { continue }
+            let asset = list[index]
+            if asset.mediaType == .image { wanted.append(asset) }
+        }
+        let keep = Set(wanted.map(\.localIdentifier))
+        let drop = prefetched.filter { !keep.contains($0.localIdentifier) }
+        if !drop.isEmpty {
+            Thumbs.manager.stopCachingImages(for: drop, targetSize: target, contentMode: .aspectFit,
+                                             options: AssetPageViewController.screenOptions)
+        }
+        Thumbs.manager.startCachingImages(for: wanted, targetSize: target, contentMode: .aspectFit,
+                                          options: AssetPageViewController.screenOptions)
+        prefetched = wanted
     }
 
     /// 순정처럼: 위치가 있으면 장소 이름 / 날짜·시간, 없으면 날짜 / 시간
@@ -1645,6 +1740,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             guard let self, let page, page === self.videoPage else { return }
             self.attachTimeObserverIfNeeded()
             self.refreshVideoControls()
+            self.scheduleChromeAutoHide()
         }
         attachTimeObserverIfNeeded()
         refreshVideoControls()
@@ -1764,6 +1860,21 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
 
     private func toggleChrome() {
         setChromeHidden(!chromeHidden, animated: true)
+        scheduleChromeAutoHide()
+    }
+
+    /// 순정: 동영상이 재생 중이면 화면 버튼을 3초 뒤 숨김 (0.2초)
+    private var chromeAutoHide: DispatchWorkItem?
+    private func scheduleChromeAutoHide() {
+        chromeAutoHide?.cancel()
+        chromeAutoHide = nil
+        guard let page = videoPage, page.isPlaying, !chromeHidden, !infoShown else { return }
+        let work = DispatchWorkItem { [weak self, weak page] in
+            guard let self, let page, page === self.videoPage, page.isPlaying, !self.scrubbingVideo, !self.infoShown else { return }
+            self.setChromeHidden(true, animated: true)
+        }
+        chromeAutoHide = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
     }
 
     // MARK: - 정보 (순정처럼: 사진이 위쪽을 꽉 채우고, 바로 아래에 정보가 한 장으로 이어짐)
