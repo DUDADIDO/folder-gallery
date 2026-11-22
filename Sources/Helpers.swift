@@ -147,71 +147,33 @@ enum Prefs {
 }
 
 /// 내 앨범 고르기 시트
-final class FolderPickerViewController: UITableViewController {
-    private let excludeAlbumID: String?
-    private var folders: [Folder] = []
-    var onPick: ((PHAssetCollection) -> Void)?
-    var onCreate: ((String) -> Void)?
-
-    init(title: String, excludeAlbumID: String?) {
-        self.excludeAlbumID = excludeAlbumID
-        super.init(style: .insetGrouped)
-        self.title = title
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .cancel, target: self, action: #selector(close))
-        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "cell")
-        folders = Library.shared.snapshot.folders.filter { $0.isUser && $0.albumID != excludeAlbumID }
-    }
-
-    @objc private func close() {
-        dismiss(animated: true)
-    }
-
-    override func numberOfSections(in tableView: UITableView) -> Int { 2 }
-
-    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        section == 0 ? 1 : folders.count
-    }
-
-    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
-        section == 1 && !folders.isEmpty ? "내 앨범" : nil
-    }
-
-    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let cell = tableView.dequeueReusableCell(withIdentifier: "cell", for: indexPath)
-        var content = cell.defaultContentConfiguration()
-        if indexPath.section == 0 {
-            content.text = "앨범 만들기"
-            content.image = UIImage(systemName: "plus.rectangle.on.folder")
-        } else {
-            let folder = folders[indexPath.row]
-            let snapshot = Library.shared.snapshot
-            let count = snapshot.items[folder.id]?.count ?? 0
-            content.text = folder.title
-            // 켤 때의 임시 목록이면 장수를 모름 (사진 앱 앨범은 처음부터 진짜 목록이라 보통 나옴)
-            content.secondaryText = snapshot.isProvisional(folder.id) ? nil : String(count)
-            content.image = UIImage(systemName: "folder")
+/// 앨범 고르기: 앨범 탭과 같은 카드 화면 (폴더는 들어가서 고름)
+enum AlbumPickerSheet {
+    static func make(title: String, excludeAlbumID: String?, preview: PHAsset? = nil,
+                     onPick: @escaping (PHAssetCollection) -> Void,
+                     onCreate: @escaping (String) -> Void) -> UINavigationController {
+        let picker = FoldersViewController(mode: .top)
+        var options = FoldersViewController.Options()
+        options.showsAuto = false
+        options.showsHiddenFeature = false
+        options.showsClassifierMenu = false
+        options.title = title
+        options.pickExcludeAlbumID = excludeAlbumID
+        options.onPick = { folder in
+            guard let id = folder.albumID, let album = Library.shared.album(id: id) else { return }
+            onPick(album)
         }
-        cell.contentConfiguration = content
-        return cell
-    }
-
-    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
-        tableView.deselectRow(at: indexPath, animated: true)
-        if indexPath.section == 0 {
-            promptText(title: "앨범 만들기", placeholder: "앨범 이름", confirm: "만들기") { [weak self] name in
-                self?.onCreate?(name)
-            }
-        } else if let id = folders[indexPath.row].albumID, let album = Library.shared.album(id: id) {
-            onPick?(album)
+        options.onPickCreate = onCreate
+        options.pickPreview = preview
+        picker.options = options
+        picker.navigationItem.leftBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "xmark"), primaryAction: UIAction { [weak picker] _ in
+            picker?.dismiss(animated: true)
+        })
+        let nav = UINavigationController(rootViewController: picker)
+        if let sheet = nav.sheetPresentationController {
+            sheet.detents = [.large()]
         }
+        return nav
     }
 }
 
@@ -224,8 +186,9 @@ enum Mover {
         let source: PHAssetCollection? = copy ? nil : sourceAlbumID.flatMap { Library.shared.album(id: $0) }
         let verb = copy ? "복사" : "이동"
         let count = assets.count
-        let picker = FolderPickerViewController(title: "앨범으로 " + verb, excludeAlbumID: sourceAlbumID)
-        picker.onPick = { [weak host] album in
+        var onPick: ((PHAssetCollection) -> Void)?
+        var onCreate: ((String) -> Void)?
+        onPick = { [weak host] album in
             host?.dismiss(animated: true)
             let name = album.localizedTitle ?? ""
             let finish: (Bool) -> Void = { ok in
@@ -238,18 +201,16 @@ enum Mover {
                 Library.shared.move(assets, to: album, from: source, completion: finish)
             }
         }
-        picker.onCreate = { [weak host] name in
+        onCreate = { [weak host] name in
             host?.dismiss(animated: true)
             Library.shared.createAlbum(title: name, adding: assets, from: source) { ok in
                 host?.toast(ok ? "'\(name)' 앨범을 만들고 \(count)장을 \(verb)했어요" : "앨범을 만들지 못했어요")
                 done(ok)
             }
         }
-        let nav = UINavigationController(rootViewController: picker)
-        if let sheet = nav.sheetPresentationController {
-            sheet.detents = [.medium(), .large()]
-            sheet.prefersGrabberVisible = true
-        }
+        let nav = AlbumPickerSheet.make(title: copy ? "앨범에 추가" : "앨범으로 이동", excludeAlbumID: sourceAlbumID,
+                                        preview: assets.first,
+                                        onPick: { onPick?($0) }, onCreate: { onCreate?($0) })
         host.present(nav, animated: true)
     }
 }
