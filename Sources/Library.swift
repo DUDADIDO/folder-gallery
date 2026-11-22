@@ -603,9 +603,17 @@ final class Library: NSObject, PHPhotoLibraryChangeObserver {
 
     // MARK: - 바꾸기 (전부 사진 보관함에 직접 반영, 끝나면 메인 줄에서 알림)
 
+    /// 바꾸기 시작·끝에 부름 (사진 정리 앱: 그동안 앱을 나가도 계속 돌게). 메인 줄에서
+    static var onChangeBegan: (() -> Void)?
+    static var onChangeEnded: (() -> Void)?
+
     private func change(_ changes: @escaping () -> Void, completion: ((Bool) -> Void)?) {
+        Library.onChangeBegan?()
         PHPhotoLibrary.shared().performChanges(changes) { ok, _ in
-            DispatchQueue.main.async { completion?(ok) }
+            DispatchQueue.main.async {
+                Library.onChangeEnded?()
+                completion?(ok)
+            }
         }
     }
 
