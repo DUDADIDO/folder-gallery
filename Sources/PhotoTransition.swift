@@ -100,6 +100,8 @@ final class PhotoTransitionAnimator: NSObject, UIViewControllerAnimatedTransitio
     private var started = false
     private var ending = false
     private var translation: CGPoint = .zero
+    /// 마지막으로 끈 진행 (0 ~ 1). 손 뗀 뒤 바탕이 남은 만큼 걸리는 시간에 씀
+    private var lastProgress: CGFloat = 0
     private var touchInContainer: CGPoint = .zero
     private var pendingEnd: Bool?
 
@@ -218,31 +220,58 @@ final class PhotoTransitionAnimator: NSObject, UIViewControllerAnimatedTransitio
     func update(translation move: CGPoint) {
         translation = move
         guard started, !ending, let context else { return }
-        let height = max(1, context.containerView.bounds.height)
+        // 순정 PXSwipeDownTracker: 아래로는 1:1, 옆·위로는 100·ln(1+|d|/100) 로 버팀.
+        // 크기 0.5·(1 + 200/√(200²+y²)) (200pt 0.854, 400pt 0.724), 진행 y/400, 화면 버튼은 100pt 에서 다 사라짐
         let down = max(0, move.y)
-        let progress = min(1, down / (height * 0.45))
-        let scale = 1 - 0.5 * min(1, down / height)
-        // 위로는 조금만 (고무줄처럼)
-        let dy = move.y >= 0 ? move.y : move.y * 0.3
-        let finger = CGPoint(x: touchInContainer.x + move.x, y: touchInContainer.y + dy)
+        func resist(_ d: CGFloat) -> CGFloat { (d < 0 ? -1 : 1) * 100 * log(1 + abs(d) / 100) }
+        let progress = min(1, down / 400)
+        let scale = 0.5 * (1 + 200 / (200 * 200 + down * down).squareRoot())
+        let dy = move.y >= 0 ? move.y : resist(move.y)
+        let dx = resist(move.x)
+        let finger = CGPoint(x: touchInContainer.x + dx, y: touchInContainer.y + dy)
         let rect = fittedRect
         // 처음 잡은 사진 위의 점이 손가락 아래에 그대로 남게 줄임
         let moved = CGRect(x: finger.x + (rect.minX - touchInContainer.x) * scale,
                            y: finger.y + (rect.minY - touchInContainer.y) * scale,
                            width: rect.width * scale, height: rect.height * scale)
         placeFlight(moved, cropped: false)
-        let chrome = 1 - min(1, max(0, (down - 20) / 60))
+        let chrome = 1 - min(1, down / 100)
         apply(backdrop: 1 - progress, chrome: chrome)
         // 탭 막대는 보기 화면의 막대와 반대로 손가락을 따라 나타남 (순정처럼). 애니메이션 없이 바로
         if let bar = tabBar {
             UIView.performWithoutAnimation { bar.alpha = 1 - chrome }
         }
         barAnimator?.fractionComplete = progress
+        lastProgress = progress
         context.updateInteractiveTransition(progress)
     }
 
-    /// 손을 뗌: finish 면 썸네일로 줄어들며 닫히고, 아니면 제자리로 돌아감
-    func end(finish: Bool) {
+    /// 핀치로 닫기 (순정 PUPinchedTileTracker): 사진은 손가락 배율로 줄며 두 손가락 가운데를 따라가고,
+    /// 진행 = (1 − 배율) × 1.5
+    func update(pinchScale: CGFloat, translation move: CGPoint) {
+        translation = move
+        guard started, !ending, let context else { return }
+        let scale = min(1, max(0.1, pinchScale))
+        let progress = min(1, max(0, (1 - scale) * 1.5))
+        let finger = CGPoint(x: touchInContainer.x + move.x, y: touchInContainer.y + move.y)
+        let rect = fittedRect
+        let moved = CGRect(x: finger.x + (rect.minX - touchInContainer.x) * scale,
+                           y: finger.y + (rect.minY - touchInContainer.y) * scale,
+                           width: rect.width * scale, height: rect.height * scale)
+        placeFlight(moved, cropped: false)
+        let chrome = 1 - min(1, progress * 4)
+        apply(backdrop: 1 - progress, chrome: chrome)
+        if let bar = tabBar {
+            UIView.performWithoutAnimation { bar.alpha = 1 - chrome }
+        }
+        barAnimator?.fractionComplete = progress
+        lastProgress = progress
+        context.updateInteractiveTransition(progress)
+    }
+
+    /// 손을 뗌: finish 면 썸네일로 줄어들며 닫히고, 아니면 제자리로 돌아감.
+    /// 순정: 사진은 0.3초 튕김 없는 스프링으로 손가락 속도를 이어받고, 바탕·버튼은 남은 만큼 0.2초에 맞춰 선형으로
+    func end(finish: Bool, velocity: CGPoint = .zero) {
         guard started, let context else {
             pendingEnd = finish
             return
@@ -255,28 +284,41 @@ final class PhotoTransitionAnimator: NSObject, UIViewControllerAnimatedTransitio
             barAnimator.continueAnimation(withTimingParameters: UICubicTimingParameters(animationCurve: .easeOut),
                                           durationFactor: 0.9)
         }
+        // 손가락 속도를 스프링 처음 속도로 (남은 거리에 대한 비율)
+        let current = flight?.center ?? .zero
+        let goal: CGPoint
+        if finish, let thumb = thumbRect { goal = CGPoint(x: thumb.midX, y: thumb.midY) }
+        else { goal = CGPoint(x: fittedRect.midX, y: fittedRect.midY) }
+        let distance = hypot(goal.x - current.x, goal.y - current.y)
+        let along = distance > 1 ? (velocity.x * (goal.x - current.x) + velocity.y * (goal.y - current.y)) / distance : 0
+        let springVelocity = distance > 1 ? max(0, along) / distance : 0
+        // 바탕·버튼: 남은 진행만큼 0.2초에 맞춰 선형
+        let remaining = finish ? lastProgress : (1 - lastProgress)
+        let fadeDuration = max(0.05, 0.2 * Double(remaining))
+        let group = DispatchGroup()
         if finish {
             context.finishInteractiveTransition()
-            UIView.animate(withDuration: 0.34, delay: 0, usingSpringWithDamping: 0.9, initialSpringVelocity: 0,
-                           options: [], animations: {
-                self.apply(progress: 0)
+        } else {
+            context.cancelInteractiveTransition()
+        }
+        group.enter()
+        UIView.animate(springDuration: 0.3, bounce: 0, initialSpringVelocity: springVelocity, delay: 0, options: [], animations: {
+            if finish {
                 if let thumb = self.thumbRect {
                     self.placeFlight(thumb, cropped: true)
                 } else {
                     self.flight?.alpha = 0
                 }
-            }, completion: { _ in
-                self.finish(completed: true)
-            })
-        } else {
-            context.cancelInteractiveTransition()
-            UIView.animate(withDuration: 0.3, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0,
-                           options: [], animations: {
-                self.apply(progress: 1)
+            } else {
                 self.placeFlight(self.fittedRect, cropped: false)
-            }, completion: { _ in
-                self.finish(completed: false)
-            })
+            }
+        }, completion: { _ in group.leave() })
+        group.enter()
+        UIView.animate(withDuration: fadeDuration, delay: 0, options: [.curveLinear], animations: {
+            self.apply(progress: finish ? 0 : 1)
+        }, completion: { _ in group.leave() })
+        group.notify(queue: .main) {
+            self.finish(completed: finish)
         }
     }
 

@@ -95,6 +95,8 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
 
     /// 확대해서 보는 중인지 (이때는 아래로 쓸어 닫기·정보 열기를 안 함)
     var isZoomed: Bool { zoomScroll.zoomScale > 1.01 }
+    /// 핀치로 닫는 동안 사진 확대 핀치를 끔
+    func setZoomPinchEnabled(_ on: Bool) { zoomScroll.pinchGestureRecognizer?.isEnabled = on && infoProgress <= 0 }
     var isVideo: Bool { asset.mediaType == .video }
     var isLivePhoto: Bool { asset.mediaType == .image && asset.mediaSubtypes.contains(.photoLive) }
     var isPlaying: Bool { (player?.rate ?? 0) != 0 }
@@ -651,6 +653,12 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
     @objc private func singleTapped() {
         onSingleTap?()
     }
+}
+
+/// 다른 제스처(사진 확대 핀치 등)와 같이 잡히게 하는 문지기
+final class SimultaneousGate: NSObject, UIGestureRecognizerDelegate {
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool { true }
 }
 
 /// 세로로 쓸 때만 시작하는 제스처 문지기 (좌우 넘기기·확대와 안 부딪히게)
@@ -1238,6 +1246,11 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         pan.delegate = panGate
         pan.maximumNumberOfTouches = 1
         view.addGestureRecognizer(pan)
+
+        // 순정: 원래 크기에서 두 손가락으로 오므리면 격자로 닫힘
+        let closePinch = UIPinchGestureRecognizer(target: self, action: #selector(pinchedClose(_:)))
+        closePinch.delegate = pinchGate
+        view.addGestureRecognizer(closePinch)
 
         observePaging()
         pageDidChange(animated: false)
@@ -1935,12 +1948,79 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
 
     // MARK: - 세로로 끌기 (위: 정보 열기. 아래: 닫기 — 사진이 손가락을 따라가다 썸네일로)
 
+    private var panLastY: CGFloat = 0
+    private var panLastDirection = 0
+
+    // MARK: - 핀치로 닫기
+
+    private let pinchGate = SimultaneousGate()
+    private var pinchDriver: PhotoTransitionAnimator?
+    private var pinchStart: CGPoint = .zero
+    private var pinchLastScale: CGFloat = 1
+    private var pinchShrinking = false
+    private weak var pinchPage: AssetPageViewController?
+
+    @objc private func pinchedClose(_ gesture: UIPinchGestureRecognizer) {
+        let point = gesture.location(in: view)
+        switch gesture.state {
+        case .began:
+            pinchStart = point
+            pinchLastScale = gesture.scale
+            pinchShrinking = false
+        case .changed:
+            if pinchDriver == nil {
+                // 원래 크기에서 오므릴 때만 (확대 중이거나 정보가 열려 있으면 사진 확대가 맡음)
+                guard gesture.scale < 0.97, gesture.numberOfTouches >= 2, let page = currentPage, !page.isZoomed,
+                      !infoShown, dismissDriver == nil else { return }
+                page.setZoomPinchEnabled(false)
+                pinchPage = page
+                pagingScrollView?.isScrollEnabled = false
+                pinchStart = point
+                pinchDriver = (navigationController?.delegate as? PhotoNavigationDelegate)?
+                    .beginInteractiveClose(of: self, touch: gesture.location(in: nil))
+                if pinchDriver == nil {
+                    page.setZoomPinchEnabled(true)
+                    pagingScrollView?.isScrollEnabled = !infoShown
+                    return
+                }
+            }
+            // 순정: 마지막 배율 변화 방향 (0.05 넘게 바뀔 때만)
+            if abs(gesture.scale - pinchLastScale) >= 0.05 {
+                pinchShrinking = gesture.scale < pinchLastScale
+                pinchLastScale = gesture.scale
+            }
+            // 손가락이 둘보다 적어지면 그 자리에서 끝냄
+            if gesture.numberOfTouches < 2 {
+                endPinchClose(close: pinchShrinking)
+                return
+            }
+            pinchDriver?.update(pinchScale: gesture.scale,
+                                translation: CGPoint(x: point.x - pinchStart.x, y: point.y - pinchStart.y))
+        case .ended:
+            endPinchClose(close: pinchShrinking || gesture.scale < 0.6)
+        case .cancelled, .failed:
+            endPinchClose(close: false)
+        default:
+            break
+        }
+    }
+
+    private func endPinchClose(close: Bool) {
+        guard let driver = pinchDriver else { return }
+        pinchDriver = nil
+        pinchPage?.setZoomPinchEnabled(true)
+        if !close { pagingScrollView?.isScrollEnabled = !infoShown }
+        driver.end(finish: close)
+    }
+
     @objc private func panned(_ gesture: UIPanGestureRecognizer) {
         let move = gesture.translation(in: view)
         switch gesture.state {
         case .began:
             pannedPage = currentPage
             panDismissing = gesture.velocity(in: view).y > 0
+            panLastY = 0
+            panLastDirection = 0
             // 끄는 동안 옆 사진으로 넘어가지 않게
             pagingScrollView?.isScrollEnabled = false
             if panDismissing {
@@ -1951,6 +2031,11 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
                 setChromeHidden(false, animated: true)
             }
         case .changed:
+            // 순정: 마지막으로 5pt 넘게 움직인 세로 방향을 기억 (손 뗄 때 닫을지 정함)
+            if abs(move.y - panLastY) >= 5 {
+                panLastDirection = move.y > panLastY ? 1 : -1
+                panLastY = move.y
+            }
             if panDismissing, let driver = dismissDriver {
                 driver.update(translation: move)
                 return
@@ -1971,10 +2056,11 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             pannedPage = nil
             if panDismissing, let driver = dismissDriver {
                 dismissDriver = nil
-                // 충분히 내렸거나 빠르게 내리며 놓으면 썸네일로 닫힘. 위로 튕기며 놓으면 제자리로
-                let close = speed > -200 && (move.y > 110 || (move.y > 30 && speed > 900) || speed > 1500)
+                // 순정: 거리·속도 기준 없이, 마지막 세로 움직임(5pt 이상)이 아래면 닫힘
+                if abs(move.y - panLastY) >= 5 { panLastDirection = move.y > panLastY ? 1 : -1 }
+                let close = panLastDirection > 0
                 if !close { pagingScrollView?.isScrollEnabled = !infoShown }
-                driver.end(finish: close)
+                driver.end(finish: close, velocity: gesture.velocity(in: view))
             } else if panDismissing {
                 if move.y > 110 || (move.y > 30 && speed > 900) {
                     navigationController?.popViewController(animated: true)

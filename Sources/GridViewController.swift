@@ -3731,7 +3731,13 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             let visible = view.bounds.inset(by: view.safeAreaInsets)
             let rect = collectionView.convert(frame, to: view)
             if !visible.contains(rect) {
-                collectionView.scrollToItem(at: path, at: .centeredVertically, animated: false)
+                // 순정: 보일 만큼만 스크롤 (가운데로 옮기지 않음)
+                var offset = collectionView.contentOffset.y
+                if rect.minY < visible.minY { offset -= visible.minY - rect.minY }
+                else if rect.maxY > visible.maxY { offset += rect.maxY - visible.maxY }
+                let inset = collectionView.adjustedContentInset
+                let maxOffset = max(-inset.top, collectionView.contentSize.height + inset.bottom - collectionView.bounds.height)
+                collectionView.contentOffset.y = min(max(-inset.top, offset), maxOffset)
                 collectionView.layoutIfNeeded()
             }
         }
