@@ -1287,7 +1287,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private weak var aspectBuilding: AssetList?
 
     private func buildAspectTable() {
-        guard isRoot, metalView != nil, !list.isEmpty else { return }
+        guard metalView != nil, !list.isEmpty else { return }
         let snapshot = list
         guard aspectTable?.list !== snapshot, aspectBuilding !== snapshot else { return }
         aspectBuilding = snapshot
@@ -1428,7 +1428,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         collectionView.register(StripView.self, forSupplementaryViewOfKind: PhotoGridLayout.stripKind,
                                 withReuseIdentifier: StripView.reuse)
         // 보관함: 칸 셀 없이 그릴 때(31칸, 핀치 중 촘촘한 배치)는 Metal 로 직접 그림. 못 쓰면 줄 뷰로
-        if isRoot, !GridViewController.oldThumbPath, let metal = GridMetalView.make() {
+        // 순정은 앨범 안도 같은 줌 모델(PXZoomablePhotosLayout) → 앨범 그리드도 Metal 로 핀치
+        if !GridViewController.oldThumbPath, let metal = GridMetalView.make() {
             metal.isHidden = true
             metalView = metal
             gridLayout.stripsDrawnElsewhere = true
@@ -3249,7 +3250,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         pinch = PinchState(base: base, startScale: max(0.01, gesture.scale), target: nil, progress: 0,
                            anchor: anchor, anchorFraction: fraction, anchorFractionX: fractionX,
                            fingerY: point.y - collectionView.contentOffset.y, fingerX: point.x, shown: base)
-        if metalView != nil, isRoot, !Prefs.aspectGrid {
+        if metalView != nil, !Prefs.aspectGrid {
             startStockPinch(gesture, base: base, anchor: anchor, frame: frame, point: point)
             return
         }
@@ -3322,7 +3323,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     ///  · 칸이 많아지는 쪽(5 → 15): 15 ÷ 5 = 3구역 가운데 손가락 쪽 구역에 지금 보던 줄이 그대로 들어가게 (직전 배치를 다시 쓰지 않음)
     ///  · 칸이 적어지는 쪽(15 → 5): 잡은 사진이 손가락 밑 열에 오게
     private func phaseTarget(_ state: inout PinchState) {
-        guard metalView != nil, isRoot, !Prefs.aspectGrid, let target = state.target, state.phasedFor != target,
+        guard metalView != nil, !Prefs.aspectGrid, let target = state.target, state.phasedFor != target,
               levels[target] > 1, levels[state.base] > 1 else { return }
         state.phasedFor = target
         let from = levels[state.base], to = levels[target]
@@ -3359,7 +3360,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             let sparse = dense == target ? state.base : target
             // 적은 쪽 배치를 지금 크기로 그리면 화면 너비의 얼마를 덮나 (1 이면 꽉 참)
             let coverage = pinchSide(state) / levelSide(sparse)
-            if metalView != nil, isRoot, !Prefs.aspectGrid {
+            if metalView != nil, !Prefs.aspectGrid {
                 // 순정: 많은 쪽 배치는 2.5배까지만 키워 씀 (alphaMaxAcceptableScale). 그보다 커야 하면 적은 쪽 배치를 줄여서 보여 줌.
                 // 다 가면(적은 쪽이 화면을 꽉 채움) 적은 쪽으로
                 let denseScale = pinchSide(state) / max(1, levelSide(dense))
@@ -3405,7 +3406,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private func switchShown(to index: Int, _ state: inout PinchState, duration: TimeInterval = 0.18) {
         removePinchFade()
         // Metal 로 두 배치를 직접 섞는 중이면 화면을 떠서 겹칠 필요가 없음
-        if metalView != nil, isRoot, !Prefs.aspectGrid, levels[state.base] > 1, state.target.map({ levels[$0] > 1 }) ?? true {
+        if metalView != nil, !Prefs.aspectGrid, levels[state.base] > 1, state.target.map({ levels[$0] > 1 }) ?? true {
             if state.shown != index {
                 metalFade = (state.shown, CACurrentMediaTime())
                 if metalFadeLink == nil {
@@ -3469,7 +3470,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // 자리는 가끔만 잡고(조금 작게 잡아 둠), 그 사이는 격자 전체를 손가락 중심으로 키워서 보여 줌
         // Metal 로 그리면 촘촘한 배치(15·31칸)는 얼마나 키우든 Metal 로, 프레임마다 정확한 크기로 (뷰가 없어서 쌈)
         // Metal 핀치: 1칸이 끼지 않는 단계 사이에서는 칸 셀을 아예 안 쓰고 두 배치를 Metal 로 겹쳐 그림 (순정 방식)
-        let metalPinch = metalView != nil && isRoot && !Prefs.aspectGrid && levels[state.base] > 1
+        let metalPinch = metalView != nil && !Prefs.aspectGrid && levels[state.base] > 1
             && (state.target.map { levels[$0] > 1 } ?? true)
         let exact = metalPinch || (metalView != nil && isRoot && PhotoGridLayout.isCompact(columns) && !Prefs.aspectGrid)
         let wantsStrips = exact || (isRoot && CGFloat(columns) / want >= 12 && PhotoGridLayout.isCompact(columns)
@@ -3767,6 +3768,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         pinch = nil
         pinchLaid = nil
         shownChipsKey = (-1, 0, 0)
+        endHeroDuringZoom()
         metalLayers = []
         metalFade = nil
         metalFadeLink?.invalidate()
@@ -4373,6 +4375,39 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     #endif
 
     /// 핀치 중 Metal 로 겹쳐 그릴 배치들 (아래부터). 비어 있으면 지금 배치 하나
+    // 앨범 핀치 (순정: 머리글도 같은 줌 배치 안에서 사진과 함께 움직임): Metal 은 사진만 그리므로
+    // 머리글 그림을 찍어 층들의 위치(투명도 가중 평균)에 맞춰 얹음
+    private var heroShot: UIView?
+    private weak var heroReal: UIView?
+
+    private func placeHeroDuringZoom() {
+        guard !isRoot, let first = metalLayers.first else { return }
+        if heroShot == nil {
+            guard let hero = collectionView.visibleSupplementaryViews(ofKind: UICollectionView.elementKindSectionHeader)
+                    .first(where: { $0 is HeroHeaderView }), let shot = frozenImage(of: hero) else { return }
+            shot.frame = CGRect(origin: .zero, size: hero.bounds.size)
+            shot.isUserInteractionEnabled = false
+            view.insertSubview(shot, aboveSubview: collectionView)
+            hero.alpha = 0
+            heroShot = shot
+            heroReal = hero
+        }
+        var total: CGFloat = 0, weighted: CGFloat = 0
+        for entry in metalLayers {
+            total += CGFloat(entry.alpha)
+            weighted += CGFloat(entry.alpha) * entry.offset
+        }
+        let offset = total > 0 ? weighted / total : first.offset
+        heroShot?.frame.origin = CGPoint(x: 0, y: collectionView.frame.minY - offset)
+    }
+
+    private func endHeroDuringZoom() {
+        heroReal?.alpha = 1
+        heroReal = nil
+        heroShot?.removeFromSuperview()
+        heroShot = nil
+    }
+
     private var metalLayers: [(zoom: PhotoGridLayout.Zoom, offset: CGFloat, alpha: Float, blur: Float)] = [] {
         didSet { if metalExtras.count != metalLayers.count { metalExtras = [] } }
     }
@@ -4509,6 +4544,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                     add(section, item, f, entry.alpha, layer, entry.blur, fit: extra.fit, radius: corner)
                 }
             }
+            placeHeroDuringZoom()
             // 위에 얹는 레이어는 사진 사이 틈과 빈 칸을 바탕색으로 채움 (순정: 레이어가 사진+흰 틈 한 장으로 겹쳐 바뀜.
             // 틈으로 밑 레이어가 비치지 않게. 사진 칸 밑에는 깔지 않음 — 깔면 사진이 바래 보임)
             for (layer, entry) in metalLayers.enumerated() where layer > 0 {
@@ -4545,13 +4581,13 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     /// 쉬는 중(셀로 그리는 1·3·5칸)에도 보이는 칸의 Metal 그림을 칸 크기에 맞게 미리 올려 둠.
     /// 핀치를 시작하는 순간 Metal 이 작은 그림으로 그렸다가 선명해지는(번쩍임) 일이 없게
     private func warmMetal() {
-        guard isRoot, pinch == nil, !gridLayout.tilesHidden, gridLayout.columns <= 5, collectionView != nil else { return }
+        guard pinch == nil, !gridLayout.tilesHidden, gridLayout.columns <= 5, collectionView != nil else { return }
         warmMetal(columns: gridLayout.columns, top: collectionView.bounds.minY)
     }
 
     /// 그 칸 수 배치를 1배로 top 부터 한 화면 그렸을 때 보일 칸들의 Metal 그림을 칸 크기에 맞게 미리 받음
     private func warmMetal(columns: Int, top: CGFloat) {
-        guard let metal = metalView, isRoot, !Prefs.aspectGrid, moments == nil, !list.isEmpty, collectionView != nil else { return }
+        guard let metal = metalView, !Prefs.aspectGrid, moments == nil, !list.isEmpty, collectionView != nil else { return }
         if metalSlotsVersion != list.version || metalSlots.count != list.count {
             metalSlots = [Int32](repeating: -2, count: list.count)
             metalSlotsVersion = list.version
