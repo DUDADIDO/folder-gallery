@@ -1487,7 +1487,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
     private let hi = Tier(tile: GridMetalView.hiTile)
     private let big = Tier(tile: GridMetalView.bigTile, page: GridMetalView.bigTile * 18)   // 324장 (여러 단계를 겹쳐 그려도 모자라지 않게)
     /// 1칸 배치용: 사진을 원래 비율로 512 화소 안에 담은 그림 (가운데, 남는 곳은 비움)
-    private let full = Tier(tile: GridMetalView.fullTile, page: GridMetalView.fullTile * 6)
+    private let full = Tier(tile: GridMetalView.fullTile, page: GridMetalView.fullTile * 8)   // 64장 (5칸 한 화면 넉넉히)
     private var fullAspect: [Int: Float] = [:]
     /// 순정 썸네일 표 그림 (ASTC). 표 크기마다 하나 (작은 표·큰 표)
     private var stockTiers: [Int: Tier] = [:]
@@ -1850,6 +1850,21 @@ final class GridMetalView: MTKView, MTKViewDelegate {
                         let w = width * aspect
                         uv.x += (width - w) / 2; uv.z = uv.x + w
                     }
+                    groups[tile.layer, default: [:]][GridMetalView.fullPage, default: []].append(
+                        Instance(rect: rect, uv: GridMetalView.crop(uv, aspect: aspect, shape: shape), color: color(GridMetalView.fullTile), shape: shape4))
+                    placed = true
+                } else if !isWaiting(slot, GridMetalView.fullTile) {
+                    wantFull.append(tile.slot)
+                }
+            }
+            // 3·5칸처럼 큰 칸: 순정처럼 칸 크기의 사진(512 안에 비율대로 담은 그림)을 칸 모양으로 잘라 그림
+            if slot >= 0, !placed, !tile.fit, rect.z > 260 {
+                if let place = full.placeOf[slot], let aspect = fullAspect[slot] {
+                    full.used[place] = drawCount
+                    var uv = full.uv(place)
+                    let width = uv.z - uv.x, height = uv.w - uv.y
+                    if aspect >= 1 { let h = height / aspect; uv.y += (height - h) / 2; uv.w = uv.y + h }
+                    else { let w = width * aspect; uv.x += (width - w) / 2; uv.z = uv.x + w }
                     groups[tile.layer, default: [:]][GridMetalView.fullPage, default: []].append(
                         Instance(rect: rect, uv: GridMetalView.crop(uv, aspect: aspect, shape: shape), color: color(GridMetalView.fullTile), shape: shape4))
                     placed = true

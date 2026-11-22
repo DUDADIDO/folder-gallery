@@ -4539,6 +4539,77 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     private var metalView: GridMetalView?
     /// 사진 차례 → ThumbTable 칸 번호 (모르면 -2). 목록이 바뀌면 비움
+    // MARK: Metal 로 그릴 때 칸 위 표시 (순정: 길이·하트도 스프라이트로 같은 판에)
+    private var badgeLayer: UIView?
+    private var durationPool: [UILabel] = []
+    private var heartPool: [UIImageView] = []
+
+    private func updateMetalBadges(tiles: [GridMetalView.Tile], indexes: [Int], metal: GridMetalView) {
+        let show = !PhotoGridLayout.isCompact(gridLayout.zoom?.columns ?? columns) && pinch == nil && !metal.isHidden
+        if badgeLayer == nil {
+            let layer = UIView()
+            layer.isUserInteractionEnabled = false
+            layer.backgroundColor = .clear
+            badgeLayer = layer
+        }
+        guard let layer = badgeLayer else { return }
+        if layer.superview !== view { view.insertSubview(layer, aboveSubview: metal) }
+        layer.bounds = metal.bounds
+        layer.center = metal.center
+        layer.transform = metal.transform
+        layer.isHidden = !show
+        var usedDuration = 0, usedHeart = 0
+        if show {
+            for (position, tile) in tiles.enumerated() where !tile.solid && tile.layer == 0 && position < indexes.count {
+                let index = indexes[position]
+                guard index >= 0, index < list.count else { continue }
+                let asset = list[index]
+                let frame = tile.frame
+                if asset.mediaType == .video {
+                    if durationPool.count <= usedDuration {
+                        let v = UILabel()
+                        v.font = .systemFont(ofSize: 12, weight: .semibold)
+                        v.textColor = .white
+                        v.layer.shadowColor = UIColor.black.cgColor
+                        v.layer.shadowOpacity = 0.8
+                        v.layer.shadowRadius = 2
+                        v.layer.shadowOffset = .zero
+                        layer.addSubview(v)
+                        durationPool.append(v)
+                    }
+                    let label = durationPool[usedDuration]
+                    usedDuration += 1
+                    let total = Int(asset.duration.rounded())
+                    let h = total / 3600, m = (total % 3600) / 60, sec = total % 60
+                    let text = h > 0 ? String(format: "%d:%02d:%02d", h, m, sec) : String(format: "%d:%02d", m, sec)
+                    if label.text != text { label.text = text }
+                    let fit = label.sizeThatFits(CGSize(width: 200, height: 40))
+                    label.frame = CGRect(x: frame.maxX - 5 - fit.width, y: frame.maxY - 4 - fit.height, width: fit.width, height: fit.height)
+                    label.isHidden = false
+                }
+                if asset.isFavorite {
+                    if heartPool.count <= usedHeart {
+                        let v = UIImageView(image: UIImage(systemName: "heart.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)))
+                        v.tintColor = .white
+                        v.layer.shadowColor = UIColor.black.cgColor
+                        v.layer.shadowOpacity = 0.6
+                        v.layer.shadowRadius = 2
+                        v.layer.shadowOffset = .zero
+                        v.sizeToFit()
+                        layer.addSubview(v)
+                        heartPool.append(v)
+                    }
+                    let heart = heartPool[usedHeart]
+                    usedHeart += 1
+                    heart.frame.origin = CGPoint(x: frame.minX + 5, y: frame.maxY - 5 - heart.bounds.height)
+                    heart.isHidden = false
+                }
+            }
+        }
+        for v in durationPool.dropFirst(usedDuration) where !v.isHidden { v.isHidden = true }
+        for v in heartPool.dropFirst(usedHeart) where !v.isHidden { v.isHidden = true }
+    }
+
     private var metalSlots: [Int32] = []   // -2: 아직 안 물어봄, -1: 표에 없었음
     private var metalMissingRecheck = false
     private var metalMissingCheckedAt: CFTimeInterval = 0
@@ -4628,7 +4699,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         metalLastRefresh = CACurrentMediaTime()
         let active = (gridLayout.tilesHidden || metalHandoff != nil) && moments == nil && !list.isEmpty
         if metal.isHidden == active { metal.isHidden = !active }
-        guard active else { return }
+        guard active else {
+            if badgeLayer?.isHidden == false { badgeLayer?.isHidden = true }
+            return
+        }
         // 격자 바로 밑에 따로 붙임 (격자의 배경 뷰 자리는 빈 목록 글자가 씀). 핀치 중 격자에 걸린 변형도 똑같이
         if metal.superview !== view, collectionView.superview === view { view.insertSubview(metal, belowSubview: collectionView) }
         let grid = gridFrame
@@ -4765,6 +4839,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let showBegin = CACurrentMediaTime()
         if pinch != nil { stockCost.render += showBegin - tilesBegin }
         #endif
+        updateMetalBadges(tiles: tiles, indexes: indexes, metal: metal)
         let wanted = metal.show(tiles, background: UIColor.systemBackground.resolvedColor(with: traitCollection),
                                 empty: UIColor.secondarySystemBackground.resolvedColor(with: traitCollection),
                                 emptyClear: pinch != nil && !metalLayers.isEmpty)
@@ -5071,7 +5146,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     /// 줄 모드로 그려도 되는 상태: 끝까지 오므린 보관함, 고르는 중·칸 크기 바꾸는 중 아님, 정사각형으로 채우는 칸
     private var canUseStrips: Bool {
-        isRoot && (columns == densestColumns || (metalView != nil && PhotoGridLayout.isCompact(columns)))
+        // 순정: 모든 칸 수를 한 Metal 엔진(PXGEngine)이 그림 → 1칸만 빼고(사진 비율 배치) 칸 셀 대신 Metal
+        isRoot && metalView != nil && columns > 1
             && moments == nil && !selecting && !isPinching
             && gridLayout.zoom == nil && !Prefs.aspectGrid && !GridViewController.oldThumbPath
             && view.window != nil && navigationController?.topViewController === self && presentedViewController == nil
