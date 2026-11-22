@@ -1388,6 +1388,17 @@ final class GridMetalView: MTKView, MTKViewDelegate {
             return SIMD4((x + 0.5) * step, (y + 0.5) * step, (x + side - 0.5) * step, (y + side - 0.5) * step)
         }
 
+        /// 덮어쓸 자리: 시계 바늘처럼 돌며 최근에 안 그린 자리를 찾음 (전체를 매번 훑지 않음)
+        private var hand = 0
+        private func freePlace(now: Int) -> Int? {
+            guard !owner.isEmpty else { return nil }
+            for _ in 0..<owner.count {
+                hand = (hand + 1) % owner.count
+                if used[hand] < now - 3 { return hand }
+            }
+            return nil
+        }
+
         /// 그 번호의 그림을 잊음 (자리는 다음에 다른 그림이 씀)
         func forget(_ key: Int) {
             guard let place = placeOf[key] else { return }
@@ -1415,12 +1426,12 @@ final class GridMetalView: MTKView, MTKViewDelegate {
                     place = owner.count
                     owner.append(key)
                     used.append(now)
-                } else if let oldest = used.indices.min(by: { used[$0] < used[$1] }), used[oldest] < now - 3 {
+                } else if let free = freePlace(now: now) {
                     // 최근 3프레임 안에 그린 자리는 덮지 않음 (GPU 가 아직 그 자리를 읽는 중일 수 있음 → 폰에서 검게 깨지며 깜빡임)
-                    placeOf[owner[oldest]] = nil
-                    owner[oldest] = key
-                    used[oldest] = now
-                    place = oldest
+                    if owner[free] >= 0 { placeOf[owner[free]] = nil }
+                    owner[free] = key
+                    used[free] = now
+                    place = free
                 }
             }
             guard let place else { return false }
@@ -1510,25 +1521,67 @@ final class GridMetalView: MTKView, MTKViewDelegate {
         // 한 단계 작은 표 그림이라도 있으면 그걸 (순정: 큰 것이 올 때까지 작은 표)
         if side != sides.first, let small = stockTiers[sides.first!], let place = small.placeOf[slot] {
             small.used[place] = drawCount
-            requestStock(slot, index: index, pixels: pixels)
             return (GridMetalView.stockSmallPage, small.uv(place), sides.first!)
         }
-        // 순정 _blockOnThumbnailsIfNeeded: 화면에 보이는 칸은 표 그림을 그 자리에서 (한 장 0.5ms 안팎). 한 프레임 몫을 넘으면 뒤에서
-        if stockSyncBudget > 0, index >= 0, let asset = assetAt?(Int(index)), let device,
-           let entry = StockThumbs.shared.entry(asset, pixels: CGFloat(pixels)) {
-            stockSyncBudget -= 1
-            let tier = stockTier(entry.side, format: entry.format)
-            if tier.put(slot, entry.data, device: device, now: drawCount, bytesPerRow: entry.bytesPerRow), let place = tier.placeOf[slot] {
-                tier.used[place] = drawCount
-                let page = entry.side == sides.first ? GridMetalView.stockSmallPage : GridMetalView.stockBigPage
-                return (page, tier.uv(place), entry.side)
-            }
-        }
-        requestStock(slot, index: index, pixels: pixels)
         return nil
     }
     private var stockSyncBudget = 0
     private var slotReusedQueued = false
+
+    /// 보이는 칸에서 표 그림이 없는 것들을 크기별로 묶어 한 번에 읽어 올림.
+    /// 한 프레임에 동기로는 stockSyncLimit 장까지(순정처럼 보이는 칸을 기다림), 나머지는 뒤에서 묶음으로
+    private var stockMissing = Set<Int>()   // 표에 없던 것 (다시 읽지 않음)
+    private var stockQueued = Set<Int>()
+    private let stockSyncLimit = 60   // 한 장 0.3ms 안팎 → 한 프레임 약 18ms 까지
+    private func fillStockSync(_ tiles: [Tile], scale: Float, device: MTLDevice) {
+        guard let assetAt, !StockThumbs.shared.sides.isEmpty else { return }
+        var bySide: [Int: [(slot: Int, asset: PHAsset)]] = [:]
+        var seen = Set<Int>()
+        for tile in tiles where !tile.solid && tile.index >= 0 && tile.slot >= 0 && tile.alpha > 0.003 {
+            let slot = Int(tile.slot)
+            let pixels = Float(max(tile.frame.width, tile.frame.height)) * scale
+            guard let side = StockThumbs.shared.side(for: CGFloat(pixels)) else { continue }
+            let key = slot &* 4096 &+ side
+            guard !seen.contains(key), !stockMissing.contains(key), !stockQueued.contains(key) else { continue }
+            seen.insert(key)
+            if let tier = stockTiers[side], tier.placeOf[slot] != nil { continue }
+            guard let asset = assetAt(Int(tile.index)) else { continue }
+            bySide[side, default: []].append((slot, asset))
+        }
+        var budget = stockSyncLimit
+        for (side, items) in bySide {
+            let now = Array(items.prefix(budget))
+            let later = Array(items.dropFirst(now.count))
+            budget -= now.count
+            if !now.isEmpty { readStock(now, side: side, device: device) }
+            if !later.isEmpty {
+                for item in later { stockQueued.insert(item.slot &* 4096 &+ side) }
+                stockQueue.async { [weak self] in
+                    let got = StockThumbs.shared.entries(later.map(\.asset), pixels: CGFloat(side))
+                    DispatchQueue.main.async {
+                        guard let self, let device = self.device else { return }
+                        for (i, item) in later.enumerated() {
+                            let key = item.slot &* 4096 &+ side
+                            self.stockQueued.remove(key)
+                            guard let entry = got[i] else { self.stockMissing.insert(key); continue }
+                            self.stockTier(entry.side, format: entry.format)
+                                .put(item.slot, entry.data, device: device, now: self.drawCount, bytesPerRow: entry.bytesPerRow)
+                        }
+                        self.stockArrivedQueued()
+                    }
+                }
+            }
+        }
+    }
+
+    private func readStock(_ items: [(slot: Int, asset: PHAsset)], side: Int, device: MTLDevice) {
+        let got = StockThumbs.shared.entries(items.map(\.asset), pixels: CGFloat(side))
+        for (i, entry) in got.enumerated() {
+            let key = items[i].slot &* 4096 &+ side
+            guard let entry else { stockMissing.insert(key); continue }
+            stockTier(entry.side, format: entry.format).put(items[i].slot, entry.data, device: device, now: drawCount, bytesPerRow: entry.bytesPerRow)
+        }
+    }
 
     private func requestStock(_ slot: Int, index: Int32, pixels: Float) {
         let key = slot &* 2 &+ (pixels > 44 ? 1 : 0)
@@ -1660,6 +1713,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
                 self.big.forget(slot)
                 self.full.forget(slot)
                 self.stockTiers.values.forEach { $0.forget(slot) }
+                for side in StockThumbs.shared.sides { self.stockMissing.remove(slot &* 4096 &+ side) }
                 self.fullAspect[slot] = nil
                 // 뒤에서 표를 만들며 칸이 한꺼번에 수천 번 다시 쓰일 수 있음 → 다시 그리기는 한 번만
                 // (칸마다 화면 전체를 다시 그리면 메인 스레드가 그것만 하다 멈춘 것처럼 됨)
@@ -1743,9 +1797,17 @@ final class GridMetalView: MTKView, MTKViewDelegate {
         guard let device else { return ([], [], []) }
         drawCount += 1
         retryWaiting()
+        // 순정 _blockOnThumbnailsIfNeeded: 보이는 칸 중 표 그림이 없는 것을 한 번에 묶어 그 자리에서 읽음
+        #if DEBUG
+        let fillStart = CACurrentMediaTime()
+        #endif
+        fillStockSync(tiles, scale: Float(contentScaleFactor), device: device)
+        #if DEBUG
+        let fillTime = CACurrentMediaTime() - fillStart
+        if fillTime > 0.008 { NSLog("GALDBG fill %.1fms tiles %d", fillTime * 1000, tiles.count) }
+        #endif
         // 한 프레임에 표에서 바로 올리는 80화소 수 (한 장 약 25KB 복사)
         var syncBudget = 300
-        stockSyncBudget = 40
         var wantHi: [Int32] = [], wantBig: [Int32] = [], wantFull: [Int32] = []
         var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
         background.getRed(&red, green: &green, blue: &blue, alpha: &alpha)

@@ -58,6 +58,17 @@ final class StockThumbs {
         return Entry(data: got.data, side: got.side, bytesPerRow: got.bytesPerRow, format: pick.format)
     }
 
+    /// 여러 장 (한 장씩 표에서 읽음. 결과는 assets 와 같은 차례)
+    func entries(_ assets: [PHAsset], pixels: CGFloat) -> [Entry?] {
+        assets.map { entry($0, pixels: pixels) }
+    }
+
+    /// 표 크기 중 그 화소에 쓰일 것
+    func side(for pixels: CGFloat) -> Int? {
+        loadIfNeeded()
+        return (squares.first(where: { CGFloat($0.side) >= pixels }) ?? squares.last)?.side
+    }
+
     /// 셀(UIImageView)용: 표 그림을 바로 CGImage 로 (ImageIO 가 ASTC 를 읽음 → .astc 머리 16바이트를 붙여 넘김)
     func image(_ asset: PHAsset, pixels: CGFloat) -> UIImage? {
         guard let entry = entry(asset, pixels: pixels), entry.format.rawValue >= 186, entry.format.rawValue <= 218 else { return nil }

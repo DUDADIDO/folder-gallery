@@ -1444,7 +1444,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 guard let self, index >= 0, index < self.list.count else { return nil }
                 return self.list[index]
             }
-            metal.onStockArrived = { [weak self] in self?.refreshMetal() }
+            metal.onStockArrived = { [weak self] in self?.scheduleMetalRefresh() }
         }
         collectionView.register(DayHeaderView.self, forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader,
                                 withReuseIdentifier: DayHeaderView.reuse)
@@ -4366,6 +4366,12 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     /// 지금 칸 수에 맞는 크기로 썸네일을 받음 (받는 동안은 지금 그림을 그대로 둠)
     private func loadThumbnail(into cell: AssetCell, asset: PHAsset) {
         let id = asset.localIdentifier
+        // 순정 PXGThumbnailRequestQueue: 칸이 화면에 들어오는 그 자리에서 사진 앱 썸네일 표 그림을 먼저 (디코딩 없이 0.2ms 안팎).
+        // 흰 칸이 보이지 않게. 더 선명한 그림은 뒤이어 덮음
+        if cell.imageView.image == nil, !cell.aspectFit, !handoffCells,
+           let table = StockThumbs.shared.image(asset, pixels: max(thumbSize.width, thumbSize.height)) {
+            cell.imageView.image = table
+        }
         if isDense {
             if cell.requestID != PHInvalidImageRequestID {
                 Thumbs.manager.cancelImageRequest(cell.requestID)
@@ -4533,7 +4539,25 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     private var metalView: GridMetalView?
     /// 사진 차례 → ThumbTable 칸 번호 (모르면 -2). 목록이 바뀌면 비움
-    private var metalSlots: [Int32] = []
+    private var metalSlots: [Int32] = []   // -2: 아직 안 물어봄, -1: 표에 없었음
+    private var metalMissingRecheck = false
+    private var metalMissingCheckedAt: CFTimeInterval = 0
+    /// 그림이 도착해서 다시 그려야 함: 다음 화면 갱신 때 한 번만 (도착마다 수천 칸을 다시 계산하지 않게)
+    private var metalRefreshLink: CADisplayLink?
+    private func scheduleMetalRefresh() {
+        guard metalRefreshLink == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(metalRefreshTick))
+        link.add(to: .main, forMode: .common)
+        metalRefreshLink = link
+    }
+    @objc private func metalRefreshTick() {
+        metalRefreshLink?.invalidate()
+        metalRefreshLink = nil
+        // 이번 프레임에 스크롤이 이미 다시 그렸으면 건너뜀
+        if CACurrentMediaTime() - metalLastRefresh < 0.012 { return }
+        refreshMetal()
+    }
+    private var metalLastRefresh: CFTimeInterval = 0
     private var metalSlotsVersion = -1
     #if DEBUG
     private var metalLogged = -1
@@ -4601,6 +4625,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     /// 칸 셀 없이 그리는 중이면 보이는 칸들을 Metal 뷰에 넘김 (스크롤·배치가 바뀔 때마다)
     private func refreshMetal() {
         guard let metal = metalView, collectionView != nil, !metalRefreshHeld else { return }
+        metalLastRefresh = CACurrentMediaTime()
         let active = (gridLayout.tilesHidden || metalHandoff != nil) && moments == nil && !list.isEmpty
         if metal.isHidden == active { metal.isHidden = !active }
         guard active else { return }
@@ -4618,6 +4643,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             metalSlots = [Int32](repeating: -2, count: list.count)
             metalSlotsVersion = list.version
         }
+        let nowTime = CACurrentMediaTime()
+        metalMissingRecheck = nowTime - metalMissingCheckedAt > 0.5
+        if metalMissingRecheck { metalMissingCheckedAt = nowTime }
         let bounds = collectionView.bounds
         var tiles: [GridMetalView.Tile] = []
         tiles.reserveCapacity(2400)
@@ -4633,9 +4661,12 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             guard index < metalSlots.count else { return }
             var slot = metalSlots[index]
             if slot < 0 {
-                // 아직 표에 없는 사진은 다음에 다시 물어봄 (뒤에서 채워지는 중일 수 있음)
-                slot = ThumbStore.shared.instantSlot(list[index]).map { Int32($0) } ?? -1
-                if slot >= 0 { metalSlots[index] = slot } else { missing = true }
+                // 아직 표에 없는 사진은 0.5초에 한 번만 다시 물어봄 (매 프레임 이름을 만들면 31칸에서 프레임이 밀림)
+                if slot == -2 || metalMissingRecheck {
+                    slot = ThumbStore.shared.instantSlot(list[index]).map { Int32($0) } ?? -1
+                    metalSlots[index] = slot >= 0 ? slot : -1
+                }
+                if slot < 0 { missing = true }
             }
             // 표에 없는 사진: 사진마다 정한 번호로 고화질 층에서 따로 받아 그림 (빈 칸으로 두지 않음).
             // 목록 차례로 번호를 매기면 목록이 바뀔 때(iCloud 동기화 등) 같은 번호에 다른 사진 그림이 붙어 깜빡임
@@ -4801,13 +4832,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             guard let data, list.version == version else { return }
             metalView?.put(Int(slot), data, side: side)
             // 여러 장이 한꺼번에 와도 한 번만 다시 그림
-            if !metalRedrawQueued {
-                metalRedrawQueued = true
-                DispatchQueue.main.async { [weak self] in
-                    self?.metalRedrawQueued = false
-                    self?.refreshMetal()
-                }
-            }
+            scheduleMetalRefresh()
         }
         // 80화소: 디스크 썸네일에서 풀어 올림 (한꺼번에 너무 많이 걸지 않음)
         for slot in wanted.hi where !metalHiPending.contains(slot) {
@@ -4879,13 +4904,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                         self?.metalFullPending.remove(slot)
                         guard let made, self?.list.version == version else { return }
                         self?.metalView?.putFull(Int(slot), made.data, aspect: made.aspect)
-                        if self?.metalRedrawQueued == false {
-                            self?.metalRedrawQueued = true
-                            DispatchQueue.main.async {
-                                self?.metalRedrawQueued = false
-                                self?.refreshMetal()
-                            }
-                        }
+                        self?.scheduleMetalRefresh()
                     }
                 }
             }
