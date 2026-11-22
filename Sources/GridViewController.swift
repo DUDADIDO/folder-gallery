@@ -1050,6 +1050,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     ///    f(t) = 15·13·11·9·7·5 중 창 폭 ÷ n ≥ t 인 첫 n (없으면 5)
     ///  · 촘촘한 단계: 창 화소 ÷ 썸네일 화소(80·40)를 올려 홀수로 (아이폰 14 Pro 15·31)
     ///  · 기본: 넓은 창 f(176), 좁은 창 아이폰 3 · 아이패드 3 (가로가 더 길면 5)
+    /// 앨범 안 칸 수 단계를 바꿀 때 (사진 정리 앱: 1·3·5·15). nil 이면 순정처럼 1·3·5
+    static var albumLevels: [Int]?
+
     static func rootLevels(width: CGFloat, height: CGFloat, scale: CGFloat, regular: Bool,
                            pad: Bool) -> (levels: [Int], preferred: Int) {
         func f(_ t: CGFloat) -> Int {
@@ -1363,7 +1366,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         self.isRoot = isRoot
         // 보관함은 순정처럼 끝까지 오므리면 아주 촘촘한 칸(그때 아래에 [년 | 월 | 전체])
         // 보관함·미분류(탭 첫 화면)는 순정 보관함과 같은 칸 수
-        levels = isRoot ? [1, 3, 5, PhotoGridLayout.compactColumns, PhotoGridLayout.denseColumns] : [1, 3, 5]
+        levels = isRoot ? [1, 3, 5, PhotoGridLayout.compactColumns, PhotoGridLayout.denseColumns]
+            : (GridViewController.albumLevels ?? [1, 3, 5])
         super.init(nibName: nil, bundle: nil)
         // 앨범 안에서도 순정처럼 아래 탭 막대를 그대로 둠 (닫히는 확대 전환 끝에서 화면이 덜컥이지 않게)
         var saved = isRoot ? Prefs.gridColumns : Prefs.albumGridColumns
