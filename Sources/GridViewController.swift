@@ -1376,6 +1376,12 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 self?.metalSlotsVersion = -1
                 self?.refreshMetal()
             }
+            // 순정 썸네일 표: 목록 차례 → 사진, 표 그림이 오면 다시 그림
+            metal.assetAt = { [weak self] index in
+                guard let self, index >= 0, index < self.list.count else { return nil }
+                return self.list[index]
+            }
+            metal.onStockArrived = { [weak self] in self?.refreshMetal() }
         }
         collectionView.register(DayHeaderView.self, forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader,
                                 withReuseIdentifier: DayHeaderView.reuse)
@@ -4104,12 +4110,30 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             }
             return
         }
-        // 큰 칸: 그림이 아직 없으면 표의 작은 그림을 먼저 (칸 수를 바꾼 순간 빈 칸이 번쩍이지 않게. 선명한 것이 곧 덮음)
-        if cell.imageView.image == nil, !handoffCells, !cell.aspectFit, columns > 1, let small = ThumbStore.shared.instant(asset) {
-            cell.imageView.image = small
+        // 큰 칸: 그림이 아직 없으면 순정처럼 사진 앱 썸네일 표 그림을 그 자리에서 (디코딩 거의 없이). 선명한 것이 곧 덮음
+        if cell.imageView.image == nil, !handoffCells, !cell.aspectFit, columns > 1 {
+            #if DEBUG
+            let t0 = CACurrentMediaTime()
+            #endif
+            let pixels = max(thumbSize.width, thumbSize.height)
+            if let table = StockThumbs.shared.image(asset, pixels: pixels) ?? ThumbStore.shared.instant(asset) {
+                cell.imageView.image = table
+            }
+            #if DEBUG
+            GridViewController.stockCellTime += CACurrentMediaTime() - t0
+            GridViewController.stockCellCount += 1
+            if GridViewController.stockCellCount % 100 == 0 {
+                NSLog("GALDBG stockcell avg %.2fms", GridViewController.stockCellTime / Double(GridViewController.stockCellCount) * 1000)
+            }
+            #endif
         }
         requestFromPhotos(into: cell, asset: asset)
     }
+
+    #if DEBUG
+    static var stockCellTime: Double = 0
+    static var stockCellCount = 0
+    #endif
 
     private func requestFromPhotos(into cell: AssetCell, asset: PHAsset) {
         let id = asset.localIdentifier
@@ -4295,7 +4319,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 radius = blur * Float(min(1, max(0, (distance - 40) / 160)))
             }
             tiles.append(GridMetalView.Tile(frame: frame, slot: slot, alpha: alpha, layer: layer, blur: radius, fit: fit,
-                                            radius: corner))
+                                            radius: corner, index: Int32(index)))
             indexes.append(index)
         }
         #if DEBUG

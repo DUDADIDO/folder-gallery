@@ -1352,6 +1352,8 @@ final class GridMetalView: MTKView, MTKViewDelegate {
         var radius: Float = 0
         /// 그림 대신 바탕색으로 꽉 칠함 (핀치 중 위 레이어 밑에 까는 판. 틈으로 밑 레이어가 안 비치게)
         var solid = false
+        /// 목록 차례 (순정 썸네일 표를 읽을 사진을 찾을 때)
+        var index: Int32 = -1
     }
 
     private struct Instance {
@@ -1364,6 +1366,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
     /// 크기가 정해진 그림을 정해진 장수만큼 들고 있는 텍스처 한 장
     private final class Tier {
         let tile: Int, perRow: Int, capacity: Int, page: Int
+        var format: MTLPixelFormat = .bgra8Unorm
         var texture: MTLTexture?
         var placeOf: [Int: Int] = [:]
         var owner: [Int] = []
@@ -1391,10 +1394,12 @@ final class GridMetalView: MTKView, MTKViewDelegate {
 
         /// 넣었으면 true. 빈 자리가 없으면(최근에 그린 자리뿐) false
         @discardableResult
-        func put(_ key: Int, _ data: Data, device: MTLDevice, now: Int) -> Bool {
-            guard data.count == tile * tile * 4 else { return true }
+        func put(_ key: Int, _ data: Data, device: MTLDevice, now: Int, bytesPerRow: Int? = nil) -> Bool {
+            let rowBytes = bytesPerRow ?? tile * 4
+            let needed = bytesPerRow == nil ? tile * tile * 4 : rowBytes * ((tile + 3) / 4)
+            guard data.count >= needed, bytesPerRow != nil || data.count == needed else { return true }
             if texture == nil {
-                let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: page,
+                let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: page,
                                                                           height: page, mipmapped: false)
                 descriptor.usage = .shaderRead
                 texture = device.makeTexture(descriptor: descriptor)
@@ -1417,7 +1422,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
             guard let place else { return false }
             placeOf[key] = place
             let region = MTLRegionMake2D(place % perRow * tile, place / perRow * tile, tile, tile)
-            data.withUnsafeBytes { texture.replace(region: region, mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: tile * 4) }
+            data.withUnsafeBytes { texture.replace(region: region, mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: rowBytes) }
             return true
         }
     }
@@ -1469,6 +1474,85 @@ final class GridMetalView: MTKView, MTKViewDelegate {
     /// 1칸 배치용: 사진을 원래 비율로 512 화소 안에 담은 그림 (가운데, 남는 곳은 비움)
     private let full = Tier(tile: GridMetalView.fullTile, page: GridMetalView.fullTile * 6)
     private var fullAspect: [Int: Float] = [:]
+    /// 순정 썸네일 표 그림 (ASTC). 표 크기마다 하나 (작은 표·큰 표)
+    private var stockTiers: [Int: Tier] = [:]
+    private static let stockSmallPage = 1003, stockBigPage = 1004
+    /// 목록 차례 → 사진 (화면 쪽이 정함)
+    var assetAt: ((Int) -> PHAsset?)?
+    /// 뒤에서 표 그림이 왔음 → 다시 그려 달라고
+    var onStockArrived: (() -> Void)?
+    private var stockPending = Set<Int>()
+    private let stockQueue = DispatchQueue(label: "gallery.stockthumbs", qos: .userInitiated)
+
+    private func stockTier(_ side: Int, format: MTLPixelFormat) -> Tier {
+        if let tier = stockTiers[side] { return tier }
+        let perRow = max(1, 4096 / side)
+        let tier = Tier(tile: side, page: side * perRow)
+        tier.format = format
+        stockTiers[side] = tier
+        return tier
+    }
+
+    /// 순정 썸네일 표에서 칸 크기(화소)에 맞는 그림. 있으면 (쪽 번호, 텍스처 좌표), 없으면 뒤에서 읽어 둠
+    private func stockPlace(_ slot: Int, index: Int32, pixels: Float) -> (page: Int, uv: SIMD4<Float>, side: Int)? {
+        let sides = StockThumbs.shared.sides
+        guard !sides.isEmpty else { return nil }
+        let side = sides.first { Float($0) >= pixels } ?? sides.last!
+        let page = side == sides.first ? GridMetalView.stockSmallPage : GridMetalView.stockBigPage
+        if let tier = stockTiers[side], let place = tier.placeOf[slot] {
+            tier.used[place] = drawCount
+            return (page, tier.uv(place), side)
+        }
+        // 한 단계 작은 표 그림이라도 있으면 그걸 (순정: 큰 것이 올 때까지 작은 표)
+        if side != sides.first, let small = stockTiers[sides.first!], let place = small.placeOf[slot] {
+            small.used[place] = drawCount
+            requestStock(slot, index: index, pixels: pixels)
+            return (GridMetalView.stockSmallPage, small.uv(place), sides.first!)
+        }
+        // 순정 _blockOnThumbnailsIfNeeded: 화면에 보이는 칸은 표 그림을 그 자리에서 (한 장 0.5ms 안팎). 한 프레임 몫을 넘으면 뒤에서
+        if stockSyncBudget > 0, index >= 0, let asset = assetAt?(Int(index)), let device,
+           let entry = StockThumbs.shared.entry(asset, pixels: CGFloat(pixels)) {
+            stockSyncBudget -= 1
+            let tier = stockTier(entry.side, format: entry.format)
+            if tier.put(slot, entry.data, device: device, now: drawCount, bytesPerRow: entry.bytesPerRow), let place = tier.placeOf[slot] {
+                tier.used[place] = drawCount
+                let page = entry.side == sides.first ? GridMetalView.stockSmallPage : GridMetalView.stockBigPage
+                return (page, tier.uv(place), entry.side)
+            }
+        }
+        requestStock(slot, index: index, pixels: pixels)
+        return nil
+    }
+    private var stockSyncBudget = 0
+    private var slotReusedQueued = false
+
+    private func requestStock(_ slot: Int, index: Int32, pixels: Float) {
+        let key = slot &* 2 &+ (pixels > 44 ? 1 : 0)
+        guard index >= 0, !stockPending.contains(key), stockPending.count < 800, let asset = assetAt?(Int(index)) else { return }
+        stockPending.insert(key)
+        stockQueue.async { [weak self] in
+            let entry = StockThumbs.shared.entry(asset, pixels: CGFloat(pixels))
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.stockPending.remove(key)
+                guard let entry, let device = self.device else { return }
+                let tier = self.stockTier(entry.side, format: entry.format)
+                if tier.put(slot, entry.data, device: device, now: self.drawCount, bytesPerRow: entry.bytesPerRow) {
+                    self.stockArrivedQueued()
+                }
+            }
+        }
+    }
+
+    private var stockRedrawQueued = false
+    private func stockArrivedQueued() {
+        guard !stockRedrawQueued else { return }
+        stockRedrawQueued = true
+        DispatchQueue.main.async { [weak self] in
+            self?.stockRedrawQueued = false
+            self?.onStockArrived?()
+        }
+    }
     /// 표의 칸이 다른 사진에 다시 쓰였음 (화면 쪽이 사진 → 칸 번호 기억을 비우게)
     var onSlotReused: (() -> Void)?
     private var drawCount = 0
@@ -1571,8 +1655,16 @@ final class GridMetalView: MTKView, MTKViewDelegate {
                 self.hi.forget(slot)
                 self.big.forget(slot)
                 self.full.forget(slot)
+                self.stockTiers.values.forEach { $0.forget(slot) }
                 self.fullAspect[slot] = nil
-                self.onSlotReused?()
+                // 뒤에서 표를 만들며 칸이 한꺼번에 수천 번 다시 쓰일 수 있음 → 다시 그리기는 한 번만
+                // (칸마다 화면 전체를 다시 그리면 메인 스레드가 그것만 하다 멈춘 것처럼 됨)
+                guard !self.slotReusedQueued else { return }
+                self.slotReusedQueued = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                    self.slotReusedQueued = false
+                    self.onSlotReused?()
+                }
             }
         }
         return true
@@ -1649,6 +1741,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
         retryWaiting()
         // 한 프레임에 표에서 바로 올리는 80화소 수 (한 장 약 25KB 복사)
         var syncBudget = 300
+        stockSyncBudget = 40
         var wantHi: [Int32] = [], wantBig: [Int32] = [], wantFull: [Int32] = []
         var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
         background.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
@@ -1708,6 +1801,12 @@ final class GridMetalView: MTKView, MTKViewDelegate {
                     } else if !isWaiting(slot, GridMetalView.bigTile) {
                         wantBig.append(tile.slot)
                     }
+                }
+                // 순정: 칸 크기에 맞는 썸네일 표 그림 (디코딩 없이 바로)
+                if !placed, tile.index >= 0, let got = stockPlace(slot, index: tile.index, pixels: max(rect.z, rect.w)) {
+                    groups[tile.layer, default: [:]][got.page, default: []].append(
+                        Instance(rect: rect, uv: GridMetalView.crop(got.uv, aspect: 1, shape: shape), color: color(got.side), shape: shape4))
+                    placed = true
                 }
                 if !placed, rect.z > 44 || !inTable {
                     // 표에 80화소가 있으면 바로 올림 (순정: 압축 안 푼 표 → 텍스처. 기다리거나 흐린 그림 없이)
@@ -1791,7 +1890,10 @@ final class GridMetalView: MTKView, MTKViewDelegate {
             if let sampler { encoder.setFragmentSamplerState(sampler, index: 0) }
             for range in ranges where range.count > 0 {
                 var texture: MTLTexture?
-                if range.page == GridMetalView.fullPage { texture = full.texture }
+                let sides = StockThumbs.shared.sides
+                if range.page == GridMetalView.stockSmallPage, let side = sides.first { texture = stockTiers[side]?.texture }
+                else if range.page == GridMetalView.stockBigPage, let side = sides.last { texture = stockTiers[side]?.texture }
+                else if range.page == GridMetalView.fullPage { texture = full.texture }
                 else if range.page == GridMetalView.bigPage { texture = big.texture }
                 else if range.page == GridMetalView.hiPage { texture = hi.texture }
                 else if range.page >= 0, range.page < pages.count { texture = pages[range.page] }
