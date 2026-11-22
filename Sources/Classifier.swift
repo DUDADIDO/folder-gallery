@@ -117,7 +117,7 @@ final class Classifier {
     init() {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        url = dir.appendingPathComponent("classify-v1.json")
+        url = dir.appendingPathComponent("classify-v2.json")   // v2: 앱이 저장한 사진(출처 3)·HEIC 판정 고침
         // 저장해 둔 분류는 처음 쓸 때 읽음 (보통 work 줄의 전체 목록 만들기. 켤 때 메인 줄을 막지 않게)
         _ = ImportProbe.usable
     }
@@ -248,6 +248,11 @@ final class Classifier {
             if let by = info.by, by == 1 || by == 2 {
                 return Entry(cat: .camera, app: nil)
             }
+            // 3: 다른 앱이 사진 보관함에 직접 저장한 것 (앱 이름이 안 남을 때가 있음). 카메라가 아님
+            if info.by == 3 {
+                note("import:by=3 saved")
+                return Entry(cat: .saved, app: (info.name?.isEmpty == false) ? info.name : nil)
+            }
         }
 
         // 2) 사진 종류·파일 형식으로 추정
@@ -275,9 +280,18 @@ final class Classifier {
             return Entry(cat: .camera, app: nil)
         }
         if let type = UTType(uti) {
-            if type.conforms(to: .heic) || type.conforms(to: .heif) || type.conforms(to: .rawImage) {
-                note("rule:heic-raw")
+            if type.conforms(to: .rawImage) {
+                note("rule:raw")
                 return Entry(cat: .camera, app: nil)
+            }
+            // HEIC 도 앱이 저장하면 생김 (UIImage 로 저장하면 iOS 가 HEIC 로 바꿈) → 촬영 기기가 Apple 인지 확인
+            if type.conforms(to: .heic) || type.conforms(to: .heif), let res = primary {
+                if let apple = jpegMadeByApple(res) {
+                    note(apple ? "rule:heic-apple" : "rule:heic-other")
+                    return Entry(cat: apple ? .camera : .saved, app: nil)
+                }
+                note("rule:heic-unread")
+                return Entry(cat: asset.location != nil ? .camera : .saved, app: nil)
             }
             if type.conforms(to: .jpeg), let res = primary {
                 if let apple = jpegMadeByApple(res) {
@@ -293,7 +307,7 @@ final class Classifier {
         return Entry(cat: .saved, app: nil)
     }
 
-    /// JPEG 앞부분만 읽어 촬영 기기 제조사가 Apple 인지 확인. 못 읽으면 nil
+    /// JPEG·HEIC 앞부분만 읽어 촬영 기기 제조사가 Apple 인지 확인. 못 읽으면 nil
     private func jpegMadeByApple(_ resource: PHAssetResource) -> Bool? {
         let options = PHAssetResourceRequestOptions()
         options.isNetworkAccessAllowed = false
