@@ -4131,7 +4131,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         if pinch != nil { stockCost.render += showBegin - tilesBegin }
         #endif
         let wanted = metal.show(tiles, background: UIColor.systemBackground.resolvedColor(with: traitCollection),
-                                empty: UIColor.secondarySystemBackground.resolvedColor(with: traitCollection))
+                                empty: UIColor.secondarySystemBackground.resolvedColor(with: traitCollection),
+                                emptyClear: pinch != nil && !metalLayers.isEmpty)
         guard !(wanted.hi.isEmpty && wanted.big.isEmpty && wanted.full.isEmpty) else { return }
         var indexOf: [Int32: Int] = [:]
         for (position, tile) in tiles.enumerated() where !tile.solid && position < indexes.count { indexOf[tile.slot] = indexes[position] }

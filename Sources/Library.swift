@@ -1640,7 +1640,8 @@ final class GridMetalView: MTKView, MTKViewDelegate {
 
     /// 이번에 그릴 칸들. 돌려주는 값: 칸이 커서 더 큰 그림이 필요한데 아직 없는 칸 번호들 (80화소용, 240화소용)
     @discardableResult
-    func show(_ tiles: [Tile], background: UIColor, empty: UIColor) -> (hi: [Int32], big: [Int32], full: [Int32]) {
+    /// emptyClear: 그림이 없는 칸을 칠하지 않음 (순정: 줌 중에는 투명 → 밑 레이어가 보임, 쉴 때만 회색)
+    func show(_ tiles: [Tile], background: UIColor, empty: UIColor, emptyClear: Bool = false) -> (hi: [Int32], big: [Int32], full: [Int32]) {
         guard let device else { return ([], [], []) }
         drawCount += 1
         retryWaiting()
@@ -1729,7 +1730,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
                     placed = true
                 }
             }
-            if !placed {
+            if !placed, !emptyClear {
                 groups[tile.layer, default: [:]][-1, default: []].append(
                     Instance(rect: rect, uv: .zero, color: SIMD4(emptyColor, 2 + min(1, tile.alpha)), shape: shape4))
             }
