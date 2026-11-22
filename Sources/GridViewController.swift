@@ -2191,6 +2191,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private var missLogged = 0
     /// 측정용: 고치기 전 방식(표·미리 올리기 없이)으로 돌려 견줌
     static let oldThumbPath = ProcessInfo.processInfo.environment["NOPREHEAT"] != nil
+    /// 측정용: 폰처럼 그림이 늦게 오는 상황 (Metal 그림·셀 그림 도착을 0.4초 늦춤)
+    static let slowImages = ProcessInfo.processInfo.environment["SLOWIMG"] != nil
     // 스크롤하는 동안 늦은 프레임 수 (25ms 넘게 걸린 것)
     private var hitchLink: CADisplayLink?
     private var hitchLast: CFTimeInterval = 0
@@ -2221,6 +2223,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
     #else
     static let oldThumbPath = false
+    static let slowImages = false
     #endif
 
     /// 촘촘한 칸(15·31칸): 스크롤하는 쪽 앞 화면들의 썸네일을 미리 메모리에 올려 둠.
@@ -3219,6 +3222,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     /// 칸 수를 정함 (손가락 아래 사진은 그 자리 그대로). 바뀌었으면 저장하고 그 크기에 맞는 썸네일을 다시 받음
     private func commitPinch(toTarget: Bool) {
+        // Metal 로 그리던 핀치: 셀로 넘어가는 동안 빈 셀은 투명하게 (밑의 Metal 그림이 비침)
+        if stockZoom != nil, metalView != nil { handoffCells = true }
         stockLink?.invalidate()
         stockLink = nil
         stockZoom = nil
@@ -3275,7 +3280,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         }
         // Metal 로 그리던 핀치가 셀(1·3·5칸)로 끝나면, 셀 그림이 다 올 때까지 Metal 그림을 셀 위에 두었다가 사라지게
         // (셀은 작은 그림·빈 칸으로 시작해서 선명 → 흐림 → 선명으로 번쩍임)
-        if metalView != nil, !gridLayout.tilesHidden { beginMetalHandoff() }
+        if metalView != nil, !gridLayout.tilesHidden, handoffCells { beginMetalHandoff() } else { endCellHandoff() }
         DispatchQueue.main.async { [weak self] in self?.warmMetal() }
         // 칸 수가 그대로여도 (취소) 미뤄 둔 막대 상태를 맞춤
         updateModeBar()
@@ -3635,6 +3640,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let id = asset.localIdentifier
         if cell.assetID != id { cell.imageView.image = nil }
         cell.assetID = id
+        // 셀로 넘어가는 중: 그림이 오기 전엔 투명 (회색 칸 대신 밑의 Metal 그림)
+        cell.imageView.backgroundColor = (handoffCells || (Prefs.aspectGrid && columns > 1)) ? .clear : .secondarySystemBackground
         cell.selecting = selecting
         applyZoomCollapse(to: cell)
         // 끝까지 오므린 보관함(25칸)은 칸이 1000개 넘게 보여서 하트·길이는 그리지 않음 (순정도 안 보임)
@@ -3690,7 +3697,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             return
         }
         // 큰 칸: 그림이 아직 없으면 표의 작은 그림을 먼저 (칸 수를 바꾼 순간 빈 칸이 번쩍이지 않게. 선명한 것이 곧 덮음)
-        if cell.imageView.image == nil, !cell.aspectFit, columns > 1, let small = ThumbStore.shared.instant(asset) {
+        if cell.imageView.image == nil, !handoffCells, !cell.aspectFit, columns > 1, let small = ThumbStore.shared.instant(asset) {
             cell.imageView.image = small
         }
         requestFromPhotos(into: cell, asset: asset)
@@ -3715,10 +3722,24 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             }
         }
         cell.requestID = Thumbs.manager.requestImage(for: asset, targetSize: size, contentMode: .aspectFill,
-                                                     options: Thumbs.options) { [weak cell] image, info in
+                                                     options: Thumbs.options) { [weak self, weak cell] image, info in
             let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
             if compact, !degraded, let image { DenseThumbs.shared.remember(image, id: id, size: size) }
             guard let cell, cell.assetID == id, let image else { return }
+            if GridViewController.slowImages, info?["slowed"] == nil {
+                var later = info ?? [:]
+                later["slowed"] = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self, weak cell] in
+                    guard let self, let cell, cell.assetID == id else { return }
+                    if degraded, cell.imageView.image == nil, self.handoffCells { return }
+                    if degraded, let current = cell.imageView.image,
+                       current.size.width * current.scale >= image.size.width * image.scale { return }
+                    cell.imageView.image = image
+                }
+                return
+            }
+            // 셀로 넘어가는 중엔 흐린 그림을 띄우지 않음 (밑의 Metal 그림이 더 선명)
+            if degraded, cell.imageView.image == nil, self?.handoffCells == true { return }
             // 먼저 오는 흐린 그림이 이미 있는 더 선명한 그림을 덮지 않게
             if degraded, let current = cell.imageView.image,
                current.size.width * current.scale >= image.size.width * image.scale { return }
@@ -3880,7 +3901,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                     var cache = stockTileCache[z.columns]
                     if cache == nil || cache!.version != list.version || cache!.width != bounds.width
                         || low < cache!.covered.lowerBound || high > cache!.covered.upperBound {
-                        let span = max(high - low, bounds.height)
+                        // 한 핀치 동안 다시 뽑지 않게 넉넉히 (지금 보이는 범위의 세 배, 최소 화면 두 장)
+                        let span = max(high - low, bounds.height / max(0.5, z.scale)) * 1.5
                         let range = (low - span)...(high + span)
                         var items: [(section: Int, item: Int, frame: CGRect)] = []
                         items.reserveCapacity(4000)
@@ -3940,18 +3962,24 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     /// 쉬는 중(셀로 그리는 1·3·5칸)에도 보이는 칸의 Metal 그림을 칸 크기에 맞게 미리 올려 둠.
     /// 핀치를 시작하는 순간 Metal 이 작은 그림으로 그렸다가 선명해지는(번쩍임) 일이 없게
     private func warmMetal() {
-        guard let metal = metalView, isRoot, !Prefs.aspectGrid, pinch == nil, !gridLayout.tilesHidden,
-              moments == nil, !list.isEmpty, collectionView != nil else { return }
+        guard isRoot, pinch == nil, !gridLayout.tilesHidden, gridLayout.columns <= 5, collectionView != nil else { return }
+        warmMetal(columns: gridLayout.columns, top: collectionView.bounds.minY)
+    }
+
+    /// 그 칸 수 배치를 1배로 top 부터 한 화면 그렸을 때 보일 칸들의 Metal 그림을 칸 크기에 맞게 미리 받음
+    private func warmMetal(columns: Int, top: CGFloat) {
+        guard let metal = metalView, isRoot, !Prefs.aspectGrid, moments == nil, !list.isEmpty, collectionView != nil else { return }
         if metalSlotsVersion != list.version || metalSlots.count != list.count {
             metalSlots = [Int32](repeating: -2, count: list.count)
             metalSlotsVersion = list.version
         }
         let scale = traitCollection.displayScale
         let bounds = collectionView.bounds
-        let one = gridLayout.columns == 1
+        let one = columns == 1
         var wanted: (hi: [Int32], big: [Int32], full: [Int32]) = ([], [], [])
         var indexOf: [Int32: Int] = [:]
-        gridLayout.forEachTile(in: bounds.insetBy(dx: 0, dy: -bounds.height * 0.3)) { section, item, frame in
+        gridLayout.forEachTile(in: CGRect(x: bounds.minX, y: top, width: bounds.width, height: bounds.height),
+                               as: PhotoGridLayout.Zoom(columns: columns, scale: 1, anchorX: 0)) { section, item, frame in
             guard section < sections.count else { return }
             let index = sections[section].range.lowerBound + item
             guard index < metalSlots.count else { return }
@@ -3978,6 +4006,14 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private func requestMetalTextures(_ wanted: (hi: [Int32], big: [Int32], full: [Int32]), indexOf: [Int32: Int]) {
         let version = list.version
         func arrived(_ slot: Int32, _ data: Data?, _ side: Int) {
+            if GridViewController.slowImages, data != nil {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                    guard let self, let data, self.list.version == version else { return }
+                    self.metalView?.put(Int(slot), data, side: side)
+                    self.refreshMetal()
+                }
+                return
+            }
             guard let data, list.version == version else { return }
             metalView?.put(Int(slot), data, side: side)
             // 여러 장이 한꺼번에 와도 한 번만 다시 그림
@@ -4075,12 +4111,23 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     /// 핀치가 셀로 끝난 뒤 Metal 그림을 셀 위에 잠깐 두는 중 (셀 그림이 다 오면 사라짐)
     private var metalHandoff: (start: CFTimeInterval, link: CADisplayLink)?
+    /// 셀로 넘어가는 중 (빈 셀 투명, 작은·흐린 그림 안 띄움)
+    private var handoffCells = false
+
+    /// 셀로 넘어가기 끝: 빈 셀은 다시 회색 바탕
+    private func endCellHandoff() {
+        guard handoffCells else { return }
+        handoffCells = false
+        for case let cell as AssetCell in collectionView.visibleCells where !cell.aspectFit {
+            cell.imageView.backgroundColor = .secondarySystemBackground
+        }
+    }
 
     private func beginMetalHandoff() {
         guard let metal = metalView, metalHandoff == nil else { return }
         metal.layer.removeAllAnimations()
         metal.alpha = 1
-        view.insertSubview(metal, aboveSubview: collectionView)
+        handoffCells = true
         let link = CADisplayLink(target: self, selector: #selector(metalHandoffTick))
         link.add(to: .main, forMode: .common)
         metalHandoff = (CACurrentMediaTime(), link)
@@ -4100,19 +4147,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         guard ready || elapsed > 1.0 || collectionView.isDragging || pinch != nil else { return }
         handoff.link.invalidate()
         metalHandoff = nil
-        guard let metal = metalView else { return }
-        let finish = { [weak self] in
-            guard let self, let metal = self.metalView, self.metalHandoff == nil else { return }
-            metal.alpha = 1
-            self.view.insertSubview(metal, belowSubview: self.collectionView)
-            self.refreshMetal()
-        }
-        if pinch != nil || collectionView.isDragging {
-            finish()
-        } else {
-            UIView.animate(withDuration: 0.12, delay: 0, options: [.allowUserInteraction], animations: { metal.alpha = 0 },
-                           completion: { _ in finish() })
-        }
+        endCellHandoff()
+        refreshMetal()
     }
     /// 사진 전체를 원래 비율로 side 화소 정사각형 가운데에 담음 (남는 곳은 검정). aspect = 너비 ÷ 높이
     private static func fitPixels(_ image: CGImage, side: Int) -> (data: Data, aspect: CGFloat)? {
@@ -5742,6 +5778,16 @@ extension GridViewController {
         let chosen = stockAnchorColumns(columns: levels, base: base, baseColumn: baseColumn, fraction: fraction)
         for (index, column) in chosen.enumerated() where index != base && levels[index] > 1 {
             gridLayout.setPhase(columns: levels[index], placing: anchor, inColumn: column)
+        }
+        // 바로 옆 단계(한 단계 크게·작게)에서 보일 사진의 그림을 미리 받음 (핀치 중 흐린 그림이 커졌다 선명해지는 번쩍임 줄이기)
+        let insets = collectionView.adjustedContentInset
+        for neighbor in [base - 1, base + 1] where levels.indices.contains(neighbor) && levels[neighbor] <= 5 {
+            let columns = levels[neighbor]
+            guard let frame = gridLayout.itemFrame(anchor, columns: columns, scale: 1) else { continue }
+            let y = frame.minY + stockAnchorPoint.y * frame.height - stockTargetY
+            let low = -insets.top
+            let high = max(low, gridLayout.contentHeight(columns: columns, scale: 1) + insets.bottom - collectionView.bounds.height)
+            warmMetal(columns: columns, top: min(max(y, low), high))
         }
         let link = CADisplayLink(target: self, selector: #selector(stockTick))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
