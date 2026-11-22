@@ -3286,6 +3286,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     /// 앨범 화면을 닫는 확대 전환을 시작해도 되는지. 왼쪽 가장자리에서 오른쪽으로 밀기, 또는 맨 위에서 아래로 끌기만.
     /// (가운데를 옆으로 쓸기는 안 됨)
+    /// 밖에서 붙인 '아래로 끌어 닫기'를 해도 되는지 (고르는 중·칸 바꾸는 중이 아님)
+    var allowsPullClose: Bool { !selecting && !isPinching }
+
     func allowsZoomDismiss(location: CGPoint, velocity: CGPoint) -> Bool {
         if selecting || isPinching { return false }
         // 순정 iOS 27: 앨범 어디서든 오른쪽으로 쓸면 닫힘 (가장자리만이 아님)
