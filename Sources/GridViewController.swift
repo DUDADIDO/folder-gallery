@@ -401,7 +401,16 @@ final class PhotoGridLayout: UICollectionViewLayout {
         var height: CGFloat { tops.last ?? 0 }
     }
 
-    static let spacing: CGFloat = 2
+    /// 사진 사이 간격. 순정 _interItemSpacingForLayout: 1.5pt 를 화소에 맞춰 반올림 (3배 화면 1.667pt, 2배 1.5pt)
+    static let spacing: CGFloat = {
+        let scale = UIScreen.main.scale
+        return (1.5 * scale).rounded() / scale
+    }()
+    /// 사진 칸 모서리. 순정 settings.cornerRadius 1.5pt 를 화소에 맞춰 내림 (사진 한 장씩 보이는 1·3·5칸만, 15·31칸은 0)
+    static let cornerRadius: CGFloat = {
+        let scale = UIScreen.main.scale
+        return (1.5 * scale).rounded(.down) / scale
+    }()
 
     /// 지금 칸 수 (칸 크기를 바꾸는 중이 아닐 때)
     var columns = 5 {
@@ -3795,6 +3804,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         cell.setDuration(!dense && asset.mediaType == .video ? asset.duration : nil)
         cell.setFavorite(!dense && asset.isFavorite)
         cell.aspectFit = Prefs.aspectGrid && columns > 1
+        // 순정: 사진 한 장씩 보이는 칸(1·3·5)은 모서리를 살짝 둥글게
+        let corner = PhotoGridLayout.isCompact(columns) || cell.aspectFit ? 0 : PhotoGridLayout.cornerRadius
+        if cell.imageView.layer.cornerRadius != corner { cell.imageView.layer.cornerRadius = corner }
         loadThumbnail(into: cell, asset: asset)
         return cell
     }
@@ -4009,7 +4021,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         var indexes: [Int] = []
         indexes.reserveCapacity(2400)
         var missing = false
-        func add(_ section: Int, _ item: Int, _ frame: CGRect, _ alpha: Float, _ layer: Int, _ blur: Float, fit: Bool = false) {
+        var layerFrames: [Int: [CGRect]] = [:]
+        func add(_ section: Int, _ item: Int, _ frame: CGRect, _ alpha: Float, _ layer: Int, _ blur: Float, fit: Bool = false,
+                 radius: Float = 0) {
+            if layer > 0 { layerFrames[layer, default: []].append(frame) }
             guard section < sections.count else { return }
             let index = sections[section].range.lowerBound + item
             guard index < metalSlots.count else { return }
@@ -4022,13 +4037,15 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             // 표에 없는 사진: 사진마다 정한 번호로 고화질 층에서 따로 받아 그림 (빈 칸으로 두지 않음).
             // 목록 차례로 번호를 매기면 목록이 바뀔 때(iCloud 동기화 등) 같은 번호에 다른 사진 그림이 붙어 깜빡임
             if slot < 0 { slot = looseKey(index) }
+            let corner = radius
             var radius = blur
             if blur > 0 {
                 // 손가락 근처는 두 배치의 사진이 거의 같은 자리라 또렷하게, 멀수록 흐리게
                 let distance = hypot(frame.midX - metalBlurCenter.x, frame.midY - metalBlurCenter.y)
                 radius = blur * Float(min(1, max(0, (distance - 40) / 160)))
             }
-            tiles.append(GridMetalView.Tile(frame: frame, slot: slot, alpha: alpha, layer: layer, blur: radius, fit: fit))
+            tiles.append(GridMetalView.Tile(frame: frame, slot: slot, alpha: alpha, layer: layer, blur: radius, fit: fit,
+                                            radius: corner))
             indexes.append(index)
         }
         #if DEBUG
@@ -4038,8 +4055,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             let extras = metalExtras.count == metalLayers.count ? metalExtras : []
             for (layer, entry) in metalLayers.enumerated() {
                 let extra = extras.isEmpty ? MetalExtra() : extras[layer]
+                let corner = PhotoGridLayout.isCompact(entry.zoom.columns) ? 0 : Float(PhotoGridLayout.cornerRadius * entry.zoom.scale)
                 if let own = extra.tiles {
-                    for tile in own { add(tile.section, tile.item, tile.frame, entry.alpha, layer, entry.blur, fit: extra.fit) }
+                    for tile in own { add(tile.section, tile.item, tile.frame, entry.alpha, layer, entry.blur, fit: extra.fit, radius: corner) }
                     continue
                 }
                 let k = max(0.05, extra.stretch), c = extra.center
@@ -4077,7 +4095,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                         var r = CGRect(x: x0 + inset, y: y0 + inset, width: w - inset * 2, height: y1 - y0 - inset * 2)
                         if k != 1 { r = CGRect(x: r.minX, y: c + (r.minY - c) * k, width: r.width, height: r.height * k) }
                         guard r.maxY >= 0, r.minY <= height else { continue }
-                        add(tile.section, tile.item, r, entry.alpha, layer, entry.blur, fit: extra.fit)
+                        add(tile.section, tile.item, r, entry.alpha, layer, entry.blur, fit: extra.fit, radius: corner)
                     }
                     continue
                 }
@@ -4085,13 +4103,23 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 gridLayout.forEachTile(in: rect, as: entry.zoom) { section, item, frame in
                     var f = frame.offsetBy(dx: -bounds.minX, dy: -entry.offset)
                     if k != 1 { f = CGRect(x: f.minX, y: c + (f.minY - c) * k, width: f.width, height: f.height * k) }
-                    add(section, item, f, entry.alpha, layer, entry.blur, fit: extra.fit)
+                    add(section, item, f, entry.alpha, layer, entry.blur, fit: extra.fit, radius: corner)
+                }
+            }
+            // 위에 얹는 레이어는 사진 사이 틈과 빈 칸을 바탕색으로 채움 (순정: 레이어가 사진+흰 틈 한 장으로 겹쳐 바뀜.
+            // 틈으로 밑 레이어가 비치지 않게. 사진 칸 밑에는 깔지 않음 — 깔면 사진이 바래 보임)
+            for (layer, entry) in metalLayers.enumerated() where layer > 0 {
+                guard let frames = layerFrames[layer] else { continue }
+                for rect in GridViewController.gapRects(frames) {
+                    tiles.append(GridMetalView.Tile(frame: rect, slot: -1, alpha: entry.alpha, layer: layer, solid: true))
+                    indexes.append(-1)
                 }
             }
         } else {
             let fit = gridLayout.columns == 1 && !gridLayout.tilesHidden
+            let corner = PhotoGridLayout.isCompact(gridLayout.columns) ? 0 : Float(PhotoGridLayout.cornerRadius)
             gridLayout.forEachTile(in: bounds) { section, item, frame in
-                add(section, item, frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY), 1, 0, 0, fit: fit)
+                add(section, item, frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY), 1, 0, 0, fit: fit, radius: corner)
             }
         }
         if missing, gridLayout.zoom == nil {
@@ -4106,7 +4134,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                                 empty: UIColor.secondarySystemBackground.resolvedColor(with: traitCollection))
         guard !(wanted.hi.isEmpty && wanted.big.isEmpty && wanted.full.isEmpty) else { return }
         var indexOf: [Int32: Int] = [:]
-        for (position, tile) in tiles.enumerated() { indexOf[tile.slot] = indexes[position] }
+        for (position, tile) in tiles.enumerated() where !tile.solid && position < indexes.count { indexOf[tile.slot] = indexes[position] }
         requestMetalTextures(wanted, indexOf: indexOf)
     }
 
@@ -4259,6 +4287,45 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         }
     }
     private var metalFullPending = Set<Int32>()
+
+    /// 한 레이어의 칸들 사이 틈과 (칸 격자 안의) 빈 칸 자리. 칸끼리 겹치지 않는 사각형들
+    static func gapRects(_ frames: [CGRect]) -> [CGRect] {
+        guard frames.count > 1 else { return [] }
+        func key(_ v: CGFloat) -> Int { Int((v * 2).rounded()) }
+        // 열: 왼쪽 끝 → 오른쪽 끝, 줄: 위 끝 → 아래 끝 (1칸 배치는 줄마다 높이가 다름)
+        var columns: [Int: (minX: CGFloat, maxX: CGFloat)] = [:]
+        var rows: [Int: (minY: CGFloat, maxY: CGFloat)] = [:]
+        var filled = Set<[Int]>()
+        for f in frames {
+            columns[key(f.minX)] = (f.minX, f.maxX)
+            rows[key(f.minY)] = (f.minY, f.maxY)
+            filled.insert([key(f.minX), key(f.minY)])
+        }
+        let cols = columns.sorted { $0.key < $1.key }
+        let rws = rows.sorted { $0.key < $1.key }
+        guard let top = rws.first?.value.minY, let bottom = rws.last?.value.maxY else { return [] }
+        var out: [CGRect] = []
+        // 열 사이 세로 틈 (위에서 아래까지)
+        for i in 0..<max(0, cols.count - 1) {
+            let x0 = cols[i].value.maxX, x1 = cols[i + 1].value.minX
+            if x1 > x0 + 0.01 { out.append(CGRect(x: x0, y: top, width: x1 - x0, height: bottom - top)) }
+        }
+        for (j, row) in rws.enumerated() {
+            for col in cols {
+                // 줄 사이 가로 틈 (열마다 끊어서: 세로 틈과 겹치지 않게)
+                if j + 1 < rws.count {
+                    let y0 = row.value.maxY, y1 = rws[j + 1].value.minY
+                    if y1 > y0 + 0.01 { out.append(CGRect(x: col.value.minX, y: y0, width: col.value.maxX - col.value.minX, height: y1 - y0)) }
+                }
+                // 사진이 없는 칸 (덜 찬 줄)
+                if !filled.contains([col.key, row.key]) {
+                    out.append(CGRect(x: col.value.minX, y: row.value.minY, width: col.value.maxX - col.value.minX,
+                                      height: row.value.maxY - row.value.minY))
+                }
+            }
+        }
+        return out
+    }
 
     /// 표에 없는 사진의 Metal 그림 번호: 사진 ID 마다 하나 (목록이 바뀌어도 그대로)
     private var looseKeys: [String: Int32] = [:]

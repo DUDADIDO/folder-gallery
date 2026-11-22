@@ -1262,12 +1262,17 @@ final class GridMetalView: MTKView, MTKViewDelegate {
         var blur: Float = 0     // 흐림 반경 (pt)
         /// 사진 원래 비율로 그리는 칸 (1칸 배치). 비율대로 담은 큰 그림이 있으면 그걸 칸 모양으로 잘라 그림
         var fit = false
+        /// 모서리 둥글기 (pt). 순정: 사진 한 장씩 보이는 단계(1·3·5칸)만 1.5pt
+        var radius: Float = 0
+        /// 그림 대신 바탕색으로 꽉 칠함 (핀치 중 위 레이어 밑에 까는 판. 틈으로 밑 레이어가 안 비치게)
+        var solid = false
     }
 
     private struct Instance {
         var rect: SIMD4<Float>    // 화소: x, y, 너비, 높이
         var uv: SIMD4<Float>      // 텍스처 좌표: u0, v0, u1, v1
         var color: SIMD4<Float>   // a < 2: 그림 (a = 투명도) / a >= 2: 이 색으로 칠함 (a - 2 = 투명도)
+        var shape = SIMD4<Float>(0, 0, 0, 0)   // 모서리 둥글기(화소), 너비, 높이
     }
 
     /// 크기가 정해진 그림을 정해진 장수만큼 들고 있는 텍스처 한 장
@@ -1360,7 +1365,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
     static let hiTile = 80, bigTile = 240, fullTile = 512
     /// 이 번호부터는 ThumbTable 에 없는 사진 (화면 쪽에서 차례로 만든 번호). 40화소 표 대신 고화질 층에서만 그림
     static let looseBase = 1_000_000_000
-    private static let hiPage = 1000, bigPage = 1001, fullPage = 1002
+    private static let hiPage = 1000, bigPage = 1001, fullPage = 1002, solidPage = -2
 
     private var queue: MTLCommandQueue?
     private var pipeline: MTLRenderPipelineState?
@@ -1389,9 +1394,9 @@ final class GridMetalView: MTKView, MTKViewDelegate {
         let source = """
         #include <metal_stdlib>
         using namespace metal;
-        struct Inst { float4 rect; float4 uv; float4 color; };
+        struct Inst { float4 rect; float4 uv; float4 color; float4 shape; };
         struct Uni { float2 size; };
-        struct VOut { float4 pos [[position]]; float2 uv; float4 color; float4 bounds [[flat]]; };
+        struct VOut { float4 pos [[position]]; float2 uv; float4 color; float4 bounds [[flat]]; float2 local; float4 shape [[flat]]; };
         vertex VOut vs(uint vid [[vertex_id]], uint iid [[instance_id]],
                        const device Inst *inst [[buffer(0)]], constant Uni &u [[buffer(1)]]) {
             Inst i = inst[iid];
@@ -1402,12 +1407,24 @@ final class GridMetalView: MTKView, MTKViewDelegate {
             o.uv = mix(i.uv.xy, i.uv.zw, c);
             o.color = i.color;
             o.bounds = i.uv;
+            o.local = c * i.rect.zw;
+            o.shape = i.shape;
             return o;
         }
+        // 둥근 모서리 덮임 (1 안, 0 밖)
+        float cover(VOut in) {
+            float r = in.shape.x;
+            if (r <= 0) return 1;
+            float2 h = in.shape.yz * 0.5;
+            float2 q = abs(in.local - h) - (h - r);
+            float d = length(max(q, 0.0)) - r;
+            return clamp(0.5 - d, 0.0, 1.0);
+        }
         fragment float4 fs(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) {
-            if (in.color.a >= 2) return float4(in.color.rgb, in.color.a - 2);
+            float k = cover(in);
+            if (in.color.a >= 2) return float4(in.color.rgb, (in.color.a - 2) * k);
             float r = in.color.x;   // 흐림 반경 (텍스처 좌표)
-            if (r <= 0) return float4(tex.sample(s, in.uv).rgb, in.color.a);
+            if (r <= 0) return float4(tex.sample(s, in.uv).rgb, in.color.a * k);
             // 둘레 8곳 + 가운데 평균 (옆 칸 그림으로 넘어가지 않게 칸 안으로 묶음)
             float3 sum = tex.sample(s, in.uv).rgb * 2;
             for (int k = 0; k < 8; k++) {
@@ -1415,7 +1432,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
                 float2 q = clamp(in.uv + float2(cos(a), sin(a)) * r * (k % 2 == 0 ? 1.0 : 0.6), in.bounds.xy, in.bounds.zw);
                 sum += tex.sample(s, q).rgb;
             }
-            return float4(sum / 10, in.color.a);
+            return float4(sum / 10, in.color.a * k);
         }
         """
         guard let library = try? device.makeLibrary(source: source, options: nil),
@@ -1543,6 +1560,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
         var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
         background.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
         clearColor = MTLClearColor(red: Double(red), green: Double(green), blue: Double(blue), alpha: 1)
+        let backColor = SIMD3(Float(red), Float(green), Float(blue))
         empty.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
         let emptyColor = SIMD3(Float(red), Float(green), Float(blue))
         let scale = Float(contentScaleFactor)
@@ -1553,6 +1571,12 @@ final class GridMetalView: MTKView, MTKViewDelegate {
             let rect = SIMD4(Float(tile.frame.minX) * scale, Float(tile.frame.minY) * scale,
                              Float(tile.frame.width) * scale, Float(tile.frame.height) * scale)
             let slot = Int(tile.slot)
+            let shape4 = SIMD4<Float>(tile.radius * scale, rect.z, rect.w, 0)
+            if tile.solid {
+                groups[tile.layer, default: [:]][GridMetalView.solidPage, default: []].append(
+                    Instance(rect: rect, uv: .zero, color: SIMD4(backColor, 2 + min(1, tile.alpha)), shape: shape4))
+                continue
+            }
             // 흐림 반경을 그 텍스처의 좌표로: pt → 화면 화소 → 칸 그림의 화소 → 텍스처 좌표
             func color(_ texels: Int) -> SIMD4<Float> {
                 let radius = tile.blur > 0 ? tile.blur * scale / max(1, rect.z) * Float(texels) * step : 0
@@ -1575,7 +1599,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
                         uv.x += (width - w) / 2; uv.z = uv.x + w
                     }
                     groups[tile.layer, default: [:]][GridMetalView.fullPage, default: []].append(
-                        Instance(rect: rect, uv: GridMetalView.crop(uv, aspect: aspect, shape: shape), color: color(GridMetalView.fullTile)))
+                        Instance(rect: rect, uv: GridMetalView.crop(uv, aspect: aspect, shape: shape), color: color(GridMetalView.fullTile), shape: shape4))
                     placed = true
                 } else if !isWaiting(slot, GridMetalView.fullTile) {
                     wantFull.append(tile.slot)
@@ -1586,7 +1610,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
                 if rect.z > 120 {
                     if let place = big.placeOf[slot] {
                         big.used[place] = drawCount
-                        groups[tile.layer, default: [:]][GridMetalView.bigPage, default: []].append(Instance(rect: rect, uv: GridMetalView.crop(big.uv(place), aspect: 1, shape: shape), color: color(GridMetalView.bigTile)))
+                        groups[tile.layer, default: [:]][GridMetalView.bigPage, default: []].append(Instance(rect: rect, uv: GridMetalView.crop(big.uv(place), aspect: 1, shape: shape), color: color(GridMetalView.bigTile), shape: shape4))
                         placed = true
                     } else if !isWaiting(slot, GridMetalView.bigTile) {
                         wantBig.append(tile.slot)
@@ -1595,7 +1619,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
                 if !placed, rect.z > 44 || !inTable {
                     if let place = hi.placeOf[slot] {
                         hi.used[place] = drawCount
-                        groups[tile.layer, default: [:]][GridMetalView.hiPage, default: []].append(Instance(rect: rect, uv: GridMetalView.crop(hi.uv(place), aspect: 1, shape: shape), color: color(GridMetalView.hiTile)))
+                        groups[tile.layer, default: [:]][GridMetalView.hiPage, default: []].append(Instance(rect: rect, uv: GridMetalView.crop(hi.uv(place), aspect: 1, shape: shape), color: color(GridMetalView.hiTile), shape: shape4))
                         placed = true
                     } else if !isWaiting(slot, GridMetalView.hiTile) {
                         wantHi.append(tile.slot)
@@ -1606,20 +1630,21 @@ final class GridMetalView: MTKView, MTKViewDelegate {
                     let x = Float(index % GridMetalView.perRow) * side, y = Float(index / GridMetalView.perRow) * side
                     // 옆 칸 그림이 번지지 않게 반 화소 안쪽
                     let uv = SIMD4((x + 0.5) * step, (y + 0.5) * step, (x + side - 0.5) * step, (y + side - 0.5) * step)
-                    groups[tile.layer, default: [:]][slot / GridMetalView.perPage, default: []].append(Instance(rect: rect, uv: GridMetalView.crop(uv, aspect: 1, shape: shape), color: color(GridMetalView.tile)))
+                    groups[tile.layer, default: [:]][slot / GridMetalView.perPage, default: []].append(Instance(rect: rect, uv: GridMetalView.crop(uv, aspect: 1, shape: shape), color: color(GridMetalView.tile), shape: shape4))
                     placed = true
                 }
             }
             if !placed {
                 groups[tile.layer, default: [:]][-1, default: []].append(
-                    Instance(rect: rect, uv: .zero, color: SIMD4(emptyColor, 2 + min(1, tile.alpha))))
+                    Instance(rect: rect, uv: .zero, color: SIMD4(emptyColor, 2 + min(1, tile.alpha)), shape: shape4))
             }
         }
         var all: [Instance] = []
         all.reserveCapacity(tiles.count)
         ranges.removeAll()
         for layer in groups.keys.sorted() {
-            for (page, list) in groups[layer]! {
+            // 같은 층 안에서는 바탕 판(-2) → 빈 칸(-1) → 그림 차례 (바탕이 그림을 덮지 않게)
+            for (page, list) in groups[layer]!.sorted(by: { $0.key < $1.key }) {
                 ranges.append((page, all.count, list.count))
                 all.append(contentsOf: list)
             }
