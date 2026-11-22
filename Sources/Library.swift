@@ -1285,32 +1285,59 @@ final class GridMetalView: MTKView, MTKViewDelegate {
             return SIMD4((x + 0.5) * step, (y + 0.5) * step, (x + side - 0.5) * step, (y + side - 0.5) * step)
         }
 
-        func put(_ key: Int, _ data: Data, device: MTLDevice, now: Int) {
-            guard data.count == tile * tile * 4 else { return }
+        /// 넣었으면 true. 빈 자리가 없으면(최근에 그린 자리뿐) false
+        @discardableResult
+        func put(_ key: Int, _ data: Data, device: MTLDevice, now: Int) -> Bool {
+            guard data.count == tile * tile * 4 else { return true }
             if texture == nil {
                 let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: page,
                                                                           height: page, mipmapped: false)
                 descriptor.usage = .shaderRead
                 texture = device.makeTexture(descriptor: descriptor)
             }
-            guard let texture else { return }
+            guard let texture else { return true }
             var place = placeOf[key]
             if place == nil {
                 if owner.count < capacity {
                     place = owner.count
                     owner.append(key)
                     used.append(now)
-                } else if let oldest = used.indices.min(by: { used[$0] < used[$1] }), used[oldest] < now {
+                } else if let oldest = used.indices.min(by: { used[$0] < used[$1] }), used[oldest] < now - 3 {
+                    // 최근 3프레임 안에 그린 자리는 덮지 않음 (GPU 가 아직 그 자리를 읽는 중일 수 있음 → 폰에서 검게 깨지며 깜빡임)
                     placeOf[owner[oldest]] = nil
                     owner[oldest] = key
                     used[oldest] = now
                     place = oldest
                 }
             }
-            guard let place else { return }
+            guard let place else { return false }
             placeOf[key] = place
             let region = MTLRegionMake2D(place % perRow * tile, place / perRow * tile, tile, tile)
             data.withUnsafeBytes { texture.replace(region: region, mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: tile * 4) }
+            return true
+        }
+    }
+
+    /// 자리가 없어 아직 못 올린 그림 (다음 프레임에 다시)
+    private var waiting: [(key: Int, data: Data, side: Int, aspect: Float?)] = [] {
+        didSet { waitingKeys = Set(waiting.map { $0.key &* 4 &+ ($0.side == GridMetalView.fullTile ? 2 : ($0.side == GridMetalView.bigTile ? 1 : 0)) }) }
+    }
+    private var waitingKeys = Set<Int>()
+    private func isWaiting(_ key: Int, _ side: Int) -> Bool {
+        waitingKeys.contains(key &* 4 &+ (side == GridMetalView.fullTile ? 2 : (side == GridMetalView.bigTile ? 1 : 0)))
+    }
+
+    private func retryWaiting() {
+        guard !waiting.isEmpty, let device else { return }
+        let batch = waiting.prefix(24)
+        waiting.removeFirst(batch.count)
+        for item in batch {
+            let tier = item.side == GridMetalView.fullTile ? full : (item.side == GridMetalView.bigTile ? big : hi)
+            if tier.put(item.key, item.data, device: device, now: drawCount) {
+                if let aspect = item.aspect { fullAspect[item.key] = aspect }
+            } else if waiting.count < 300 {
+                waiting.append(item)
+            }
         }
     }
 
@@ -1330,7 +1357,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
     private var buffer: MTLBuffer?
     private var ranges: [(page: Int, start: Int, count: Int)] = []
     private let hi = Tier(tile: GridMetalView.hiTile)
-    private let big = Tier(tile: GridMetalView.bigTile)
+    private let big = Tier(tile: GridMetalView.bigTile, page: GridMetalView.bigTile * 18)   // 324장 (여러 단계를 겹쳐 그려도 모자라지 않게)
     /// 1칸 배치용: 사진을 원래 비율로 512 화소 안에 담은 그림 (가운데, 남는 곳은 비움)
     private let full = Tier(tile: GridMetalView.fullTile, page: GridMetalView.fullTile * 6)
     private var fullAspect: [Int: Float] = [:]
@@ -1401,11 +1428,9 @@ final class GridMetalView: MTKView, MTKViewDelegate {
         framebufferOnly = true
         isPaused = true
         enableSetNeedsDisplay = false
-        // 불투명 판은 아직 그린 적 없는 순간 검게 보임 → 투명 가능하게 (그린 뒤엔 바탕색으로 꽉 채움)
-        isOpaque = false
-        layer.isOpaque = false
-        backgroundColor = .clear
-        clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        // 불투명 판 (투명 가능하게 하면 사진 사이 틈으로 뒤가 비침). 처음 바탕은 흰색
+        isOpaque = true
+        clearColor = MTLClearColor(red: 1, green: 1, blue: 1, alpha: 1)
         isUserInteractionEnabled = false
         delegate = self
         // 칸 셀이 빠지고 들어오는 것과 같은 프레임에 나오게 (안 그러면 한 프레임 하얗게 번쩍임)
@@ -1443,7 +1468,9 @@ final class GridMetalView: MTKView, MTKViewDelegate {
     /// 고화질 그림을 올림 (key: ThumbTable 칸 번호, side: 80 또는 240)
     func put(_ key: Int, _ data: Data, side: Int) {
         guard let device else { return }
-        (side == GridMetalView.bigTile ? big : hi).put(key, data, device: device, now: drawCount)
+        if !(side == GridMetalView.bigTile ? big : hi).put(key, data, device: device, now: drawCount), waiting.count < 300 {
+            waiting.append((key, data, side, nil))
+        }
     }
 
     /// 그 칸의 그 크기 그림이 아직 없음 (side: 80 · 240 · 512)
@@ -1459,8 +1486,11 @@ final class GridMetalView: MTKView, MTKViewDelegate {
     /// 1칸용 큰 그림을 올림 (aspect: 사진의 너비 ÷ 높이)
     func putFull(_ key: Int, _ data: Data, aspect: CGFloat) {
         guard let device else { return }
-        full.put(key, data, device: device, now: drawCount)
-        fullAspect[key] = Float(aspect)
+        if full.put(key, data, device: device, now: drawCount) {
+            fullAspect[key] = Float(aspect)
+        } else if waiting.count < 300 {
+            waiting.append((key, data, GridMetalView.fullTile, Float(aspect)))
+        }
     }
 
     /// 그림(비율 aspect)을 칸 모양(너비 ÷ 높이 = shape)으로 가운데를 잘라 그리는 텍스처 좌표
@@ -1482,6 +1512,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
     func show(_ tiles: [Tile], background: UIColor, empty: UIColor) -> (hi: [Int32], big: [Int32], full: [Int32]) {
         guard let device else { return ([], [], []) }
         drawCount += 1
+        retryWaiting()
         var wantHi: [Int32] = [], wantBig: [Int32] = [], wantFull: [Int32] = []
         var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
         background.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
@@ -1520,7 +1551,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
                     groups[tile.layer, default: [:]][GridMetalView.fullPage, default: []].append(
                         Instance(rect: rect, uv: GridMetalView.crop(uv, aspect: aspect, shape: shape), color: color(GridMetalView.fullTile)))
                     placed = true
-                } else {
+                } else if !isWaiting(slot, GridMetalView.fullTile) {
                     wantFull.append(tile.slot)
                 }
             }
@@ -1531,7 +1562,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
                         big.used[place] = drawCount
                         groups[tile.layer, default: [:]][GridMetalView.bigPage, default: []].append(Instance(rect: rect, uv: GridMetalView.crop(big.uv(place), aspect: 1, shape: shape), color: color(GridMetalView.bigTile)))
                         placed = true
-                    } else {
+                    } else if !isWaiting(slot, GridMetalView.bigTile) {
                         wantBig.append(tile.slot)
                     }
                 }
@@ -1540,7 +1571,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
                         hi.used[place] = drawCount
                         groups[tile.layer, default: [:]][GridMetalView.hiPage, default: []].append(Instance(rect: rect, uv: GridMetalView.crop(hi.uv(place), aspect: 1, shape: shape), color: color(GridMetalView.hiTile)))
                         placed = true
-                    } else {
+                    } else if !isWaiting(slot, GridMetalView.hiTile) {
                         wantHi.append(tile.slot)
                     }
                 }
