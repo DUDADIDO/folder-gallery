@@ -151,6 +151,7 @@ enum Prefs {
 enum AlbumPickerSheet {
     static func make(title: String, excludeAlbumID: String?, preview: PHAsset? = nil,
                      onPick: @escaping (PHAssetCollection) -> Void,
+                     onPickVirtual: ((Folder) -> Void)? = nil,
                      onCreate: @escaping (String) -> Void) -> UINavigationController {
         let picker = FoldersViewController(mode: .top)
         var options = FoldersViewController.Options()
@@ -159,7 +160,13 @@ enum AlbumPickerSheet {
         options.showsClassifierMenu = false
         options.title = title
         options.pickExcludeAlbumID = excludeAlbumID
+        // 가상 앨범(사진 정리 앱의 숨김 목록)도 앨범 화면과 같은 자리에 보여 주고 고를 수 있게
+        if onPickVirtual != nil { options.extraTopGroups = FoldersViewController.defaultOptions.extraTopGroups }
         options.onPick = { folder in
+            if folder.isVirtual {
+                onPickVirtual?(folder)
+                return
+            }
             guard let id = folder.albumID, let album = Library.shared.album(id: id) else { return }
             onPick(album)
         }
@@ -178,6 +185,9 @@ enum AlbumPickerSheet {
 }
 
 enum Mover {
+    /// 가상 앨범(숨김 목록)을 골랐을 때 (사진 정리 앱이 정함): 앨범, 사진, 원래 앨범 id, 복사인지, 끝나면 done
+    static var virtualTarget: ((Folder, [PHAsset], String?, Bool, @escaping (Bool) -> Void) -> Void)?
+
     /// 고른 사진을 내 앨범으로 이동(copy: false)하거나 복사(copy: true)하는 시트. 끝나면 done(성공 여부)
     static func present(from host: UIViewController, assets: [PHAsset], sourceAlbumID: String?, copy: Bool,
                         done: @escaping (Bool) -> Void) {
@@ -208,9 +218,19 @@ enum Mover {
                 done(ok)
             }
         }
+        var onPickVirtual: ((Folder) -> Void)?
+        if let virtualTarget {
+            onPickVirtual = { [weak host] folder in
+                host?.dismiss(animated: true)
+                virtualTarget(folder, assets, copy ? nil : sourceAlbumID, copy) { ok in
+                    host?.toast(ok ? "\(count)장을 '\(folder.title)' 숨긴 앨범으로 \(verb)했어요" : "\(verb)하지 못했어요")
+                    done(ok)
+                }
+            }
+        }
         let nav = AlbumPickerSheet.make(title: copy ? "앨범에 추가" : "앨범으로 이동", excludeAlbumID: sourceAlbumID,
                                         preview: assets.first,
-                                        onPick: { onPick?($0) }, onCreate: { onCreate?($0) })
+                                        onPick: { onPick?($0) }, onPickVirtual: onPickVirtual, onCreate: { onCreate?($0) })
         host.present(nav, animated: true)
     }
 }
