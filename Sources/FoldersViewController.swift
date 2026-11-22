@@ -371,6 +371,8 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
         var pickExcludeAlbumID: String?
         /// 새 앨범 화면에 보여 줄 사진 (고른 사진 중 하나)
         var pickPreview: PHAsset?
+        /// 첫 화면 '나의 앨범' 위에 더 보여 줄 칸 (제목, 그 칸의 앨범·폴더 id). 가상 앨범(숨김 목록)용
+        var extraTopGroups: (() -> [(title: String, ids: [String])])?
     }
     /// 새로 만드는 화면의 기본 설정 (사진 정리 앱이 바꿔 둠)
     static var defaultOptions = Options()
@@ -809,6 +811,10 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
             let mine = sorted(nodes(in: Snapshot.top).filter { !hidden.contains($0.id) && !excludedFromPick($0) }, snapshot)
             var result: [Group] = []
             if !auto.isEmpty { result.append(Group(title: "자동 분류", folders: auto, isAuto: true)) }
+            for extra in options.extraTopGroups?() ?? [] {
+                let folders = extra.ids.compactMap { snapshot.nodes[$0] }
+                if !folders.isEmpty { result.append(Group(title: extra.title, folders: folders, isAuto: false)) }
+            }
             result.append(Group(title: isPicking ? "" : "나의 앨범", folders: mine, isAuto: false))
             return result
         case .folder(let id):
@@ -1124,6 +1130,10 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
 
     /// 순정 iOS 27 의 앨범 카드 메뉴 짜임: [이름 · 사진 추가] / [슬라이드쇼 · 삭제] / 우리 앱만의 [폴더로 이동 · 숨기기]
     private func menuElements(for folder: Folder, at indexPath: IndexPath) -> [UIMenuElement] {
+        if folder.isVirtual {
+            // 가상 앨범·폴더: 사진 앱에 없어서 이름 변경·삭제·폴더 이동은 없음. 쓰는 쪽 메뉴만
+            return options.extraMenu?(folder) ?? []
+        }
         var elements: [UIMenuElement] = []
         let snapshot = Library.shared.snapshot
         var top: [UIMenuElement] = []
@@ -1242,6 +1252,13 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
     /// 끌어 옮길 수 있는 칸인지 (자동 분류와 숨긴 앨범 탭은 안 됨)
     private func canArrange(section: Int) -> Bool {
         mode != .hidden && section < groups.count && !groups[section].isAuto
+            && !groups[section].folders.contains(where: \.isVirtual) && !isVirtualContainer
+    }
+
+    /// 가상 폴더 안 (숨김 목록 폴더)
+    private var isVirtualContainer: Bool {
+        if case .folder(let id) = mode { return id.hasPrefix(Folder.listPrefix + "virtual-") }
+        return false
     }
 
     func collectionView(_ collectionView: UICollectionView, itemsForBeginning session: UIDragSession,
@@ -1323,6 +1340,11 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
 
     private func refreshMenu() {
         guard !isLocked else { return }
+        if isVirtualContainer {
+            // 가상 폴더: 사진 앱에 없어서 앨범 만들기·정렬 메뉴 없음
+            navigationItem.rightBarButtonItems = nil
+            return
+        }
         if isPicking {
             // 고르기: + 로 새 앨범만
             if let create = options.onPickCreate {

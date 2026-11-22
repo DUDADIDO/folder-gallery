@@ -14,13 +14,16 @@ struct Folder: Hashable {
 
     static let albumPrefix = "album:"
     static let listPrefix = "list:"
+    /// 사진 보관함에 없는 가상 앨범 (사진 정리 앱의 숨김 목록)
+    static let virtualPrefix = "virtual:"
+    var isVirtual: Bool { id.hasPrefix(Folder.virtualPrefix) || id.hasPrefix(Folder.listPrefix + "virtual-") }
 
     /// 사진 앱의 폴더(앨범을 담는 것)인지
     var isGroup: Bool { id.hasPrefix(Folder.listPrefix) }
     /// 사진 앱의 앨범인지
     var isUser: Bool { id.hasPrefix(Folder.albumPrefix) }
     /// 자동 분류 앨범(카메라·스크린샷·앱별…)인지
-    var isAuto: Bool { !isGroup && !isUser }
+    var isAuto: Bool { !isGroup && !isUser && !id.hasPrefix(Folder.virtualPrefix) }
     var albumID: String? { isUser ? String(id.dropFirst(Folder.albumPrefix.count)) : nil }
     var listID: String? { isGroup ? String(id.dropFirst(Folder.listPrefix.count)) : nil }
 }
@@ -78,7 +81,44 @@ final class Library: NSObject, PHPhotoLibraryChangeObserver {
     static let shared = Library()
     static let didChange = Notification.Name("Library.didChange")
 
-    private(set) var snapshot = Snapshot()                             // 메인 줄에서만
+    /// 메인 줄에서만. 대입할 때마다 밖에서 넣은 가상 앨범·폴더(Extras)를 덧붙임
+    private(set) var snapshot = Snapshot() {
+        didSet { if !applyingExtras { applyExtras() } }
+    }
+
+    /// 사진 보관함에 없는 앨범·폴더를 앨범 화면·격자·보기 화면에 그대로 쓰게 함 (사진 정리 앱의 숨김 목록).
+    /// 앨범 id 는 Folder.virtualPrefix 로, 폴더 id 는 Folder.listPrefix + "virtual-" 로 시작
+    struct Extras {
+        var nodes: [String: Folder] = [:]
+        var children: [String: [String]] = [:]
+        var items: [String: AssetList] = [:]
+        var covers: [String: PHAsset] = [:]
+    }
+    static var extrasProvider: (() -> Extras)?
+    private var appliedExtraKeys: (nodes: [String], children: [String], items: [String]) = ([], [], [])
+    private var applyingExtras = false
+
+    private func applyExtras() {
+        applyingExtras = true
+        defer { applyingExtras = false }
+        var snap = snapshot
+        for key in appliedExtraKeys.nodes { snap.nodes[key] = nil; snap.covers[key] = nil }
+        for key in appliedExtraKeys.children { snap.children[key] = nil }
+        for key in appliedExtraKeys.items { snap.items[key] = nil }
+        let extras = Library.extrasProvider?() ?? Extras()
+        snap.nodes.merge(extras.nodes) { _, new in new }
+        snap.children.merge(extras.children) { _, new in new }
+        snap.items.merge(extras.items) { _, new in new }
+        snap.covers.merge(extras.covers) { _, new in new }
+        appliedExtraKeys = (Array(extras.nodes.keys), Array(extras.children.keys), Array(extras.items.keys))
+        snapshot = snap
+    }
+
+    /// 가상 앨범이 바뀌었을 때 (밖에서 부름): 다시 덧붙이고 화면들에 알림
+    func extrasChanged() {
+        applyExtras()
+        NotificationCenter.default.post(name: Library.didChange, object: nil)
+    }
     private(set) var status: PHAuthorizationStatus = .notDetermined    // 메인 줄에서만
     let classifier = Classifier()
 
