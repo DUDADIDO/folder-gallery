@@ -1158,6 +1158,8 @@ final class ThumbTable {
 
     /// 칸의 그림이 새로 적힘 (뒤 스레드에서 부름)
     var onWrite: ((Int) -> Void)?
+    /// 지워진 사진의 칸이 다른 사진에 다시 쓰임 (뒤 스레드에서 부름). 그 칸 번호로 기억해 둔 것은 다른 사진임
+    var onReuse: ((Int) -> Void)?
 
     /// 바로 그릴 수 있는 그림 (없으면 nil). 메인 스레드에서
     func image(_ name: String) -> UIImage? {
@@ -1201,10 +1203,12 @@ final class ThumbTable {
 
         lock.lock()
         let slot: Int
+        var reusedSlot = false
         if let old = slots[name] {
             slot = old
         } else if let reused = free.popLast() {
             slot = reused
+            reusedSlot = true
         } else {
             slot = count
             count += 1
@@ -1214,6 +1218,7 @@ final class ThumbTable {
         images.removeObject(forKey: NSNumber(value: slot))
         guard pwrite(fd, pixels, ThumbTable.slotBytes, off_t(slot * ThumbTable.slotBytes)) == ThumbTable.slotBytes else { return }
         onWrite?(slot)
+        if reusedSlot { onReuse?(slot) }
         lock.lock()
         slots[name] = slot
         unsaved += 1
@@ -1283,6 +1288,14 @@ final class GridMetalView: MTKView, MTKViewDelegate {
             let step = 1 / Float(page), side = Float(tile)
             let x = Float(place % perRow) * side, y = Float(place / perRow) * side
             return SIMD4((x + 0.5) * step, (y + 0.5) * step, (x + side - 0.5) * step, (y + side - 0.5) * step)
+        }
+
+        /// 그 번호의 그림을 잊음 (자리는 다음에 다른 그림이 씀)
+        func forget(_ key: Int) {
+            guard let place = placeOf[key] else { return }
+            placeOf[key] = nil
+            owner[place] = -1
+            used[place] = 0
         }
 
         /// 넣었으면 true. 빈 자리가 없으면(최근에 그린 자리뿐) false
@@ -1361,6 +1374,8 @@ final class GridMetalView: MTKView, MTKViewDelegate {
     /// 1칸 배치용: 사진을 원래 비율로 512 화소 안에 담은 그림 (가운데, 남는 곳은 비움)
     private let full = Tier(tile: GridMetalView.fullTile, page: GridMetalView.fullTile * 6)
     private var fullAspect: [Int: Float] = [:]
+    /// 표의 칸이 다른 사진에 다시 쓰였음 (화면 쪽이 사진 → 칸 번호 기억을 비우게)
+    var onSlotReused: (() -> Void)?
     private var drawCount = 0
 
     static func make() -> GridMetalView? {
@@ -1440,6 +1455,17 @@ final class GridMetalView: MTKView, MTKViewDelegate {
             DispatchQueue.main.async {
                 guard let self, slot < self.uploaded.count else { return }
                 self.uploaded[slot] = false
+            }
+        }
+        // 칸이 다른 사진에 다시 쓰이면 그 칸 번호로 올려 둔 큰 그림들도 버림 (안 그러면 옛 사진이 보임)
+        ThumbTable.shared.onReuse = { [weak self] slot in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.hi.forget(slot)
+                self.big.forget(slot)
+                self.full.forget(slot)
+                self.fullAspect[slot] = nil
+                self.onSlotReused?()
             }
         }
         return true

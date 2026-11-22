@@ -1296,6 +1296,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             metalView = metal
             gridLayout.stripsDrawnElsewhere = true
             gridLayout.onPrepare = { [weak self] in self?.refreshMetal() }
+            // 표의 칸이 다른 사진에 다시 쓰이면 사진 → 칸 번호 기억을 비움 (옛 번호로 다른 사진 그림을 그리지 않게)
+            metal.onSlotReused = { [weak self] in
+                self?.metalSlotsVersion = -1
+                self?.refreshMetal()
+            }
         }
         collectionView.register(DayHeaderView.self, forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader,
                                 withReuseIdentifier: DayHeaderView.reuse)
@@ -4014,8 +4019,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 slot = ThumbStore.shared.instantSlot(list[index]).map { Int32($0) } ?? -1
                 if slot >= 0 { metalSlots[index] = slot } else { missing = true }
             }
-            // 표에 없는 사진: 차례로 만든 번호를 써서 고화질 층에서 따로 받아 그림 (빈 칸으로 두지 않음)
-            if slot < 0 { slot = Int32(GridMetalView.looseBase + index) }
+            // 표에 없는 사진: 사진마다 정한 번호로 고화질 층에서 따로 받아 그림 (빈 칸으로 두지 않음).
+            // 목록 차례로 번호를 매기면 목록이 바뀔 때(iCloud 동기화 등) 같은 번호에 다른 사진 그림이 붙어 깜빡임
+            if slot < 0 { slot = looseKey(index) }
             var radius = blur
             if blur > 0 {
                 // 손가락 근처는 두 배치의 사진이 거의 같은 자리라 또렷하게, 멀수록 흐리게
@@ -4133,7 +4139,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 slot = ThumbStore.shared.instantSlot(list[index]).map { Int32($0) } ?? -1
                 if slot >= 0 { metalSlots[index] = slot }
             }
-            if slot < 0 { slot = Int32(GridMetalView.looseBase + index) }
+            if slot < 0 { slot = looseKey(index) }
             indexOf[slot] = index
             let pixels = frame.width * scale
             if one {
@@ -4253,6 +4259,30 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         }
     }
     private var metalFullPending = Set<Int32>()
+
+    /// 표에 없는 사진의 Metal 그림 번호: 사진 ID 마다 하나 (목록이 바뀌어도 그대로)
+    private var looseKeys: [String: Int32] = [:]
+    /// 목록 차례 → 그 번호 (목록이 바뀌면 비움. 사진 ID 를 매번 읽지 않게)
+    private var looseByIndex: [Int32] = []
+    private var looseByIndexVersion = -1
+
+    private func looseKey(_ index: Int) -> Int32 {
+        if looseByIndexVersion != list.version || looseByIndex.count != list.count {
+            looseByIndex = [Int32](repeating: -1, count: list.count)
+            looseByIndexVersion = list.version
+        }
+        if index < looseByIndex.count, looseByIndex[index] >= 0 { return looseByIndex[index] }
+        let id = list[index].localIdentifier
+        let key: Int32
+        if let known = looseKeys[id] {
+            key = known
+        } else {
+            key = Int32(GridMetalView.looseBase + looseKeys.count)
+            looseKeys[id] = key
+        }
+        if index < looseByIndex.count { looseByIndex[index] = key }
+        return key
+    }
 
     /// 사진 앱이 준 그림을 똑바로 선 CGImage 로 (회전 정보가 붙은 그림은 CGImage 만 쓰면 눕거나 뒤집힘)
     static func upright(_ image: UIImage) -> CGImage? {
