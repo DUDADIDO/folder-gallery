@@ -1025,7 +1025,63 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private let isRoot: Bool
     private var selectedPerSection: [Int: Int] = [:]
     /// 두 손가락으로 오갈 수 있는 칸 수 (순정처럼: 앨범 안 5 → 3 → 1, 보관함·미분류 7 → 5 → 3 → 1)
-    private let levels: [Int]
+    private var levels: [Int]
+    /// 칸 수 단계를 마지막으로 계산한 창 크기
+    private var levelsSize: CGSize = .zero
+    /// 가장 촘촘한 단계 (보관함 아이폰 31, 아이패드는 창 폭에 따라)
+    private var densestColumns: Int { levels.last ?? PhotoGridLayout.denseColumns }
+
+    /// 순정 PXZoomablePhotosLayoutSpec (gridStyle 2): 창 폭으로 칸 수 단계를 정함.
+    ///  · 사진 한 장씩 보이는 단계: 좁은 창(아이폰·Split View) 1·3·5, 넓은 창(아이패드) 1·3·f(176)·f(130)·f(165)·f(230)
+    ///    f(t) = 15·13·11·9·7·5 중 창 폭 ÷ n ≥ t 인 첫 n (없으면 5)
+    ///  · 촘촘한 단계: 창 화소 ÷ 썸네일 화소(80·40)를 올려 홀수로 (아이폰 14 Pro 15·31)
+    ///  · 기본: 넓은 창 f(176), 좁은 창 아이폰 3 · 아이패드 3 (가로가 더 길면 5)
+    static func rootLevels(width: CGFloat, height: CGFloat, scale: CGFloat, regular: Bool,
+                           pad: Bool) -> (levels: [Int], preferred: Int) {
+        func f(_ t: CGFloat) -> Int {
+            for n in [15, 13, 11, 9, 7, 5] where width / CGFloat(n) >= t { return n }
+            return 5
+        }
+        var single = regular ? Array(Set([1, 3, f(176), f(130), f(165), f(230)])).sorted() : [1, 3, 5]
+        single = single.filter { !PhotoGridLayout.isCompact($0) }
+        func odd(_ v: CGFloat) -> Int {
+            let n = Int(v.rounded(.up))
+            return n % 2 == 0 ? n + 1 : n
+        }
+        let pixels = width * scale
+        let first = max(PhotoGridLayout.compactColumns, odd(pixels / 80))
+        let second = max(first + 2, odd(pixels / 40))
+        let preferred = regular ? f(176) : (pad && width > height ? 5 : 3)
+        return (single + [first, second], preferred)
+    }
+
+    /// 창 크기가 바뀌면(회전·Split View·Stage Manager) 칸 수 단계를 다시 계산. 지금 칸 수가 없어지면 가장 가까운 단계로
+    private func updateLevelsIfNeeded() {
+        guard isRoot, isViewLoaded else { return }
+        let window = view.window?.bounds.size ?? view.bounds.size
+        guard window.width > 0, window != levelsSize else { return }
+        levelsSize = window
+        let computed = GridViewController.rootLevels(width: window.width, height: window.height,
+                                                     scale: traitCollection.displayScale,
+                                                     regular: traitCollection.horizontalSizeClass == .regular,
+                                                     pad: traitCollection.userInterfaceIdiom == .pad)
+        #if DEBUG
+        NSLog("GALDBG levels window %.0fx%.0f regular %d -> %@ (preferred %d)", window.width, window.height,
+              traitCollection.horizontalSizeClass == .regular ? 1 : 0, computed.levels.map(String.init).joined(separator: ","), computed.preferred)
+        #endif
+        guard computed.levels != levels else { return }
+        levels = computed.levels
+        guard !levels.contains(columns) else { return }
+        // 가장 가까운 단계 (칸 너비 비율로)
+        let target = levels.min { abs(log(Double($0) / Double(columns))) < abs(log(Double($1) / Double(columns))) } ?? computed.preferred
+        finishPinchNow()
+        columns = target
+        gridLayout.columns = target
+        gridLayout.strips = isRoot && PhotoGridLayout.isCompact(target) && metalView != nil && moments == nil && !selecting
+            && !Prefs.aspectGrid && !GridViewController.oldThumbPath
+        updateThumbSize()
+        collectionView?.reloadData()
+    }
     private var columns = 5
     private var pinchRecognizer: UIPinchGestureRecognizer?
     private var dragSelectRecognizer: UIPanGestureRecognizer?
@@ -1251,9 +1307,18 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         if saved == 4 { saved = 3 }   // 예전의 4칸은 3칸으로
         if isRoot && saved == 7 { saved = 5 }   // 예전의 7칸·25칸은 순정 칸 수로
         if isRoot && saved == 25 { saved = PhotoGridLayout.denseColumns }
-        // 순정 iOS 27 은 보관함·앨범 모두 3칸이 기본
-        // 처음엔 아이폰 3칸, 아이패드 5칸 (순정)
-        columns = levels.contains(saved) ? saved : (UIDevice.current.userInterfaceIdiom == .pad ? 5 : 3)
+        if isRoot {
+            // 처음엔 화면 크기로 계산 (창에 붙은 뒤 창 크기로 다시 계산함)
+            let screen = UIScreen.main.bounds.size
+            let pad = UIDevice.current.userInterfaceIdiom == .pad
+            let computed = GridViewController.rootLevels(width: screen.width, height: screen.height, scale: UIScreen.main.scale,
+                                                         regular: pad, pad: pad)
+            levels = computed.levels
+            columns = levels.contains(saved) ? saved : computed.preferred
+        } else {
+            // 순정 iOS 27 은 앨범 3칸이 기본 (아이패드 5칸)
+            columns = levels.contains(saved) ? saved : (UIDevice.current.userInterfaceIdiom == .pad ? 5 : 3)
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -1375,6 +1440,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        updateLevelsIfNeeded()
         updateThumbSize()
         if isRoot {
             layoutTitleOverlay()
@@ -1494,15 +1560,15 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             if zooming == nil { shownChipsKey = (list.version, columns, width) }
             shownChips.removeAll()
             // 해 칩 ↔ 달 칩이 바뀔 때만 새로 만듦
-            if chipsByMonth != (drawn < PhotoGridLayout.denseColumns) {
-                chipsByMonth = drawn < PhotoGridLayout.denseColumns
+            if chipsByMonth != (drawn < densestColumns) {
+                chipsByMonth = drawn < densestColumns
                 boundaryChips.values.forEach { $0.removeFromSuperview() }
                 boundaryChips.removeAll()
             }
             var lastY: CGFloat = 0
             // 31칸은 해마다, 15칸은 달마다
             let columns = drawn
-            let byMonth = columns < PhotoGridLayout.denseColumns
+            let byMonth = columns < densestColumns
             let starts: [(flat: Int, year: Int, month: Int)] = byMonth ? monthStarts
                 : yearStarts.map { (flat: $0.flat, year: $0.year, month: 0) }
             for start in starts where start.flat > 0 {
@@ -2445,7 +2511,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             if text != titleOverlay.subtitle { titleOverlay.subtitle = text }
         }
         // 칸 수가 바뀌면 줄 모드는 풀고, 31칸이면 가만히 있을 때 줄로
-        if collectionView != nil, columns != PhotoGridLayout.denseColumns { leaveStrips() }
+        if collectionView != nil, columns != densestColumns { leaveStrips() }
         scheduleStripCheck(after: 0.6)
     }
 
@@ -3401,7 +3467,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let newColumns = levels[index]
         let offset = anchoredOffset(columns: newColumns, scale: 1, state)
         // 31칸으로 끝나면 바로 줄 모드로 (칸 2천 개를 만들지 않음. 표에 없는 사진이 있으면 뒤에 칸으로 되돌아감)
-        gridLayout.strips = (newColumns == PhotoGridLayout.denseColumns || (metalView != nil && PhotoGridLayout.isCompact(newColumns)))
+        gridLayout.strips = (newColumns == densestColumns || (metalView != nil && PhotoGridLayout.isCompact(newColumns)))
             && isRoot && moments == nil && !selecting
             && !Prefs.aspectGrid && !GridViewController.oldThumbPath
         gridLayout.zoom = nil
@@ -4454,7 +4520,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     /// 줄 모드로 그려도 되는 상태: 끝까지 오므린 보관함, 고르는 중·칸 크기 바꾸는 중 아님, 정사각형으로 채우는 칸
     private var canUseStrips: Bool {
-        isRoot && (columns == PhotoGridLayout.denseColumns || (metalView != nil && PhotoGridLayout.isCompact(columns)))
+        isRoot && (columns == densestColumns || (metalView != nil && PhotoGridLayout.isCompact(columns)))
             && moments == nil && !selecting && !isPinching
             && gridLayout.zoom == nil && !Prefs.aspectGrid && !GridViewController.oldThumbPath
             && view.window != nil && navigationController?.topViewController === self && presentedViewController == nil
