@@ -458,6 +458,8 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
         self.mode = mode
         userScrolled = false
         loadViewIfNeeded()
+        // 순정: 마지막 카드가 아래 막대(탭 막대 49) 위에서 끝남. 월은 아래 패딩 10 (PXMonthsLayoutMetrics padding.bottom)
+        collectionView.contentInset.bottom = mode == .months ? 49 + 10 : 49
         collectionView.setCollectionViewLayout(makeLayout(), animated: false)
         collectionView.reloadData()
         collectionView.layoutIfNeeded()
@@ -516,55 +518,59 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
                 layout.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: side, bottom: 10, trailing: side)
                 return layout
             }
-            // 월 (순정 iOS 27 녹화와 비교): 달마다 배치가 다름
-            // 하루: 가로로 긴 큰 카드 하나 / 이틀: 반반 / 사흘 이상: 짝수 달은 가로로 긴 큰 카드 + 3칸 줄,
-            // 홀수 달은 왼쪽 작은 두 칸 + 오른쪽 2×2, 그 뒤로 3칸 줄
+            // 월 (순정 PXMonthsLayoutGenerator, 메모 screens.md + 순정 화면 측정):
+            //  사이 6, 양옆 17.846, W = 너비 − 양옆, 작은 칸 t = (W − 12)/3, 큰 칸 2t + 6
+            //  1날: W × W/1.5 / 2날: (W−6)/2 × W/1.5 두 장 / 3날: 왼쪽 큰 정사각형 + 오른쪽 작은 정사각형 2장 세로
             let gap: CGFloat = 6
-            let inset: CGFloat = 17.85   // 순정 양옆 여백 (년 카드와 같음)
+            let inset: CGFloat = 17.846
             let full = width - inset * 2
-            let side = floor((full - gap * 2) / 3)
-            let wideHeight = (full * 0.66).rounded()
+            let third = (full - gap * 2) / 3
+            let big = third * 2 + gap
+            let tall = full / 1.5
+            let half = (full - gap) / 2
             let count = self?.data.months.indices.contains(section) == true ? self!.data.months[section].days.count : 0
             var groups: [NSCollectionLayoutGroup] = []
             func item(_ w: CGFloat, _ h: CGFloat) -> NSCollectionLayoutItem {
                 NSCollectionLayoutItem(layoutSize: .init(widthDimension: .absolute(w), heightDimension: .absolute(h)))
             }
-            func rowsOfThree(_ n: Int) {
-                guard n > 0 else { return }
-                for start in stride(from: 0, to: n, by: 3) {
-                    let k = min(3, n - start)
-                    let row = NSCollectionLayoutGroup.horizontal(layoutSize: .init(widthDimension: .absolute(full), heightDimension: .absolute(side)),
-                                                                 subitems: Array(repeating: item(side, side), count: k))
-                    row.interItemSpacing = .fixed(gap)
-                    groups.append(row)
-                }
+            func row(_ items: [NSCollectionLayoutItem], height: CGFloat) -> NSCollectionLayoutGroup {
+                let g = NSCollectionLayoutGroup.horizontal(layoutSize: .init(widthDimension: .absolute(full), heightDimension: .absolute(height)), subitems: items)
+                g.interItemSpacing = .fixed(gap)
+                return g
             }
-            // 순정: 1날 큰 카드 / 2날 반반 / 3날 큰 카드 + 반반 / 4날 큰 카드 + 작은 칸 3
-            let half = floor((full - gap) / 2)
-            func wide() {
-                groups.append(NSCollectionLayoutGroup.horizontal(layoutSize: .init(widthDimension: .absolute(full), heightDimension: .absolute(wideHeight)),
-                                                                 subitems: [item(full, wideHeight)]))
-            }
-            func halves() {
-                let pair = NSCollectionLayoutGroup.horizontal(layoutSize: .init(widthDimension: .absolute(full), heightDimension: .absolute((half * 1.36).rounded())),
-                                                              subitems: [item(half, (half * 1.36).rounded()), item(half, (half * 1.36).rounded())])
-                pair.interItemSpacing = .fixed(gap)
-                groups.append(pair)
+            func bigWithTwo() -> NSCollectionLayoutGroup {
+                let column = NSCollectionLayoutGroup.vertical(layoutSize: .init(widthDimension: .absolute(third), heightDimension: .absolute(big)),
+                                                              subitems: [item(third, third), item(third, third)])
+                column.interItemSpacing = .fixed(gap)
+                let g = NSCollectionLayoutGroup.horizontal(layoutSize: .init(widthDimension: .absolute(full), heightDimension: .absolute(big)),
+                                                           subitems: [item(big, big), column])
+                g.interItemSpacing = .fixed(gap)
+                return g
             }
             switch count {
-            case 1: wide()
-            case 2: halves()
-            case 3: wide(); halves()
             case 0: break
-            default: wide(); rowsOfThree(count - 1)
+            case 1: groups.append(row([item(full, tall)], height: tall))
+            case 2: groups.append(row([item(half, tall), item(half, tall)], height: tall))
+            case 3: groups.append(bigWithTwo())
+            default:
+                // 4날 이상: 순정 규칙 아직 해독 전 (메모: fg_ann.txt +1636…+3868). 임시로 큰 칸 묶음 + 작은 칸 줄
+                groups.append(bigWithTwo())
+                var rest = count - 3
+                while rest > 0 {
+                    let k = min(3, rest)
+                    groups.append(row(Array(repeating: item(third, third), count: k), height: third))
+                    rest -= k
+                }
             }
             let total = groups.reduce(CGFloat(0)) { $0 + $1.layoutSize.heightDimension.dimension } + CGFloat(max(0, groups.count - 1)) * gap
             let whole = NSCollectionLayoutGroup.vertical(layoutSize: .init(widthDimension: .fractionalWidth(1), heightDimension: .absolute(max(1, total))),
                                                          subitems: groups.isEmpty ? [NSCollectionLayoutItem(layoutSize: .init(widthDimension: .fractionalWidth(1), heightDimension: .absolute(1)))] : groups)
             whole.interItemSpacing = .fixed(gap)
             let layout = NSCollectionLayoutSection(group: whole)
-            layout.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: inset, bottom: 22, trailing: inset)
-            let header = NSCollectionLayoutBoundarySupplementaryItem(layoutSize: .init(widthDimension: .fractionalWidth(1), heightDimension: .absolute(44)),
+            layout.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: inset, bottom: 0, trailing: inset)
+            // 순정 chapterHeaderHeight 26.254, 위 32 · 아래 10 (첫 달은 안전 영역 위에서 20)
+            let headerHeight = (section == 0 ? 20 : 32) + 26.254 + 10
+            let header = NSCollectionLayoutBoundarySupplementaryItem(layoutSize: .init(widthDimension: .fractionalWidth(1), heightDimension: .absolute(headerHeight)),
                                                                      elementKind: UICollectionView.elementKindSectionHeader, alignment: .top)
             layout.boundarySupplementaryItems = [header]
             return layout
@@ -741,7 +747,9 @@ final class MonthHeaderView: UICollectionReusableView {
         addSubview(label)
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(equalTo: leadingAnchor),
-            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+            // 순정: 제목 줄 높이 26.254, 카드까지 10
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
+            label.heightAnchor.constraint(equalToConstant: 26.254),
         ])
     }
 
