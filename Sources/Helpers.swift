@@ -343,8 +343,17 @@ enum ZoomGesture {
     static func point(_ value: CGVector) -> CGPoint { CGPoint(x: value.dx, y: value.dy) }
     static func point(_ value: CGPoint) -> CGPoint { value }
 
+    /// 아래로 끄는지 판단할 때 세로가 가로의 몇 배 이상이어야 하는지. 순정 1.5 (거의 수직만).
+    /// 사진 정리 앱은 0.6 (대각선까지 아래로 봄)
+    static var downwardRatio: CGFloat = 1.5
+
     /// 분명히 아래로 끄는 중인지 (옆으로 넘기기는 절대 아님)
     static func isDownward(_ velocity: CGPoint) -> Bool {
+        velocity.y > 0 && velocity.y >= abs(velocity.x) * downwardRatio
+    }
+
+    /// 사진 보기 화면용: 옆으로 넘기기가 있어서 늘 거의 수직만
+    static func isStrictlyDownward(_ velocity: CGPoint) -> Bool {
         velocity.y > 0 && velocity.y >= abs(velocity.x) * 1.5
     }
 }

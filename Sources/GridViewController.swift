@@ -2635,7 +2635,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             let velocity = pan.velocity(in: view)
             let location = pan.location(in: view)
             let atTop = scrollView.contentOffset.y <= -scrollView.adjustedContentInset.top + 1
-            if !atTop, velocity.y > 0, velocity.y > abs(velocity.x) * 1.3,
+            if !atTop, ZoomGesture.isDownward(velocity),
                !userScrolledSinceOpen || location.y <= topBarZone + 40 {
                 pan.isEnabled = false
                 pan.isEnabled = true
