@@ -460,9 +460,9 @@ final class PhotoGridLayout: UICollectionViewLayout {
     /// 줄 모드에서 묶음 section 의 row 번째 줄 자리 (그 줄 첫 칸 ~ 마지막 칸. 칸 크기를 바꾸는 중이어도 원래 크기)
     func stripFrame(section: Int, row: Int) -> CGRect? {
         let columns = drawnColumns
-        guard section < counts.count, row >= 0, row * columns - pad(section, columns) < counts[section] else { return nil }
+        guard section < counts.count, row >= 0, row < rowCount(section, columns) else { return nil }
         let geometry = self.geometry(columns)
-        let lead = pad(section, columns)
+        let lead = self.lead(section, columns)
         let first = itemFrame(section: section, item: max(0, row * columns - lead), geometry)
         // 마지막 줄이 덜 찼으면 사진이 있는 데까지만 (빈 데는 바탕 그대로)
         let last = itemFrame(section: section, item: min(counts[section], (row + 1) * columns - lead) - 1, geometry)
@@ -474,7 +474,7 @@ final class PhotoGridLayout: UICollectionViewLayout {
         guard let strip = stripFrame(section: section, row: row) else { return [] }
         let columns = drawnColumns
         let geometry = self.geometry(columns)
-        let lead = pad(section, columns)
+        let lead = self.lead(section, columns)
         let first = max(0, row * columns - lead), end = min(counts[section], (row + 1) * columns - lead)
         return (first..<end).map { item in
             (item, itemFrame(section: section, item: item, geometry).offsetBy(dx: -strip.minX, dy: -strip.minY))
@@ -524,6 +524,51 @@ final class PhotoGridLayout: UICollectionViewLayout {
     /// 그 사진이 놓이는 열
     func column(of path: IndexPath, columns: Int) -> Int {
         (path.item + pad(path.section, columns)) % max(1, columns)
+    }
+
+    /// 순정 hideIncompleteRows: 촘촘한 칸(15·31)의 보관함은 덜 찬 첫 줄과 마지막 줄을 숨김 (빈 칸이 안 보이게.
+    /// 끝마다 사진이 최대 칸 수 − 1 장 안 보일 수 있음). 1·3·5칸은 빈 칸을 그대로 보임
+    private func hidesIncomplete(_ section: Int, _ columns: Int) -> Bool {
+        alignsToEnd && PhotoGridLayout.isCompact(columns) && section < counts.count && counts[section] >= columns * 2
+    }
+
+    /// 줄 0 앞 자리. 음수면 그만큼 첫 사진들이 줄 0 위로 밀려 숨음
+    private func lead(_ section: Int, _ columns: Int) -> Int {
+        let p = pad(section, columns)
+        return hidesIncomplete(section, columns) && p > 0 ? p - columns : p
+    }
+
+    /// 보이는 줄 수 (숨긴 덜 찬 마지막 줄은 뺌)
+    private func rowCount(_ section: Int, _ columns: Int) -> Int {
+        guard section < counts.count, columns > 0 else { return 0 }
+        let total = counts[section] + lead(section, columns)
+        guard total > 0 else { return 0 }
+        if hidesIncomplete(section, columns), total % columns != 0, total >= columns { return total / columns }
+        return (total + columns - 1) / columns
+    }
+
+    private static func floorDiv(_ a: Int, _ b: Int) -> Int { a >= 0 ? a / b : -((-a + b - 1) / b) }
+
+    /// 지금 칸 수에서 줄 시작이 비었는지 (첫 줄 앞 빈 칸 수, 0 이면 첫 사진이 첫 열)
+    func leadingBlanks(columns: Int) -> Int { counts.isEmpty ? 0 : pad(0, columns) }
+    /// 맨 마지막 사진이 마지막 열에 있는지 (마지막 줄이 꽉 참)
+    func lastRowFull(columns: Int) -> Bool {
+        guard let section = counts.lastIndex(where: { $0 > 0 }) else { return true }
+        return column(of: IndexPath(item: counts[section] - 1, section: section), columns: columns) == columns - 1
+    }
+    /// 줄 시작을 정하지 않은 상태로 (마지막 줄이 꽉 차게. 켤 때와 같음)
+    func fillLastRow(columns: Int) {
+        guard phases[columns] != nil else { return }
+        phases[columns] = nil
+        cache[columns] = nil
+        invalidateLayout()
+    }
+    /// 줄 시작을 0 으로 (첫 사진이 첫 열)
+    func startAtFirstColumn(columns: Int) {
+        guard alignsToEnd, columns > 1, phases[columns] != 0 else { return }
+        phases[columns] = 0
+        cache[columns] = nil
+        invalidateLayout()
     }
 
     private var counts: [Int] = []
@@ -601,8 +646,8 @@ final class PhotoGridLayout: UICollectionViewLayout {
                     y += height + (item < count - 1 ? spacing : 0)
                 }
             } else if count > 0 {
-                let rows = (count + pad(section, perRow) + perRow - 1) / perRow
-                y += CGFloat(rows) * side + CGFloat(rows - 1) * spacing
+                let rows = rowCount(section, perRow)
+                if rows > 0 { y += CGFloat(rows) * side + CGFloat(rows - 1) * spacing }
             }
         }
         geometry.tops.append(y)
@@ -726,8 +771,9 @@ final class PhotoGridLayout: UICollectionViewLayout {
             return CGRect(x: geometry.x, y: geometry.itemTops[flat], width: geometry.width, height: geometry.itemHeights[flat])
         }
         let step = geometry.side + geometry.spacing
-        let shifted = item + pad(section, geometry.columns)
-        let row = shifted / geometry.columns, column = shifted % geometry.columns
+        let shifted = item + lead(section, geometry.columns)
+        let row = PhotoGridLayout.floorDiv(shifted, geometry.columns)
+        let column = ((shifted % geometry.columns) + geometry.columns) % geometry.columns
         // 칸 끝을 화소에 맞춤 (칸마다 1화소쯤 다를 수 있지만 사이 간격은 같고 오른쪽 끝까지 꽉 참)
         let minX = pixel(geometry.x + CGFloat(column) * step)
         let maxX = column == geometry.columns - 1 ? geometry.x + geometry.width
@@ -776,8 +822,8 @@ final class PhotoGridLayout: UICollectionViewLayout {
                     }
                 } else {
                     let top = geometry.tops[section] + geometry.header
-                    let lead = pad(section, geometry.columns)
-                    let rows = (count + lead + geometry.columns - 1) / geometry.columns
+                    let lead = self.lead(section, geometry.columns)
+                    let rows = rowCount(section, geometry.columns)
                     let firstRow = max(0, Int(floor((rect.minY - top) / step)))
                     let lastRow = min(rows - 1, Int(floor((rect.maxY - top) / step)))
                     if firstRow <= lastRow {
@@ -828,7 +874,7 @@ final class PhotoGridLayout: UICollectionViewLayout {
                 // 줄마다 하나 (items 는 줄 차례로 이어져 있음)
                 var last: (Int, Int)?
                 for path in items {
-                    let row = (path.item + pad(path.section, geometry.columns)) / geometry.columns
+                    let row = PhotoGridLayout.floorDiv(path.item + lead(path.section, geometry.columns), geometry.columns)
                     if let last, last == (path.section, row) { continue }
                     last = (path.section, row)
                     if let attributes = stripAttributes(section: path.section, row: row) { result.append(attributes) }
@@ -855,7 +901,7 @@ final class PhotoGridLayout: UICollectionViewLayout {
         if zoomStrips {
             var last: (Int, Int)?
             for path in items {
-                let row = (path.item + pad(path.section, geometry.columns)) / geometry.columns
+                let row = PhotoGridLayout.floorDiv(path.item + lead(path.section, geometry.columns), geometry.columns)
                 if let last, last == (path.section, row) { continue }
                 last = (path.section, row)
                 if let attributes = stripAttributes(section: path.section, row: row), attributes.frame.intersects(rect) {
@@ -887,7 +933,7 @@ final class PhotoGridLayout: UICollectionViewLayout {
         if let zoom {
             // 줄의 첫 칸과 마지막 칸의 바뀐 자리를 이어서
             let geometry = self.geometry(zoom.columns)
-            let lead = pad(section, zoom.columns)
+            let lead = self.lead(section, zoom.columns)
             let first = zoomedItemFrame(section: section, item: max(0, row * zoom.columns - lead), geometry, zoom)
             let last = zoomedItemFrame(section: section, item: min(counts[section], (row + 1) * zoom.columns - lead) - 1, geometry, zoom)
             frame = CGRect(x: first.minX, y: first.minY, width: last.maxX - first.minX, height: first.height)
@@ -1019,6 +1065,95 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         var items: [(section: Int, item: Int, frame: CGRect)]
     }
     private var stockTileCache: [Int: StockTiles] = [:]
+
+    // MARK: 줄 시작 맞추기 (순정 PXZoomablePhotosLayout _updateVisualShifting)
+
+    /// 스크롤 속도 단계 (순정 scrollSpeedRegime): 0 멈춤 · 1 느림 · 2 중간(초당 1000pt 넘게) · 3 빠름(5000pt 넘게).
+    /// 올라갈 때는 그 값, 내려올 때는 중간 200 · 빠름 1000 까지 버팀. 세 번 연달아 같아야 바뀜 (멈춤에서 나갈 때는 바로)
+    private var scrollRegime = 0
+    private var regimeCandidate: (value: Int, count: Int) = (0, 0)
+    private var scrollSample: (time: CFTimeInterval, y: CGFloat)?
+    private var adjustingRowStart = false
+    private var lastTotalCount = -1
+
+    /// 맨 위에서 몇 화면 내려왔나
+    private var scrollDepth: CGFloat {
+        guard collectionView != nil, collectionView.bounds.height > 0 else { return 0 }
+        return (collectionView.contentOffset.y + collectionView.adjustedContentInset.top) / collectionView.bounds.height
+    }
+
+    private func updateScrollRegime() {
+        guard !adjustingRowStart else { return }
+        let now = CACurrentMediaTime(), y = collectionView.contentOffset.y
+        defer { scrollSample = (now, y) }
+        guard let last = scrollSample, now - last.time > 0.001 else { return }
+        let speed = now - last.time > 0.25 ? 0 : abs(y - last.y) / CGFloat(now - last.time)
+        let target: Int
+        switch scrollRegime {
+        case 3: target = speed > 1000 ? 3 : (speed > 200 ? 2 : 1)
+        case 2: target = speed > 5000 ? 3 : (speed > 200 ? 2 : 1)
+        default: target = speed > 5000 ? 3 : (speed > 1000 ? 2 : 1)
+        }
+        if scrollRegime == 0 {
+            scrollRegime = target
+            regimeCandidate = (target, 0)
+            applyRowStartRules()
+            return
+        }
+        regimeCandidate = regimeCandidate.value == target ? (target, regimeCandidate.count + 1) : (target, 1)
+        if regimeCandidate.count >= 3, target != scrollRegime {
+            scrollRegime = target
+            applyRowStartRules()
+        }
+    }
+
+    private func scrollStopped() {
+        scrollRegime = 0
+        scrollSample = nil
+        regimeCandidate = (0, 0)
+    }
+
+    /// 순정(보관함 strategy 1):
+    ///  · 빠르게 스크롤하는 중, 맨 위에서 두 화면 넘게 내려와 있으면 마지막 줄을 꽉 채움 (지나가는 사이에 몰래)
+    ///  · 맨 위 두 화면 안에서 빠르게 스크롤하면 줄 시작을 0 으로 (첫 사진이 첫 열)
+    ///  · 중간 속도로 맨 위 한 화면 안이면 줄 시작을 0 으로
+    private func applyRowStartRules() {
+        guard isRoot, pinch == nil, settleLink == nil, columns > 1, !selecting, moments == nil, !sections.isEmpty else { return }
+        let depth = scrollDepth
+        let blanks = gridLayout.leadingBlanks(columns: columns)
+        let full = gridLayout.lastRowFull(columns: columns)
+        if scrollRegime == 3, depth > 2, !full {
+            changeRowStart { gridLayout.fillLastRow(columns: columns) }
+        } else if blanks != 0, (scrollRegime == 3 && depth < 2) || (scrollRegime == 2 && depth < 1) {
+            changeRowStart { gridLayout.startAtFirstColumn(columns: columns) }
+        }
+    }
+
+    /// 사진 수가 바뀌면 (맨 위에서 두 화면 넘게 내려와 있으면) 마지막 줄을 다시 꽉 채움 (순정: 추가·삭제·이동 때)
+    private func refillAfterCountChange() {
+        let total = sections.reduce(0) { $0 + $1.range.count }
+        defer { lastTotalCount = total }
+        guard isRoot, lastTotalCount >= 0, total != lastTotalCount, collectionView != nil, pinch == nil, scrollDepth > 2 else { return }
+        changeRowStart { gridLayout.fillLastRow(columns: columns) }
+    }
+
+    /// 줄 시작을 바꾸되 화면 가운데 사진은 세로 자리 그대로 (옆으로만 옮겨 감)
+    private func changeRowStart(_ change: () -> Void) {
+        let bounds = collectionView.bounds
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let path = gridLayout.itemIndexPath(at: center) ?? nearestItem(to: center)
+        let before = path.flatMap { gridLayout.itemFrame($0, columns: columns, scale: 1)?.minY }
+        change()
+        guard let path, let before, let after = gridLayout.itemFrame(path, columns: columns, scale: 1)?.minY, after != before else { return }
+        adjustingRowStart = true
+        defer { adjustingRowStart = false }
+        collectionView.layoutIfNeeded()
+        let inset = collectionView.adjustedContentInset
+        let maxOffset = max(-inset.top, collectionView.contentSize.height + inset.bottom - bounds.height)
+        collectionView.contentOffset.y = min(max(-inset.top, collectionView.contentOffset.y + after - before), maxOffset)
+    }
+    /// levels 차례 → 그 단계에서 대신 맞출 사진 (순정 crossfade fallback)
+    private var stockAnchors: [Int: IndexPath] = [:]
     /// 사진 비율 (너비 ÷ 높이) 표. 1칸 배치를 계산할 때 사진 앱을 한 장씩 읽지 않게 뒤에서 한 번 만듦
     private var aspectTable: (list: AssetList, values: [Float])?
     private weak var aspectBuilding: AssetList?
@@ -2147,6 +2282,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
         guard scrollView === collectionView else { return }
+        scrollStopped()
         #if DEBUG
         hitchStop()
         #endif
@@ -2158,6 +2294,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
         guard scrollView === collectionView, !decelerate else { return }
+        scrollStopped()
         #if DEBUG
         hitchStop()
         #endif
@@ -2169,6 +2306,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard isRoot, scrollView === collectionView else { return }
+        updateScrollRegime()
         trackScrollForAccessory()
         updateModeBar()
         updateYearChip()
@@ -3313,6 +3451,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         super.viewWillTransition(to: size, with: coordinator)
         guard isViewLoaded, collectionView != nil, !sections.isEmpty else { return }
         finishPinchNow()
+        // 순정: 화면 크기가 바뀌면 (맨 위에서 두 화면 넘게 내려와 있으면) 마지막 줄을 다시 꽉 채움
+        if isRoot, scrollDepth > 2 { gridLayout.fillLastRow(columns: columns) }
         let wasAtLatest = isAtLatest
         let topItem = collectionView.indexPathsForVisibleItems
             .compactMap { path in gridLayout.layoutAttributesForItem(at: path).map { (path, $0.frame.minY) } }
@@ -3403,6 +3543,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         gridLayout.alignsToEnd = isRoot && !newestFirst
         gridLayout.setSections(layoutCounts)
         buildAspectTable()
+        refillAfterCountChange()
         collectionView.reloadData()
         if !Library.shared.canRead {
             emptyLabel.text = "사진 접근 권한이 필요해요.\n앨범 탭에서 설정을 열 수 있어요."
@@ -4605,6 +4746,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             buildSections()
             gridLayout.setSections(layoutCounts)
         buildAspectTable()
+        refillAfterCountChange()
             collectionView.reloadData()
             for flat in list.indexes(ofIDs: keep) {
                 if let path = indexPath(forFlat: flat) { collectionView.selectItem(at: path, animated: false, scrollPosition: []) }
@@ -4975,6 +5117,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         buildSections()
         gridLayout.setSections(layoutCounts)
         buildAspectTable()
+        refillAfterCountChange()
         collectionView.reloadData()
         collectionView.layoutIfNeeded()
         for flat in list.indexes(ofIDs: keep) {
@@ -5792,8 +5935,25 @@ extension GridViewController {
         let baseColumn = gridLayout.column(of: anchor, columns: levels[base])
         let fraction = min(1, max(0, Double(stockAnchorPoint.x)))
         let chosen = stockAnchorColumns(columns: levels, base: base, baseColumn: baseColumn, fraction: fraction)
+        stockAnchors = [:]
+        let visible = collectionView.bounds.size
         for (index, column) in chosen.enumerated() where index != base && levels[index] > 1 {
-            gridLayout.setPhase(columns: levels[index], placing: anchor, inColumn: column)
+            let columns = levels[index]
+            // 순정 _isAllowedToShiftItem: 사진 한 장씩 보이는 단계(1·3·5칸)는 잡은 사진이 맨 위에서 두 화면 안쪽이면
+            // 줄 시작을 안 바꿈 (첫 사진이 첫 열). 대신 그 줄에서 계획한 열에 있는 사진에 맞춰 겹침
+            if !PhotoGridLayout.isCompact(columns), visible.width > 0 {
+                let side = visible.width / CGFloat(columns)
+                let perScreen = Int(visible.width * visible.height / (side * side))
+                if anchor.item < 2 * perScreen {
+                    gridLayout.startAtFirstColumn(columns: columns)
+                    let count = collectionView.numberOfItems(inSection: anchor.section)
+                    let current = gridLayout.column(of: anchor, columns: columns)
+                    stockAnchors[index] = IndexPath(item: min(max(0, anchor.item + column - current), max(0, count - 1)),
+                                                    section: anchor.section)
+                    continue
+                }
+            }
+            gridLayout.setPhase(columns: columns, placing: anchor, inColumn: column)
         }
         // 바로 옆 단계(한 단계 크게·작게)에서 보일 사진의 그림을 미리 받음 (핀치 중 흐린 그림이 커졌다 선명해지는 번쩍임 줄이기)
         let insets = collectionView.adjustedContentInset
@@ -5861,6 +6021,7 @@ extension GridViewController {
             return
         }
         state.base = stockLevels[level]
+        if let other = stockAnchors[stockLevels[level]] { state.anchor = other }
         state.target = nil
         state.anchorFraction = stockAnchorPoint.y
         state.fingerY = stockTargetY
@@ -5891,6 +6052,8 @@ extension GridViewController {
         let boundsHeight = collectionView.bounds.height
         let width = gridLayout.contentWidth
         let anchor = state.anchor
+        /// 그 단계에서 맞춰 겹칠 사진 (맨 위 근처라 줄 시작을 못 바꾼 단계는 같은 열의 다른 사진)
+        func anchorOf(_ level: Int) -> IndexPath { stockAnchors[stockLevels[level]] ?? anchor }
         let n = stockAnchorPoint
         func columnsOf(_ level: Int) -> Int { levels[stockLevels[level]] }
         func spacing(_ level: Int) -> CGFloat { PhotoGridLayout.isCompact(columnsOf(level)) ? 0 : PhotoGridLayout.spacing }
@@ -5904,7 +6067,7 @@ extension GridViewController {
         }
         func anchorFrame(_ level: Int) -> CGRect? {
             if columnsOf(level) == 1 { return oneAnchor(spacing: spacing(level)) }
-            return gridLayout.itemFrame(anchor, columns: columnsOf(level), scale: 1)
+            return gridLayout.itemFrame(anchorOf(level), columns: columnsOf(level), scale: 1)
         }
         /// 그 단계를 쉬는 크기로 그렸을 때 잡은 사진의 점의 화면 자리 (끝을 넘지 않게 맞춘 스크롤에서)
         func rest(_ level: Int) -> CGPoint? {
@@ -5938,8 +6101,8 @@ extension GridViewController {
             let step = gridLayout.side(columns: columns) + spacing(level)
             let scale = columns == 1 ? CGFloat(display) : pitch / max(0.01, step)
             let gap = columns == 1 ? 0 : gridLayout.side(columns: columns) * scale - (pitch - gapOf(level))
-            guard let flat = gridLayout.itemFrame(anchor, columns: columns, scale: 1),
-                  let zoomed = gridLayout.itemFrame(anchor, columns: columns, scale: scale) else { return nil }
+            guard let flat = gridLayout.itemFrame(anchorOf(level), columns: columns, scale: 1),
+                  let zoomed = gridLayout.itemFrame(anchorOf(level), columns: columns, scale: scale) else { return nil }
             let px = flat.minX + n.x * flat.width
             var placed = PhotoGridLayout.Zoom(columns: columns, scale: scale, anchorX: px, gap: gap)
             placed.shiftX = q.x + collectionView.contentOffset.x - px
