@@ -2656,6 +2656,12 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private lazy var accessorySegments: UISegmentedControl = {
         let s = UISegmentedControl(items: ["년", "월", "전체"])
         s.selectedSegmentIndex = LibraryMode.all.rawValue
+        // 순정 PXCuratedLibraryZoomLevelControl: _setUseGlass:YES (회색 바탕 없는 유리 스타일), _setAlwaysEmitValueChanged:YES
+        typealias SetBool = @convention(c) (AnyObject, Selector, Bool) -> Void
+        for name in ["_setUseGlass:", "_setAlwaysEmitValueChanged:", "setAdjustsForContentSizeCategory:"] {
+            let sel = NSSelectorFromString(name)
+            if s.responds(to: sel) { unsafeBitCast(s.method(for: sel), to: SetBool.self)(s, sel, true) }
+        }
         s.addAction(UIAction { [weak self, weak s] _ in
             guard let self, let s, let mode = LibraryMode(rawValue: s.selectedSegmentIndex) else { return }
             self.switchMode(mode)
@@ -2731,9 +2737,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             accessorySegments.translatesAutoresizingMaskIntoConstraints = false
             holder.addSubview(accessorySegments)
             NSLayoutConstraint.activate([
-                accessorySegments.leadingAnchor.constraint(equalTo: holder.leadingAnchor, constant: 6),
-                accessorySegments.trailingAnchor.constraint(equalTo: holder.trailingAnchor, constant: -6),
-                accessorySegments.centerYAnchor.constraint(equalTo: holder.centerYAnchor),
+                // 순정 layoutSubviews: 컨트롤 영역을 꽉 채우고 가운데
+                accessorySegments.leadingAnchor.constraint(equalTo: holder.leadingAnchor),
+                accessorySegments.trailingAnchor.constraint(equalTo: holder.trailingAnchor),
+                accessorySegments.topAnchor.constraint(equalTo: holder.topAnchor),
+                accessorySegments.bottomAnchor.constraint(equalTo: holder.bottomAnchor),
             ])
             nativeAccessory = UITabAccessory(contentView: holder)
             accessoryHolder = holder
