@@ -2691,6 +2691,12 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private static var morphSearched = false
 
     static func isMinimized(_ bar: UITabBar) -> Bool? {
+        // 잠금을 풀었으면 순정과 같은 함수를 그대로
+        if StockUnlock.unlockTabBar() {
+            let sel = NSSelectorFromString("_isMinimized")
+            typealias Getter = @convention(c) (AnyObject, Selector) -> Bool
+            return unsafeBitCast(bar.method(for: sel), to: Getter.self)(bar, sel)
+        }
         let sel = NSSelectorFromString("currentMorphTarget")
         if !morphSearched {
             morphSearched = true
@@ -2717,6 +2723,25 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     /// 탭 막대가 줄어 있으면 붙이고, 펴졌으면 그 자리에서 흐려지게 뺌 (펴진 막대 위로 올라가 두 줄이 되지 않게)
+    /// 순정 PXCuratedLibraryUIViewController: tabBar._minimizedStateDidChangeHandler 로 줄어듦·펴짐을 바로 받음.
+    /// 이미 걸린 처리기가 있으면 그것도 같이 부름
+    private static weak var handledBar: UITabBar?
+    private func installMinimizedHandler(_ bar: UITabBar) {
+        guard GridViewController.handledBar !== bar, StockUnlock.unlockTabBar() else { return }
+        let getSel = NSSelectorFromString("_minimizedStateDidChangeHandler")
+        let setSel = NSSelectorFromString("_setMinimizedStateDidChangeHandler:")
+        guard bar.responds(to: setSel) else { return }
+        GridViewController.handledBar = bar
+        typealias Handler = @convention(block) () -> Void
+        let previous = bar.responds(to: getSel) ? bar.perform(getSel)?.takeUnretainedValue() : nil
+        let block: Handler = { [weak self] in
+            if let previous { unsafeBitCast(previous, to: Handler.self)() }
+            self?.syncAccessoryWithTabBar()
+        }
+        typealias Setter = @convention(c) (AnyObject, Selector, AnyObject) -> Void
+        unsafeBitCast(bar.method(for: setSel), to: Setter.self)(bar, setSel, block as AnyObject)
+    }
+
     private func syncAccessoryWithTabBar() {
         guard usesNativeModeBar, #available(iOS 26.0, *), let tabs = tabBarController, nativeAccessory != nil,
               let nav = navigationController, tabs.selectedViewController === nav, nav.topViewController === self,
@@ -2738,6 +2763,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         guard usesNativeModeBar, #available(iOS 26.0, *), let tabs = tabBarController,
               navigationController?.viewControllers.first === self else { return }
         tabs.tabBarMinimizeBehavior = .onScrollUp
+        installMinimizedHandler(tabs.tabBar)
         if nativeAccessory == nil {
             let holder = UIView()
             accessorySegments.translatesAutoresizingMaskIntoConstraints = false
