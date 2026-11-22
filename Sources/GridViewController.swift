@@ -2627,6 +2627,22 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        // (사진 정리 앱) 열리고 아직 스크롤 안 했거나 위쪽 막대에서 시작한 아래로 끌기: 스크롤 대신 앨범 닫기.
+        // 확대 전환의 끌어 닫기는 맨 위일 때만 받아서, 맨 아래에서 열린 긴 앨범은 여기서 직접 닫음
+        if scrollView === collectionView, GridViewController.pullCloseFromTopBar, !isRoot, !selecting, !isPinching,
+           let nav = navigationController, nav.viewControllers.count > 1, nav.topViewController === self {
+            let pan = scrollView.panGestureRecognizer
+            let velocity = pan.velocity(in: view)
+            let location = pan.location(in: view)
+            let atTop = scrollView.contentOffset.y <= -scrollView.adjustedContentInset.top + 1
+            if !atTop, velocity.y > 0, velocity.y > abs(velocity.x) * 1.3,
+               !userScrolledSinceOpen || location.y <= topBarZone + 40 {
+                pan.isEnabled = false
+                pan.isEnabled = true
+                nav.popViewController(animated: true)
+                return
+            }
+        }
         if scrollView === collectionView { userScrolledSinceOpen = true }
         #if DEBUG
         if scrollView === collectionView { hitchStart() }
