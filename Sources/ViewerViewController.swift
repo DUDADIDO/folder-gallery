@@ -1386,6 +1386,8 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         super.viewDidAppear(animated)
         // 닫다가 취소했을 때도 다시 끔 (그사이 뒤 화면이 풀었을 수 있음)
         navigationController?.setBackSwipe(blocked: .all, by: self)
+        // 하드웨어 키보드 단축키를 받음
+        becomeFirstResponder()
         // 막대가 어긋난 채로 남지 않게 (닫다가 취소한 뒤 등). 맞으면 건드리지 않음
         if let navigation = navigationController, navigation.topViewController === self, !navigation.isToolbarHidden {
             navigation.setToolbarHidden(true, animated: false)
@@ -2159,6 +2161,44 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         currentID = list[index].localIdentifier
         setViewControllers([makePage(index)], direction: .forward, animated: false)
         pageDidChange(animated: false)
+    }
+
+    // MARK: - 키보드 (순정: ←/→ 넘기기, Esc · ⌘↑ · ⌘[ 닫기)
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    override var keyCommands: [UIKeyCommand]? {
+        let previous = UIKeyCommand(input: UIKeyCommand.inputLeftArrow, modifierFlags: [], action: #selector(keyPrevious))
+        let next = UIKeyCommand(input: UIKeyCommand.inputRightArrow, modifierFlags: [], action: #selector(keyNext))
+        previous.wantsPriorityOverSystemBehavior = true
+        next.wantsPriorityOverSystemBehavior = true
+        return [
+            previous, next,
+            UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(keyClose)),
+            UIKeyCommand(title: "닫기", action: #selector(keyClose), input: UIKeyCommand.inputUpArrow, modifierFlags: .command),
+            UIKeyCommand(input: "[", modifierFlags: .command, action: #selector(keyClose)),
+        ]
+    }
+
+    @objc private func keyPrevious() { stepPage(-1) }
+    @objc private func keyNext() { stepPage(1) }
+
+    @objc private func keyClose() {
+        if infoShown { setInfo(false, animated: true); return }
+        navigationController?.popViewController(animated: true)
+    }
+
+    /// 옆 사진으로 넘김 (넘기는 애니메이션과 함께)
+    private func stepPage(_ step: Int) {
+        let index = currentIndex + step
+        guard index >= 0, index < list.count, !infoShown else { return }
+        let page = makePage(index)
+        setViewControllers([page], direction: step > 0 ? .forward : .reverse, animated: true) { [weak self] _ in
+            guard let self else { return }
+            self.currentIndex = index
+            self.currentID = self.list[index].localIdentifier
+            self.pageDidChange(animated: true)
+        }
     }
 
     /// 보여 줄 사진이 없음: 닫음 (이 위에 다른 화면이 열려 있으면 이 화면만 빼냄)
