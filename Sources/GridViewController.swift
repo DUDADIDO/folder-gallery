@@ -1433,7 +1433,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             metal.isHidden = true
             metalView = metal
             gridLayout.stripsDrawnElsewhere = true
-            gridLayout.onPrepare = { [weak self] in self?.refreshMetal() }
+            gridLayout.onPrepare = { [weak self] in
+                // 배치가 다시 잡혔으면 뽑아 둔 칸 자리도 버림
+                self?.restTiles = nil
+                self?.refreshMetal()
+            }
             // 표의 칸이 다른 사진에 다시 쓰이면 사진 → 칸 번호 기억을 비움 (옛 번호로 다른 사진 그림을 그리지 않게)
             metal.onSlotReused = { [weak self] in
                 self?.metalSlotsVersion = -1
@@ -4612,6 +4616,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     private var metalSlots: [Int32] = []   // -2: 아직 안 물어봄, -1: 표에 없었음
     private var metalMissingRecheck = false
+    private var restTiles: (key: (Int, Int, CGFloat), covered: ClosedRange<CGFloat>, items: [(section: Int, item: Int, frame: CGRect)])?
     private var metalMissingCheckedAt: CFTimeInterval = 0
     /// 그림이 도착해서 다시 그려야 함: 다음 화면 갱신 때 한 번만 (도착마다 수천 칸을 다시 계산하지 않게)
     private var metalRefreshLink: CADisplayLink?
@@ -4827,8 +4832,21 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         } else {
             let fit = gridLayout.columns == 1 && !gridLayout.tilesHidden
             let corner = PhotoGridLayout.isCompact(gridLayout.columns) ? 0 : Float(PhotoGridLayout.cornerRadius)
-            gridLayout.forEachTile(in: bounds) { section, item, frame in
-                add(section, item, frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY), 1, 0, 0, fit: fit, radius: corner)
+            // 순정 PXG: 바뀐 범위만. 칸 자리는 넉넉한 띠로 한 번 뽑아 두고 스크롤 중엔 옮기기만 함
+            let key = (list.version, gridLayout.columns, bounds.width)
+            if restTiles == nil || restTiles!.key != key
+                || bounds.minY < restTiles!.covered.lowerBound || bounds.maxY > restTiles!.covered.upperBound {
+                let band = (bounds.minY - bounds.height * 2)...(bounds.maxY + bounds.height * 2)
+                var items: [(section: Int, item: Int, frame: CGRect)] = []
+                items.reserveCapacity(6000)
+                gridLayout.forEachTile(in: CGRect(x: bounds.minX, y: band.lowerBound, width: bounds.width, height: band.upperBound - band.lowerBound)) { section, item, frame in
+                    items.append((section, item, frame))
+                }
+                restTiles = (key, band, items)
+            }
+            let low = bounds.minY, high = bounds.maxY
+            for tile in restTiles!.items where tile.frame.maxY >= low && tile.frame.minY <= high {
+                add(tile.section, tile.item, tile.frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY), 1, 0, 0, fit: fit, radius: corner)
             }
         }
         if missing, gridLayout.zoom == nil {
