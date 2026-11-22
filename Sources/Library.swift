@@ -843,6 +843,8 @@ final class Library: NSObject, PHPhotoLibraryChangeObserver {
 
 enum Thumbs {
     static let manager = PHCachingImageManager()
+    /// 뷰어의 화면 크기 사진 전용 (그리드 썸네일 캐시와 섞이지 않게). 뷰어가 닫히면 비움
+    static let viewerManager = PHCachingImageManager()
     static let options: PHImageRequestOptions = {
         let options = PHImageRequestOptions()
         options.deliveryMode = .opportunistic

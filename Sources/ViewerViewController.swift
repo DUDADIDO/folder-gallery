@@ -116,7 +116,7 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         for id in [requestID, liveRequestID, videoRequestID] where id != PHInvalidImageRequestID {
             manager.cancelImageRequest(id)
         }
-        if screenRequestID != PHInvalidImageRequestID { Thumbs.manager.cancelImageRequest(screenRequestID) }
+        if screenRequestID != PHInvalidImageRequestID { Thumbs.viewerManager.cancelImageRequest(screenRequestID) }
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
         }
@@ -396,11 +396,11 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
             PHImageManager.default().cancelImageRequest(requestID)
         }
         if screenRequestID != PHInvalidImageRequestID {
-            Thumbs.manager.cancelImageRequest(screenRequestID)
+            Thumbs.viewerManager.cancelImageRequest(screenRequestID)
         }
         // 1) 화면 크기 (미리 받아 둔 캐시에서 바로)
         let screen = AssetPageViewController.screenTarget(size, scale: traitCollection.displayScale)
-        screenRequestID = Thumbs.manager.requestImage(for: asset, targetSize: screen, contentMode: .aspectFit,
+        screenRequestID = Thumbs.viewerManager.requestImage(for: asset, targetSize: screen, contentMode: .aspectFit,
                                                       options: AssetPageViewController.screenOptions) { [weak self] image, _ in
             guard let self, let image else { return }
             // 더 선명한 그림이 먼저 왔으면 덮지 않음
@@ -1163,6 +1163,17 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         if let timeObserver, let observedPlayer {
             observedPlayer.removeTimeObserver(timeObserver)
         }
+        // 미리 풀어 둔 화면 크기 사진을 놓아 줌
+        Thumbs.viewerManager.stopCachingImagesForAllAssets()
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        // 닫혔으면(끌어내려 닫기 취소가 아니면) 미리 풀어 둔 사진을 바로 놓아 줌
+        if isMovingFromParent || navigationController == nil {
+            Thumbs.viewerManager.stopCachingImagesForAllAssets()
+            prefetched = []
+        }
     }
 
     /// 정보를 볼 때와, 탭해서 막대를 숨겨 검은 바탕일 때 (순정처럼 시간·배터리도 숨김)
@@ -1646,7 +1657,8 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         guard !list.isEmpty, view.bounds.width > 0 else { return }
         let target = AssetPageViewController.screenTarget(view.bounds.size, scale: traitCollection.displayScale)
         var wanted: [PHAsset] = []
-        for offset in [1, -1, 2, -2] {
+        // 바로 옆 한 장씩만 (화면 크기 그림은 장당 십수 MB: 많이 들고 있으면 메모리 경고로 그리드 캐시까지 비워짐)
+        for offset in [1, -1] {
             let index = currentIndex + offset
             guard index >= 0, index < list.count else { continue }
             let asset = list[index]
@@ -1655,10 +1667,10 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         let keep = Set(wanted.map(\.localIdentifier))
         let drop = prefetched.filter { !keep.contains($0.localIdentifier) }
         if !drop.isEmpty {
-            Thumbs.manager.stopCachingImages(for: drop, targetSize: target, contentMode: .aspectFit,
+            Thumbs.viewerManager.stopCachingImages(for: drop, targetSize: target, contentMode: .aspectFit,
                                              options: AssetPageViewController.screenOptions)
         }
-        Thumbs.manager.startCachingImages(for: wanted, targetSize: target, contentMode: .aspectFit,
+        Thumbs.viewerManager.startCachingImages(for: wanted, targetSize: target, contentMode: .aspectFit,
                                           options: AssetPageViewController.screenOptions)
         prefetched = wanted
     }
