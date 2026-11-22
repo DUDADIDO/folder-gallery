@@ -1089,6 +1089,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private var dragSelect: (start: Int, selecting: Bool, before: Set<Int>, range: ClosedRange<Int>)?
     private var dragScrollLink: CADisplayLink?
     private var dragScrollSpeed: CGFloat = 0
+    private var dragScrollLast: CFTimeInterval = 0
 
     /// 두 손가락으로 칸 수를 바꾸는 중의 상태
     private struct PinchState {
@@ -1591,7 +1592,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             if chip.y <= pinY { sticky = index } else { break }
         }
         var keep = Set<Int>()
-        let height: CGFloat = 27
+        let height: CGFloat = 28   // 순정 PXZoomableInlineHeaderView 높이
         for (index, entry) in shownChips.enumerated() {
             var y = entry.y
             if index == sticky {
@@ -1602,10 +1603,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             keep.insert(entry.flat)
             let chip = boundaryChips[entry.flat] ?? {
                 let label = ChipLabel()
-                label.insets = UIEdgeInsets(top: 3, left: 7, bottom: 3, right: 7)
+                label.insets = UIEdgeInsets(top: 3, left: 8, bottom: 3, right: 8)   // 순정 좌우 8
                 label.font = .systemFont(ofSize: 17, weight: .semibold)
                 label.textColor = .label
-                label.backgroundColor = UIColor.systemBackground.withAlphaComponent(0.85)
+                label.backgroundColor = UIColor.systemBackground.withAlphaComponent(0.9)   // 순정 zoomingHeaderTintOpacity
                 label.layer.cornerRadius = 10
                 label.layer.cornerCurve = .continuous
                 label.clipsToBounds = true
@@ -2849,12 +2850,14 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             applyDragSelect(to: start)
         case .changed:
             updateDragSelect(gesture)
-            // 위아래 끝 가까이면 저절로 스크롤
+            // 순정 자동 스크롤: 안전 영역 안쪽 80pt 띠, 깊이에 비례해 초당 최대 680pt (화면 주사율과 무관)
             let y = gesture.location(in: view).y
-            let top = view.safeAreaInsets.top + 60
+            let top = view.safeAreaInsets.top + 80
             let bottom = view.bounds.height - view.safeAreaInsets.bottom - 80
-            dragScrollSpeed = y < top ? -(top - y) * 0.5 : (y > bottom ? (y - bottom) * 0.5 : 0)
+            let depth = y < top ? -(min(80, top - y)) : (y > bottom ? min(80, y - bottom) : 0)
+            dragScrollSpeed = depth / 80 * 680   // pt/초
             if dragScrollSpeed != 0, dragScrollLink == nil {
+                dragScrollLast = 0
                 let link = CADisplayLink(target: self, selector: #selector(dragAutoScroll))
                 link.add(to: .main, forMode: .common)
                 dragScrollLink = link
@@ -2875,7 +2878,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let inset = collectionView.adjustedContentInset
         let minY = -inset.top
         let maxY = max(minY, collectionView.contentSize.height + inset.bottom - collectionView.bounds.height)
-        let y = min(max(minY, collectionView.contentOffset.y + dragScrollSpeed), maxY)
+        let now = CACurrentMediaTime()
+        let dt = dragScrollLast > 0 ? min(0.05, now - dragScrollLast) : 1.0 / 60
+        dragScrollLast = now
+        let y = min(max(minY, collectionView.contentOffset.y + dragScrollSpeed * CGFloat(dt)), maxY)
         collectionView.contentOffset.y = y
         updateDragSelect(gesture)
     }
@@ -3440,6 +3446,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     /// 칸 수를 정함 (손가락 아래 사진은 그 자리 그대로). 바뀌었으면 저장하고 그 크기에 맞는 썸네일을 다시 받음
     private func commitPinch(toTarget: Bool) {
+        if isRoot { titleOverlay.subtitleAlpha = 1 }
         // Metal 로 그리던 핀치: 셀로 넘어가는 동안 빈 셀은 투명하게 (밑의 Metal 그림이 비침)
         if stockZoom != nil, metalView != nil { handoffCells = true }
         stockLink?.invalidate()
@@ -5419,6 +5426,12 @@ final class LibraryTitleOverlay: UIView {
         }
     }
 
+    /// 날짜 부제 투명도 (순정: 촘촘한 칸으로 가는 핀치 동안 1 − 진행으로 사라짐)
+    var subtitleAlpha: CGFloat {
+        get { subtitleLabel.alpha }
+        set { if subtitleLabel.alpha != newValue { subtitleLabel.alpha = newValue } }
+    }
+
     /// 사진 위(어두운 그라데이션 + 흰 글자)인지, 빈 화면(검은 글자)인지
     var dark = true {
         didSet { applyStyle() }
@@ -5471,7 +5484,8 @@ final class LibraryTitleOverlay: UIView {
 
     private func applyStyle() {
         gradient.isHidden = !dark
-        blur.isHidden = !dark
+        // 순정 PXLemonadeSettings: 흐림 반경 1.5 로 거의 안 보임 → 어두운 그라데이션만
+        blur.isHidden = true
         // 순정 iOS 27 보관함과 비교해 맞춘 진하기
         gradient.colors = [UIColor.black.withAlphaComponent(0.5).cgColor, UIColor.black.withAlphaComponent(0.28).cgColor,
                            UIColor.black.withAlphaComponent(0).cgColor]
@@ -6319,6 +6333,11 @@ extension GridViewController {
         }
         state.shown = stockLevels[primary]
         pinch = state
+        // 순정: 날짜 부제는 사진 한 장씩 단계에서 1, 촘촘한 단계에서 0, 그 사이 핀치에서 1 − a
+        if isRoot {
+            let loDense = PhotoGridLayout.isCompact(columnsOf(lo)), hiDense = PhotoGridLayout.isCompact(columnsOf(hi))
+            titleOverlay.subtitleAlpha = loDense ? 0 : (hiDense ? CGFloat(1 - a) : 1)
+        }
         // 밑에서부터: 촘촘한 단계 먼저
         var layers: [(zoom: PhotoGridLayout.Zoom, offset: CGFloat, alpha: Float, blur: Float)] = []
         var extras: [MetalExtra] = []
