@@ -1049,7 +1049,7 @@ final class ThumbStore {
                 let name = names[index]
                 if existing.contains(name) {
                     // 전에 만든 JPEG 은 있는데 바로 그리는 표에는 없으면 채움
-                    if !ThumbTable.shared.has(name) {
+                    if !ThumbTable.shared.has80(name) {
                         autoreleasepool {
                             if let image = self.decode(folder.appendingPathComponent(name), side: Int(ThumbStore.pixel) * 2) {
                                 ThumbTable.shared.put(name, image)
@@ -1095,6 +1095,16 @@ final class ThumbTable {
 
     private let dataURL: URL
     private let indexURL: URL
+    /// 80화소 표 (순정처럼 압축 안 푼 화소를 바로 텍스처로. 칸 번호는 40화소 표와 같음).
+    /// 한 칸 2바이트(RGB565)라 사진 1만 장에 약 128MB
+    static let side80 = 80
+    private static let slotBytes80 = side80 * side80 * 2
+    private let data80URL: URL
+    private var fd80: Int32 = -1
+    private var base80: UnsafeMutableRawPointer?
+    private var capacity80 = 0
+    /// 칸마다 80화소가 적혔는지 (1 = 있음)
+    private var has80: [UInt8] = []
     private let lock = NSLock()
     private var slots: [String: Int] = [:]
     private var free: [Int] = []
@@ -1111,8 +1121,10 @@ final class ThumbTable {
         let folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         dataURL = folder.appendingPathComponent("thumbtable40.bin")
         indexURL = folder.appendingPathComponent("thumbtable40.plist")
+        data80URL = folder.appendingPathComponent("thumbtable80.bin")
         images.countLimit = 6000
         fd = open(dataURL.path, O_RDWR | O_CREAT, 0o644)
+        fd80 = open(data80URL.path, O_RDWR | O_CREAT, 0o644)
         if fd >= 0, let data = try? Data(contentsOf: indexURL),
            let saved = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
            let map = saved["slots"] as? [String: Int] {
@@ -1122,6 +1134,7 @@ final class ThumbTable {
             slots = map.filter { $0.value < onDisk }
             free = (saved["free"] as? [Int] ?? []).filter { $0 < onDisk }
             count = min(saved["count"] as? Int ?? 0, onDisk)
+            if let bits = saved["has80"] as? Data { has80 = [UInt8](bits) }
         }
         if fd >= 0 { map(count + ThumbTable.grow) }
         NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil,
@@ -1136,6 +1149,45 @@ final class ThumbTable {
         guard let pointer = mmap(nil, bytes, PROT_READ, MAP_SHARED, fd, 0), pointer != MAP_FAILED else { return }
         base = pointer
         capacity = wanted
+        if fd80 >= 0 {
+            let bytes80 = wanted * ThumbTable.slotBytes80
+            var size80 = stat()
+            if fstat(fd80, &size80) == 0, Int(size80.st_size) < bytes80 { ftruncate(fd80, off_t(bytes80)) }
+            if let pointer80 = mmap(nil, bytes80, PROT_READ, MAP_SHARED, fd80, 0), pointer80 != MAP_FAILED {
+                base80 = pointer80
+                capacity80 = wanted
+            }
+        }
+        if has80.count < wanted { has80.append(contentsOf: [UInt8](repeating: 0, count: wanted - has80.count)) }
+    }
+
+    /// 그 사진의 80화소가 표에 있는지
+    func has80(_ name: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let slot = slots[name], slot < has80.count else { return false }
+        return has80[slot] != 0
+    }
+
+    /// 그 칸의 80화소 그림을 BGRA 로 (없으면 nil). 사진 앱·JPEG 없이 바로
+    func pixels80(slot: Int) -> Data? {
+        lock.lock()
+        guard let base80, slot >= 0, slot < capacity80, slot < has80.count, has80[slot] != 0 else { lock.unlock(); return nil }
+        let source = UnsafeRawPointer(base80 + slot * ThumbTable.slotBytes80).assumingMemoryBound(to: UInt16.self)
+        lock.unlock()
+        let count = ThumbTable.side80 * ThumbTable.side80
+        var out = Data(count: count * 4)
+        out.withUnsafeMutableBytes { raw in
+            let p = raw.bindMemory(to: UInt8.self).baseAddress!
+            for i in 0..<count {
+                let v = source[i]
+                let r = UInt8((v >> 11) & 0x1F), g = UInt8((v >> 5) & 0x3F), b = UInt8(v & 0x1F)
+                p[i * 4] = (b << 3) | (b >> 2)
+                p[i * 4 + 1] = (g << 2) | (g >> 4)
+                p[i * 4 + 2] = (r << 3) | (r >> 2)
+                p[i * 4 + 3] = 255
+            }
+        }
+        return out
     }
 
     func has(_ name: String) -> Bool {
@@ -1200,6 +1252,29 @@ final class ThumbTable {
                                       space: space, bitmapInfo: bitmap.rawValue) else { return }
         context.draw(cg, in: CGRect(x: 0, y: 0, width: side, height: side))
         guard let pixels = context.data else { return }
+        // 80화소 (RGB565)
+        var packed80: [UInt16]?
+        let side80 = ThumbTable.side80
+        let square80 = UIGraphicsImageRenderer(size: CGSize(width: side80, height: side80), format: format).image { _ in
+            let scale = max(CGFloat(side80) / source.size.width, CGFloat(side80) / source.size.height)
+            let size = CGSize(width: source.size.width * scale, height: source.size.height * scale)
+            source.draw(in: CGRect(x: (CGFloat(side80) - size.width) / 2, y: (CGFloat(side80) - size.height) / 2,
+                                   width: size.width, height: size.height))
+        }
+        if let cg80 = square80.cgImage,
+           let context80 = CGContext(data: nil, width: side80, height: side80, bitsPerComponent: 8, bytesPerRow: side80 * 4,
+                                     space: space, bitmapInfo: bitmap.rawValue) {
+            context80.draw(cg80, in: CGRect(x: 0, y: 0, width: side80, height: side80))
+            if let raw = context80.data {
+                let p = raw.assumingMemoryBound(to: UInt8.self)
+                var packed = [UInt16](repeating: 0, count: side80 * side80)
+                for i in 0..<packed.count {
+                    let b = UInt16(p[i * 4]), g = UInt16(p[i * 4 + 1]), r = UInt16(p[i * 4 + 2])
+                    packed[i] = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+                }
+                packed80 = packed
+            }
+        }
 
         lock.lock()
         let slot: Int
@@ -1217,6 +1292,14 @@ final class ThumbTable {
         lock.unlock()
         images.removeObject(forKey: NSNumber(value: slot))
         guard pwrite(fd, pixels, ThumbTable.slotBytes, off_t(slot * ThumbTable.slotBytes)) == ThumbTable.slotBytes else { return }
+        if fd80 >= 0, let packed80 {
+            let wrote = packed80.withUnsafeBytes { pwrite(fd80, $0.baseAddress!, ThumbTable.slotBytes80, off_t(slot * ThumbTable.slotBytes80)) }
+            if wrote == ThumbTable.slotBytes80 {
+                lock.lock()
+                if slot < has80.count { has80[slot] = 1 }
+                lock.unlock()
+            }
+        }
         onWrite?(slot)
         if reusedSlot { onReuse?(slot) }
         lock.lock()
@@ -1233,6 +1316,7 @@ final class ThumbTable {
         for (name, slot) in slots where !names.contains(name) {
             slots[name] = nil
             free.append(slot)
+            if slot < has80.count { has80[slot] = 0 }
         }
         lock.unlock()
         save()
@@ -1240,7 +1324,7 @@ final class ThumbTable {
 
     func save() {
         lock.lock()
-        let plist: [String: Any] = ["slots": slots, "free": free, "count": count]
+        let plist: [String: Any] = ["slots": slots, "free": free, "count": count, "has80": Data(has80)]
         unsaved = 0
         lock.unlock()
         if let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0) {
@@ -1373,6 +1457,10 @@ final class GridMetalView: MTKView, MTKViewDelegate {
     private var pages: [MTLTexture] = []
     private var uploaded: [Bool] = []
     private var buffer: MTLBuffer?
+    /// 칸 버퍼 묶음. GPU 가 아직 읽는 버퍼는 덮지 않고 다른 버퍼에 씀 (순정: 프레임마다 버퍼를 풀에서 꺼내 쓰고 GPU 가 끝나면 돌려놓음).
+    /// 버퍼 하나를 매 프레임 덮으면 직전 프레임을 그리는 중에 칸 자리·그림이 바뀌어 폰에서 깜빡임
+    private var bufferPool: [(buffer: MTLBuffer, inUse: Int)] = []
+    private var currentBuffer = -1
     private var ranges: [(page: Int, start: Int, count: Int)] = []
     private let hi = Tier(tile: GridMetalView.hiTile)
     private let big = Tier(tile: GridMetalView.bigTile, page: GridMetalView.bigTile * 18)   // 324장 (여러 단계를 겹쳐 그려도 모자라지 않게)
@@ -1556,6 +1644,8 @@ final class GridMetalView: MTKView, MTKViewDelegate {
         guard let device else { return ([], [], []) }
         drawCount += 1
         retryWaiting()
+        // 한 프레임에 표에서 바로 올리는 80화소 수 (한 장 약 25KB 복사)
+        var syncBudget = 300
         var wantHi: [Int32] = [], wantBig: [Int32] = [], wantFull: [Int32] = []
         var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
         background.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
@@ -1617,6 +1707,11 @@ final class GridMetalView: MTKView, MTKViewDelegate {
                     }
                 }
                 if !placed, rect.z > 44 || !inTable {
+                    // 표에 80화소가 있으면 바로 올림 (순정: 압축 안 푼 표 → 텍스처. 기다리거나 흐린 그림 없이)
+                    if hi.placeOf[slot] == nil, inTable, syncBudget > 0, let data = ThumbTable.shared.pixels80(slot: slot),
+                       hi.put(slot, data, device: device, now: drawCount) {
+                        syncBudget -= 1
+                    }
                     if let place = hi.placeOf[slot] {
                         hi.used[place] = drawCount
                         groups[tile.layer, default: [:]][GridMetalView.hiPage, default: []].append(Instance(rect: rect, uv: GridMetalView.crop(hi.uv(place), aspect: 1, shape: shape), color: color(GridMetalView.hiTile), shape: shape4))
@@ -1650,9 +1745,20 @@ final class GridMetalView: MTKView, MTKViewDelegate {
             }
         }
         let bytes = max(1, all.count) * MemoryLayout<Instance>.stride
-        if buffer == nil || buffer!.length < bytes {
-            buffer = device.makeBuffer(length: bytes * 2, options: .storageModeShared)
+        // GPU 가 쓰지 않는 버퍼 (없으면 새로)
+        var pick = bufferPool.indices.first { bufferPool[$0].inUse == 0 && bufferPool[$0].buffer.length >= bytes }
+        if pick == nil, let free = bufferPool.indices.first(where: { bufferPool[$0].inUse == 0 }),
+           let made = device.makeBuffer(length: bytes * 2, options: .storageModeShared) {
+            bufferPool[free] = (made, 0)
+            pick = free
         }
+        if pick == nil, let made = device.makeBuffer(length: bytes * 2, options: .storageModeShared) {
+            bufferPool.append((made, 0))
+            pick = bufferPool.count - 1
+        }
+        guard let index = pick else { return (wantHi, wantBig, wantFull) }
+        currentBuffer = index
+        buffer = bufferPool[index].buffer
         if !all.isEmpty { all.withUnsafeBytes { buffer?.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) } }
         // 바로 그림 (스크롤·핀치와 같은 프레임에 나오게)
         if bounds.width > 0, bounds.height > 0, !isHidden {
@@ -1693,6 +1799,17 @@ final class GridMetalView: MTKView, MTKViewDelegate {
             }
         }
         encoder.endEncoding()
+        // 이 버퍼는 GPU 가 다 그릴 때까지 쓰는 중
+        let used = currentBuffer
+        if bufferPool.indices.contains(used) {
+            bufferPool[used].inUse += 1
+            commands.addCompletedHandler { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self, self.bufferPool.indices.contains(used) else { return }
+                    self.bufferPool[used].inUse = max(0, self.bufferPool[used].inUse - 1)
+                }
+            }
+        }
         commands.commit()
         commands.waitUntilScheduled()
         drawable.present()
