@@ -2644,8 +2644,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             let velocity = pan.velocity(in: view)
             let location = pan.location(in: view)
             let atTop = scrollView.contentOffset.y <= -scrollView.adjustedContentInset.top + 1
-            if !atTop, ZoomGesture.isDownward(velocity),
-               !userScrolledSinceOpen || location.y <= topBarZone + 40 {
+            // 맨 위에서 끌면 원래 확대 전환이 닫아야 하는데, 가끔 격자의 늘어나는 스크롤이 먼저 잡아서 안 닫힘 → 그때도 닫기
+            if ZoomGesture.isDownward(velocity), nav.transitionCoordinator == nil,
+               atTop || !userScrolledSinceOpen || location.y <= topBarZone + 40 {
                 pan.isEnabled = false
                 pan.isEnabled = true
                 nav.popViewController(animated: true)
