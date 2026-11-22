@@ -2024,6 +2024,8 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
     private var pinchStart: CGPoint = .zero
     private var pinchLastScale: CGFloat = 1
     private var pinchShrinking = false
+    /// 이번 핀치를 확대된 상태에서 시작했는지: 그러면 원래 크기로 줄어들어도 닫지 않음 (순정: 손을 떼고 다시 오므려야 닫힘)
+    private var pinchStartedZoomed = false
     private weak var pinchPage: AssetPageViewController?
 
     @objc private func pinchedClose(_ gesture: UIPinchGestureRecognizer) {
@@ -2033,8 +2035,10 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             pinchStart = point
             pinchLastScale = gesture.scale
             pinchShrinking = false
+            pinchStartedZoomed = currentPage?.isZoomed ?? false
         case .changed:
             if pinchDriver == nil {
+                guard !pinchStartedZoomed else { return }
                 // 원래 크기에서 오므릴 때만 (확대 중이거나 정보가 열려 있으면 사진 확대가 맡음)
                 guard gesture.scale < 0.97, gesture.numberOfTouches >= 2, let page = currentPage, !page.isZoomed,
                       !infoShown, dismissDriver == nil else { return }
