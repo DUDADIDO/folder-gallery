@@ -74,6 +74,8 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
     private var livePhotoView: PHLivePhotoView?
     private var playerView: PlayerView?
     private let spinner = UIActivityIndicatorView(style: .medium)
+    /// iCloud 에서 받는 중·실패 표시 (가운데 아래)
+    private let cloudLabel = PaddedLabel()
     private var infoPanel: InfoPanelView?
     private var panelHeight: CGFloat?
     private(set) var infoProgress: CGFloat = 0
@@ -173,6 +175,21 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         imageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         mediaView.addSubview(imageView)
 
+        cloudLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        cloudLabel.textColor = .white
+        cloudLabel.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        cloudLabel.layer.cornerRadius = 12
+        cloudLabel.clipsToBounds = true
+        cloudLabel.numberOfLines = 0
+        cloudLabel.textAlignment = .center
+        cloudLabel.isHidden = true
+        cloudLabel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(cloudLabel)
+        NSLayoutConstraint.activate([
+            cloudLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            cloudLabel.topAnchor.constraint(equalTo: view.centerYAnchor, constant: 28),
+            cloudLabel.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -48),
+        ])
         spinner.hidesWhenStopped = true
         spinner.color = .gray   // 밝은 바탕·어두운 바탕 모두에서 보이게
         spinner.translatesAutoresizingMaskIntoConstraints = false
@@ -428,10 +445,36 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         let options = PHImageRequestOptions()
         options.deliveryMode = .opportunistic
         options.isNetworkAccessAllowed = true
+        options.progressHandler = { [weak self] progress, _, _, _ in self?.cloudProgress(progress) }
         requestID = PHImageManager.default().requestImage(for: asset, targetSize: target, contentMode: .aspectFit,
-                                                          options: options) { [weak self] image, _ in
-            guard let self, let image else { return }
+                                                          options: options) { [weak self] image, info in
+            guard let self else { return }
+            guard let image else { self.cloudFailure(info); return }
+            if (info?[PHImageResultIsDegradedKey] as? Bool) != true { DispatchQueue.main.async { self.showCloud(nil) } }
             self.showSharper(image)
+        }
+    }
+
+    /// iCloud 진행·실패 글자 (메인 줄에서)
+    private func showCloud(_ text: String?) {
+        cloudLabel.text = text
+        cloudLabel.isHidden = text == nil
+    }
+
+    private func cloudProgress(_ progress: Double) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.showCloud(progress < 1 ? "iCloud에서 받는 중 \(Int(progress * 100))%" : nil)
+        }
+    }
+
+    /// 요청 결과의 오류를 글자로 (받기 실패 원인을 폰에서 바로 보이게)
+    private func cloudFailure(_ info: [AnyHashable: Any]?) {
+        guard let info, (info[PHImageCancelledKey] as? Bool) != true else { return }
+        if let error = info[PHImageErrorKey] as? NSError {
+            DispatchQueue.main.async { [weak self] in
+                self?.showCloud("iCloud에서 받지 못했어요 (\(error.domain) \(error.code))\n\(error.localizedDescription)")
+            }
         }
     }
 
@@ -518,12 +561,14 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         let options = PHVideoRequestOptions()
         options.isNetworkAccessAllowed = true
         options.deliveryMode = .automatic
-        videoRequestID = PHImageManager.default().requestPlayerItem(forVideo: asset, options: options) { [weak self] item, _ in
+        options.progressHandler = { [weak self] progress, _, _, _ in self?.cloudProgress(progress) }
+        videoRequestID = PHImageManager.default().requestPlayerItem(forVideo: asset, options: options) { [weak self] item, info in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.videoRequestID = PHInvalidImageRequestID
                 self.spinner.stopAnimating()
                 guard let item else {
+                    self.cloudFailure(info)
                     self.videoFailed = true
                     self.onPlaybackChange?()
                     return
