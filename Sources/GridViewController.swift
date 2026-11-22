@@ -3846,7 +3846,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // 격자 바로 밑에 따로 붙임 (격자의 배경 뷰 자리는 빈 목록 글자가 씀). 핀치 중 격자에 걸린 변형도 똑같이
         if metal.superview !== view, collectionView.superview === view { view.insertSubview(metal, belowSubview: collectionView) }
         let grid = gridFrame
-        if metal.bounds.size != grid.size { metal.bounds = CGRect(origin: .zero, size: grid.size) }
+        if metal.bounds.size != grid.size {
+            metal.bounds = CGRect(origin: .zero, size: grid.size)
+            // 그릴 판 크기도 바로 (다음 레이아웃까지 기다리면 첫 그림을 못 그리고 빈 판이 보임)
+            metal.drawableSize = CGSize(width: grid.size.width * metal.contentScaleFactor, height: grid.size.height * metal.contentScaleFactor)
+        }
         if metal.center != collectionView.center { metal.center = collectionView.center }
         if metal.transform != collectionView.transform { metal.transform = collectionView.transform }
         if metalSlotsVersion != list.version || metalSlots.count != list.count {
@@ -4040,7 +4044,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 let side = GridMetalView.hiTile
                 Thumbs.manager.requestImage(for: asset, targetSize: CGSize(width: side, height: side), contentMode: .aspectFill,
                                             options: GridViewController.metalBigOptions) { image, _ in
-                    let made = image?.cgImage.flatMap { GridViewController.squarePixels($0, side: side) }
+                    let made = image.flatMap(GridViewController.upright).flatMap { GridViewController.squarePixels($0, side: side) }
                     DispatchQueue.main.async {
                         self?.metalHiPending.remove(slot)
                         arrived(slot, made, side)
@@ -4055,7 +4059,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             let side = GridMetalView.bigTile
             Thumbs.manager.requestImage(for: list[index], targetSize: CGSize(width: side, height: side), contentMode: .aspectFill,
                                         options: GridViewController.metalBigOptions) { [weak self] image, _ in
-                guard let cg = image?.cgImage else {
+                guard let cg = image.flatMap(GridViewController.upright) else {
                     DispatchQueue.main.async { self?.metalBigPending.remove(slot) }
                     return
                 }
@@ -4085,7 +4089,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             let side = GridMetalView.fullTile
             Thumbs.manager.requestImage(for: list[index], targetSize: CGSize(width: side, height: side), contentMode: .aspectFit,
                                         options: GridViewController.metalBigOptions) { [weak self] image, _ in
-                guard let cg = image?.cgImage else {
+                guard let cg = image.flatMap(GridViewController.upright) else {
                     DispatchQueue.main.async { self?.metalFullPending.remove(slot) }
                     return
                 }
@@ -4108,6 +4112,18 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         }
     }
     private var metalFullPending = Set<Int32>()
+
+    /// 사진 앱이 준 그림을 똑바로 선 CGImage 로 (회전 정보가 붙은 그림은 CGImage 만 쓰면 눕거나 뒤집힘)
+    static func upright(_ image: UIImage) -> CGImage? {
+        guard image.imageOrientation != .up else { return image.cgImage }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale),
+                                       format: format).image { _ in
+            image.draw(in: CGRect(x: 0, y: 0, width: image.size.width * image.scale, height: image.size.height * image.scale))
+        }.cgImage
+    }
 
     /// 핀치가 셀로 끝난 뒤 Metal 그림을 셀 위에 잠깐 두는 중 (셀 그림이 다 오면 사라짐)
     private var metalHandoff: (start: CFTimeInterval, link: CADisplayLink)?

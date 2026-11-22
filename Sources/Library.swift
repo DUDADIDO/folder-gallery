@@ -1401,7 +1401,11 @@ final class GridMetalView: MTKView, MTKViewDelegate {
         framebufferOnly = true
         isPaused = true
         enableSetNeedsDisplay = false
-        isOpaque = true
+        // 불투명 판은 아직 그린 적 없는 순간 검게 보임 → 투명 가능하게 (그린 뒤엔 바탕색으로 꽉 채움)
+        isOpaque = false
+        layer.isOpaque = false
+        backgroundColor = .clear
+        clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         isUserInteractionEnabled = false
         delegate = self
         // 칸 셀이 빠지고 들어오는 것과 같은 프레임에 나오게 (안 그러면 한 프레임 하얗게 번쩍임)
