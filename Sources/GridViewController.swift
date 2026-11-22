@@ -2241,9 +2241,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         #endif
         if customBarHold, scrollView === collectionView {
             customBarHold = false
-            // 넘길 때 [년 | 월 | 전체] 를 붙여 둠 (위로 스크롤하면 시스템이 줄이며 한 줄로 합침)
-            showAccessory(true)
             updateModeBar()
+            syncAccessoryWithTabBar()
         }
         guard tabsRequested else { return }
         tabsRequested = false
@@ -2563,10 +2562,59 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     /// 탭 막대가 동그라미로 줄어 [년 | 월 | 전체] 가 옆에 붙어 있는 상태
     var tabBarIsMinimized: Bool {
-        if #available(iOS 26.0, *), nativeAccessory != nil {
-            return accessorySegments.traitCollection.tabAccessoryEnvironment == .inline
+        guard let bar = tabBarController?.tabBar else { return false }
+        return GridViewController.isMinimized(bar) ?? false
+    }
+
+    /// 순정 PhotosUI: tabBar._isMinimized 일 때만 [년 | 월 | 전체] 를 보임 (혼자 쓰는 앱이라 내부 API 사용).
+    /// 순정은 _minimizedStateDidChangeHandler 로 받지만 UIKit 이 이미 쓰고 있어 덮어쓰면 죽음 → 스크롤 프레임마다 읽음
+    /// tabBar._isMinimized 는 사진 앱만 부를 수 있게 막혀 있음. 안에서 하는 일(탭 막대가 가진 모프 객체의
+    /// currentMorphTarget == 2)을 그대로 읽음
+    private static var morphIvar: Ivar?
+    private static var morphSearched = false
+
+    static func isMinimized(_ bar: UITabBar) -> Bool? {
+        let sel = NSSelectorFromString("currentMorphTarget")
+        if !morphSearched {
+            morphSearched = true
+            var cls: AnyClass? = UITabBar.self
+            outer: while let c = cls, c != UIView.self {
+                var count: UInt32 = 0
+                if let list = class_copyIvarList(c, &count) {
+                    defer { free(list) }
+                    for i in 0..<Int(count) {
+                        let ivar = list[i]
+                        guard let type = ivar_getTypeEncoding(ivar), String(cString: type).hasPrefix("@") else { continue }
+                        if let value = object_getIvar(bar, ivar) as? NSObject, value.responds(to: sel) {
+                            morphIvar = ivar
+                            break outer
+                        }
+                    }
+                }
+                cls = class_getSuperclass(c)
+            }
         }
-        return false
+        guard let ivar = morphIvar, let morph = object_getIvar(bar, ivar) as? NSObject, morph.responds(to: sel) else { return nil }
+        typealias Getter = @convention(c) (AnyObject, Selector) -> Int
+        return unsafeBitCast(morph.method(for: sel), to: Getter.self)(morph, sel) == 2
+    }
+
+    /// 탭 막대가 줄어 있으면 붙이고, 펴졌으면 그 자리에서 흐려지게 뺌 (펴진 막대 위로 올라가 두 줄이 되지 않게)
+    private func syncAccessoryWithTabBar() {
+        guard usesNativeModeBar, #available(iOS 26.0, *), let tabs = tabBarController, nativeAccessory != nil,
+              let nav = navigationController, tabs.selectedViewController === nav, nav.topViewController === self,
+              view.window != nil, !isPinching else { return }
+        let want = tabBarIsMinimized && moments == nil && !shortContent && !customBarHold && !selecting
+        if want {
+            showAccessory(true)
+        } else if tabs.bottomAccessory != nil {
+            fadeOutAccessoryInPlace()
+        }
+    }
+
+    /// 줄어든 탭 막대(동그라미)를 누름: 시스템이 펴기 전에 [년 | 월 | 전체] 를 빼서 그 자리에서 흐려지게 (순정)
+    func tabBarWillExpandFromTap() {
+        syncAccessoryWithTabBar()
     }
 
     private func installNativeModeBar() {
@@ -2583,20 +2631,20 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 accessorySegments.centerYAnchor.constraint(equalTo: holder.centerYAnchor),
             ])
             nativeAccessory = UITabAccessory(contentView: holder)
+            accessoryHolder = holder
             // 탭 막대가 펴지면(맨 아래 도착·동그라미 누름) [년 | 월 | 전체] 를 뺌. 순정은 펴진 탭 막대 위에 따로 막대가 없음
             holder.registerForTraitChanges([UITraitTabAccessoryEnvironment.self]) { [weak self] (view: UIView, _: UITraitCollection) in
-                guard let self, view.traitCollection.tabAccessoryEnvironment == .regular,
-                      !self.accessoryAlwaysNeeded else { return }
-                // 위로 넘기는 중에는 그대로 둠: 막 붙였을 때(탭 막대가 아직 안 줄어듦)도 여기로 와서,
-                // 빼면 다음 프레임에 또 붙이고 빼기를 되풀이해 스크롤이 느려짐. 멈추면 그때 봄
-                if self.scrollingUp, self.collectionView.isTracking || self.collectionView.isDecelerating { return }
-                self.showAccessory(false)
+                guard let self else { return }
+                if view.traitCollection.tabAccessoryEnvironment == .inline {
+                    // 동그라미 옆에 붙은 자리 (펴질 때 그 자리에서 흐려지게 쓰려고)
+                    DispatchQueue.main.async { self.rememberInlineAccessoryFrame() }
+                } else {
+                    self.syncAccessoryWithTabBar()
+                }
             }
         }
-        // 처음(맨 아래)엔 펴진 탭 막대만. 위로 스크롤해 줄어들 때 붙임. 사진 보기에서 돌아오면 있던 대로
-        if moments == nil && !shortContent && !customBarHold {
-            showAccessory(tabBarIsMinimized || accessoryWasShown)
-        }
+        // 순정: 탭 막대가 줄어 있을 때만 [년 | 월 | 전체]
+        syncAccessoryWithTabBar()
         accessoryWasShown = false
     }
 
@@ -2624,6 +2672,30 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     /// 붙여 둔 [년 | 월 | 전체] 를 펼친 탭 막대와 함께 두면 안 됨 (이제 짧은 목록·년·월은 우리 막대를 씀)
     private var accessoryAlwaysNeeded: Bool { false }
 
+    private weak var accessoryHolder: UIView?
+    private var inlineAccessoryFrame: CGRect?
+
+    private func rememberInlineAccessoryFrame() {
+        guard let holder = accessoryHolder, let window = holder.window, tabBarIsMinimized else { return }
+        // 유리 모양 바탕까지 들어가게 조금 넓게
+        inlineAccessoryFrame = holder.convert(holder.bounds, to: window).insetBy(dx: -4, dy: -6)
+    }
+
+    private func fadeOutAccessoryInPlace() {
+        guard #available(iOS 26.0, *), let tabs = tabBarController, tabs.bottomAccessory != nil else { return }
+        if let frame = inlineAccessoryFrame, let window = view.window,
+           let snapshot = window.resizableSnapshotView(from: frame, afterScreenUpdates: false, withCapInsets: .zero) {
+            snapshot.frame = frame
+            snapshot.isUserInteractionEnabled = false
+            window.addSubview(snapshot)
+            UIView.animate(withDuration: 0.2, delay: 0, options: [.curveEaseOut]) {
+                snapshot.alpha = 0
+            } completion: { _ in snapshot.removeFromSuperview() }
+        }
+        tabs.setBottomAccessory(nil, animated: false)
+        inlineAccessoryFrame = nil
+    }
+
     private func showAccessory(_ on: Bool) {
         guard #available(iOS 26.0, *), let tabs = tabBarController,
               let accessory = nativeAccessory as? UITabAccessory else { return }
@@ -2631,34 +2703,18 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         if tabs.bottomAccessory !== want { tabs.setBottomAccessory(want, animated: true) }
     }
 
-    private var lastOffsetForAccessory: CGFloat = 0
-    private var scrollingUp = false
 
-    /// 위로(옛 사진 쪽) 스크롤하기 시작하면 붙여 둠 → 시스템이 탭 막대를 줄이며 옆에 붙임
+    /// 스크롤 중 실제 탭 막대 상태를 따라감 (신호를 놓쳐도 맞게). 붙어 있는 자리도 기억
     private func trackScrollForAccessory() {
         if isPinching { return }
-        guard usesNativeModeBar, moments == nil, nativeAccessory != nil, collectionView.isTracking || collectionView.isDecelerating else {
-            lastOffsetForAccessory = collectionView?.contentOffset.y ?? 0
-            return
-        }
-        let y = collectionView.contentOffset.y
-        // 맨 아래 근처(끝에서 튕겨 돌아오는 것 포함)는 위로 가는 것으로 치지 않음:
-        // 거기서는 탭 막대가 펴져 있어서 붙이면 두 줄이 됨
-        let bottom = collectionView.contentSize.height - collectionView.bounds.height + collectionView.adjustedContentInset.bottom
-        if y < lastOffsetForAccessory - 2, y < bottom - 80 {
-            scrollingUp = true
-            showAccessory(true)
-        } else if y > lastOffsetForAccessory + 2 {
-            scrollingUp = false
-        }
-        lastOffsetForAccessory = y
+        guard usesNativeModeBar, moments == nil, nativeAccessory != nil else { return }
+        syncAccessoryWithTabBar()
+        if tabBarIsMinimized { rememberInlineAccessoryFrame() }
     }
 
-    /// 스크롤이 멈췄을 때 탭 막대가 펴져 있으면 [년 | 월 | 전체] 를 뺌 (순정: 펴진 탭 막대만)
+    /// 스크롤이 멈췄을 때 실제 탭 막대 상태로 맞춤
     private func dropAccessoryIfTabBarExpanded() {
-        guard usesNativeModeBar, #available(iOS 26.0, *), let tabs = tabBarController, tabs.bottomAccessory != nil,
-              accessorySegments.traitCollection.tabAccessoryEnvironment == .regular else { return }
-        showAccessory(false)
+        syncAccessoryWithTabBar()
     }
 
     /// 다른 탭으로 가면 그 탭에는 [년 | 월 | 전체] 가 없고 탭 막대도 줄어들지 않음

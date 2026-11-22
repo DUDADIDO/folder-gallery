@@ -119,15 +119,31 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
         libraryGrid?.scrollToLatest(animated: false)
     }
 
-    /// 순정처럼 지금 탭을 다시 누르면: 안쪽 화면이면 맨 처음 화면으로, 처음 화면이면 최신 사진(끝)으로 스크롤
-    func tabBarController(_ tabBarController: UITabBarController, shouldSelect viewController: UIViewController) -> Bool {
-        if viewController === tabBarController.selectedViewController,
-           let nav = viewController as? UINavigationController, nav.viewControllers.count == 1,
-           let grid = nav.topViewController as? GridViewController, !grid.tabBarIsMinimized {
-            // 줄어든 탭 막대(사진 아이콘 동그라미)를 누르면 그 자리에서 펴지기만 함 (순정)
-            grid.scrollToLatest(animated: true)
+    /// UITab 으로 꾸린 탭 막대(iOS 18+)는 이쪽으로 옴
+    @available(iOS 18.0, *)
+    func tabBarController(_ tabBarController: UITabBarController, shouldSelectTab tab: UITab) -> Bool {
+        if tab === tabBarController.selectedTab, let vc = tab.viewController {
+            reselect(vc)
         }
         return true
+    }
+
+    /// 순정처럼 지금 탭을 다시 누르면: 안쪽 화면이면 맨 처음 화면으로, 처음 화면이면 최신 사진(끝)으로 스크롤
+    func tabBarController(_ tabBarController: UITabBarController, shouldSelect viewController: UIViewController) -> Bool {
+        if viewController === tabBarController.selectedViewController { reselect(viewController) }
+        return true
+    }
+
+    private func reselect(_ viewController: UIViewController) {
+        if let nav = viewController as? UINavigationController, nav.viewControllers.count == 1,
+           let grid = nav.topViewController as? GridViewController {
+            if grid.tabBarIsMinimized {
+                // 줄어든 탭 막대(사진 아이콘 동그라미)를 누르면 그 자리에서 펴지기만 함 (순정)
+                grid.tabBarWillExpandFromTap()
+            } else {
+                grid.scrollToLatest(animated: true)
+            }
+        }
     }
 
     /// 검색에서 앨범을 고름: 앨범 탭에서 그 앨범을 엶
