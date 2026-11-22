@@ -5400,6 +5400,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             let viewer = ViewerViewController(list: list, index: flat, folderID: folder.id,
                                               newestFirst: newestFirst, sourceAlbumID: folder.albumID)
             viewer.fallbackBounds = view.bounds
+            viewer.listProvider = { [weak self] in
+                guard let self else { return nil }
+                return self.arranged(Library.shared.list(for: self.listID, newestFirst: self.newestFirst))
+            }
             // 열고 닫는 전환은 내비게이션 delegate(PhotoNavigationDelegate)의 우리 전환:
             // 사진만 이 칸에서 화면에 맞춘 자리로 커지고, 둘레(바탕·줄)는 제자리에서 서서히 (막대는 시스템이 숨기고 보임).
             // 시스템 확대 전환(preferredTransition = .zoom)은 보기 화면 전체를 카드처럼 키워서 쓰지 않음

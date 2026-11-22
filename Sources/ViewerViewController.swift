@@ -1169,6 +1169,9 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
 
     /// 화면이 아직 안 만들어졌을 때 확대 전환이 쓸 크기 (여는 쪽에서 채움)
     var fallbackBounds: CGRect = .zero
+    /// 보관함이 바뀌었을 때 격자와 같은 순서(사용자 설정 순서·필터 포함)로 목록을 다시 받음.
+    /// 없으면 날짜 순 목록 (그러면 사용자 설정 순서 앨범에서 넘기던 순서가 뒤집혀 보임)
+    var listProvider: (() -> AssetList?)?
     /// 아래로 끌어 닫는 중인 우리 전환
     private var dismissDriver: PhotoTransitionAnimator?
 
@@ -2284,7 +2287,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             libraryChangePending = true
             return
         }
-        let new = Library.shared.list(for: folderID, newestFirst: newestFirst)
+        let new = listProvider?() ?? Library.shared.list(for: folderID, newestFirst: newestFirst)
         if new.version == list.version {
             // 들어 있는 사진·순서는 같음: 새 값(즐겨찾기 등)만 받아 둠
             list = new
