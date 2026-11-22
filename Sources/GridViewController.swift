@@ -131,8 +131,8 @@ final class AssetCell: UICollectionViewCell {
         }
         if let badge = badgeView, !badge.isHidden {
             // 칸이 작으면 체크도 작게 (순정: 15·31칸에서는 칸 크기에 맞춰 줄어듦)
-            let side = min(22, max(10, (bounds.width * 0.55).rounded()))
-            let margin: CGFloat = side < 22 ? 2 : 4
+            let side = min(21.67, max(10, (bounds.width * 0.55).rounded()))
+            let margin: CGFloat = side < 21.67 ? 2 : 4
             badge.frame = CGRect(x: bounds.width - margin - side, y: bounds.height - margin - side, width: side, height: side)
             badge.layer.cornerRadius = side / 2
         }
@@ -173,6 +173,22 @@ final class AssetCell: UICollectionViewCell {
     }
 
     /// 순정 iOS 27: 고르지 않은 칸에는 아무 표시 없음. 고른 칸만 밝게 + 흰 테두리 파란 체크
+    /// 순정 PXSelectionBadgeUIViewTile (badge_sel.png 측정): 지름 21.67 원, 흰 테두리 1.33, 안은 systemBlue(0,136,255), 흰 체크
+    static let selectedBadge: UIImage = {
+        let side: CGFloat = 21.67, ring: CGFloat = 1.33
+        return UIGraphicsImageRenderer(size: CGSize(width: side, height: side)).image { _ in
+            UIColor.white.setFill()
+            UIBezierPath(ovalIn: CGRect(x: 0, y: 0, width: side, height: side)).fill()
+            UIColor.systemBlue.setFill()
+            UIBezierPath(ovalIn: CGRect(x: ring, y: ring, width: side - ring * 2, height: side - ring * 2)).fill()
+            let config = UIImage.SymbolConfiguration(pointSize: 10.5, weight: .bold)
+            if let check = UIImage(systemName: "checkmark", withConfiguration: config)?.withTintColor(.white, renderingMode: .alwaysOriginal) {
+                let s = check.size
+                check.draw(in: CGRect(x: (side - s.width) / 2, y: (side - s.height) / 2, width: s.width, height: s.height))
+            }
+        }
+    }()
+
     private func updateBadge() {
         let on = selecting && isSelected
         // 안 고른 칸은 표시가 처음부터 없으면 만들지 않음
@@ -183,10 +199,8 @@ final class AssetCell: UICollectionViewCell {
         // 순정: 고른 비디오는 길이 대신 체크만
         durationView?.alpha = on ? 0 : 1
         guard on else { return }
-        let config = UIImage.SymbolConfiguration(paletteColors: [.white, .systemBlue])
-            .applying(UIImage.SymbolConfiguration(pointSize: 19, weight: .regular))
-        badge.image = UIImage(systemName: "checkmark.circle.fill", withConfiguration: config)
-        badge.backgroundColor = .white
+        badge.image = AssetCell.selectedBadge
+        badge.backgroundColor = .clear
         // 칸 크기에 맞춰 줄어들게 (크기는 layoutSubviews 에서)
         badge.contentMode = .scaleAspectFit
     }
@@ -1174,9 +1188,57 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     private func scrollStopped() {
+        preheatRegimeBefore = scrollRegime
         scrollRegime = 0
         scrollSample = nil
         regimeCandidate = (0, 0)
+        stockPreheat()
+    }
+
+    // MARK: 순정 미리 불러오기 (PXGTextureManagerPreheatingStrategy defaultPreheatingStrategy)
+    // 보이는 곳 위아래로 같은 거리(멈춤 400 · 보통 200 · 빠름 100pt, 방향 치우침 없음)를 미리 받아 둠.
+    // 속도 단계 1 은 직전이 2 이상이면 200 (감속 중). 빠져나간 사진은 취소
+
+    private var preheatRegimeBefore = 0
+    private var preheated = Set<Int>()
+    private var preheatSize = CGSize.zero
+
+    private func stockPreheat() {
+        guard collectionView != nil, !isDense, gridLayout.zoom == nil, !list.isEmpty else {
+            if !preheated.isEmpty { stopPreheat(preheated); preheated.removeAll() }
+            return
+        }
+        let offset: CGFloat
+        switch scrollRegime {
+        case 0, 1: offset = (scrollRegime == 1 && preheatRegimeBefore >= 2) ? 200 : 400
+        case 2: offset = 200
+        default: offset = 100
+        }
+        if scrollRegime >= 2 { preheatRegimeBefore = scrollRegime }
+        let rect = collectionView.bounds.insetBy(dx: 0, dy: -offset)
+        var wanted = Set<Int>()
+        for attributes in gridLayout.layoutAttributesForElements(in: rect) ?? [] where attributes.representedElementCategory == .cell {
+            let path = attributes.indexPath
+            guard path.section < sections.count, path.item < sections[path.section].range.count else { continue }
+            wanted.insert(sections[path.section].range.lowerBound + path.item)
+        }
+        if preheatSize != thumbSize {
+            stopPreheat(preheated)
+            preheated.removeAll()
+            preheatSize = thumbSize
+        }
+        let added = wanted.subtracting(preheated), removed = preheated.subtracting(wanted)
+        if !removed.isEmpty { stopPreheat(removed) }
+        if !added.isEmpty {
+            let assets = added.sorted().compactMap { $0 < list.count ? list[$0] : nil }
+            Thumbs.manager.startCachingImages(for: assets, targetSize: thumbSize, contentMode: .aspectFill, options: Thumbs.options)
+        }
+        preheated = wanted
+    }
+
+    private func stopPreheat(_ indexes: Set<Int>) {
+        let assets = indexes.sorted().compactMap { $0 < list.count ? list[$0] : nil }
+        Thumbs.manager.stopCachingImages(for: assets, targetSize: preheatSize, contentMode: .aspectFill, options: Thumbs.options)
     }
 
     /// 순정(보관함 strategy 1):
@@ -1356,7 +1418,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         collectionView.backgroundColor = .clear
         collectionView.dataSource = self
         collectionView.delegate = self
-        collectionView.prefetchDataSource = self
+        // 미리 불러오기는 순정 방식(stockPreheat)으로. UIKit 의 미리 불러오기는 끔
         collectionView.alwaysBounceVertical = true
         collectionView.allowsSelection = true
         collectionView.allowsMultipleSelection = false
@@ -1584,10 +1646,12 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 let rowFlat = column == 0 ? start.flat : min(list.count - 1, start.flat + columns - column)
                 guard let rowPath = indexPath(forFlat: rowFlat),
                       let frame = gridLayout.layoutAttributesForItem(at: rowPath)?.frame else { continue }
-                // 순정 캡처: 63pt 떨어진 것은 안 보이고 76pt 떨어진 것은 보임
-                guard frame.minY - lastY >= 70 * zoomScale else { continue }
-                lastY = frame.minY
-                shownChips.append((flat: start.flat, year: start.year, month: start.month, y: frame.minY - 4))
+                // 순정 PXZoomableInlineHeadersLayout: 칩은 그 달 첫 줄 위에서 8pt 안쪽(headerOffsetY 8),
+                // 앞에 남긴 칩의 아래 끝과 이 칩의 위 끝 사이가 50pt 보다 좁으면 뺌 (칩 높이 28 → 위 끝끼리 78)
+                let top = frame.minY + 8
+                guard shownChips.isEmpty || top - lastY >= (28 + 50) * zoomScale else { continue }
+                lastY = top
+                shownChips.append((flat: start.flat, year: start.year, month: start.month, y: top))
             }
         }
         let visible = collectionView.bounds
@@ -1603,28 +1667,34 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             var y = entry.y
             if index == sticky {
                 y = pinY
-                if index + 1 < shownChips.count { y = min(y, shownChips[index + 1].y - height - 4) }
+                // 다음 칩이 오면 밀려 올라감
+                if index + 1 < shownChips.count { y = min(y, shownChips[index + 1].y - height) }
             }
             guard y + height > visible.minY - 40, y < visible.maxY + 40 else { continue }
             keep.insert(entry.flat)
             let chip = boundaryChips[entry.flat] ?? {
                 let label = ChipLabel()
                 label.insets = UIEdgeInsets(top: 3, left: 8, bottom: 3, right: 8)   // 순정 좌우 8
-                label.font = .systemFont(ofSize: 17, weight: .semibold)
+                // 순정: Body 글꼴 굵게 + 촘촘한 줄 간격(특성 0x8002), 큰 글씨는 XL 까지. 해·달 같은 글꼴·같은 색
+                let font = GridViewController.chipFont
+                label.font = font
                 label.textColor = .label
                 label.backgroundColor = UIColor.systemBackground.withAlphaComponent(0.9)   // 순정 zoomingHeaderTintOpacity
                 label.layer.cornerRadius = 10
                 label.layer.cornerCurve = .continuous
                 label.clipsToBounds = true
+                // 순정 날짜 글: 해 "yyyy", 달 "MMM"(홀로 쓰는 꼴) 템플릿, 해와 달 사이 4pt
+                let year = GridViewController.chipYear(entry.year)
                 if entry.month > 0 {
-                    // 순정: 해는 흐리게, 달은 굵게
-                    let text = NSMutableAttributedString(string: "\(entry.year)년 ", attributes: [
-                        .font: UIFont.systemFont(ofSize: 17, weight: .regular), .foregroundColor: UIColor.secondaryLabel])
-                    text.append(NSAttributedString(string: "\(entry.month)월", attributes: [
-                        .font: UIFont.systemFont(ofSize: 17, weight: .semibold), .foregroundColor: UIColor.label]))
+                    let text = NSMutableAttributedString(string: year, attributes: [.font: font, .foregroundColor: UIColor.label])
+                    // 4pt 는 해의 마지막 글자 뒤에만
+                    let last = (year as NSString).rangeOfComposedCharacterSequence(at: max(0, (year as NSString).length - 1))
+                    text.addAttribute(.kern, value: 4, range: last)
+                    text.append(NSAttributedString(string: GridViewController.chipMonth(entry.year, entry.month),
+                                                   attributes: [.font: font, .foregroundColor: UIColor.label]))
                     label.attributedText = text
                 } else {
-                    label.text = "\(entry.year)년"
+                    label.text = year
                 }
                 label.sizeToFit()
                 label.layer.zPosition = 10
@@ -1642,6 +1712,32 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         }
     }
     private var shownChips: [(flat: Int, year: Int, month: Int, y: CGFloat)] = []
+
+    static let chipFont: UIFont = {
+        let traits = UITraitCollection(preferredContentSizeCategory: min(UIApplication.shared.preferredContentSizeCategory, .extraLarge))
+        let base = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .body, compatibleWith: traits)
+        let descriptor = base.withSymbolicTraits([.traitBold, .traitTightLeading]) ?? base
+        return UIFont(descriptor: descriptor, size: 0)
+    }()
+
+    private static let chipYearFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("yyyy")
+        return f
+    }()
+    private static let chipMonthFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("LLL")   // MMM 의 홀로 쓰는 꼴
+        return f
+    }()
+    static func chipYear(_ year: Int) -> String {
+        guard let date = Calendar.current.date(from: DateComponents(year: year, month: 7, day: 1)) else { return "\(year)" }
+        return chipYearFormatter.string(from: date)
+    }
+    static func chipMonth(_ year: Int, _ month: Int) -> String {
+        guard let date = Calendar.current.date(from: DateComponents(year: year, month: month, day: 1)) else { return "\(month)" }
+        return chipMonthFormatter.string(from: date)
+    }
     private var shownChipsKey: (version: Int, columns: Int, width: CGFloat) = (-1, 0, 0)
     private var chipsByMonth = false
 
@@ -2494,6 +2590,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        if scrollView === collectionView { stockPreheat() }
         guard isRoot, scrollView === collectionView else { return }
         updateScrollRegime()
         trackScrollForAccessory()
@@ -3080,7 +3177,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let minY = -inset.top
         let maxY = max(minY, collectionView.contentSize.height + inset.bottom - collectionView.bounds.height)
         let now = CACurrentMediaTime()
-        let dt = dragScrollLast > 0 ? min(0.05, now - dragScrollLast) : 1.0 / 60
+        let dt = dragScrollLast > 0 ? min(0.25, now - dragScrollLast) : 1.0 / 60   // 순정 최대 0.25초
         dragScrollLast = now
         let y = min(max(minY, collectionView.contentOffset.y + dragScrollSpeed * CGFloat(dt)), maxY)
         collectionView.contentOffset.y = y
@@ -3160,17 +3257,23 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     /// 손가락 아래의 사진 (사이 틈이나 머리글 위면 가장 가까운 사진)
+    /// 손가락 밑에 칸이 없을 때 (순정 PXSwipeSelectionManager): 같은 줄에서 손가락 앞(왼쪽)의 가장 가까운 칸,
+    /// 없으면 손가락 위쪽 줄의 마지막 칸
     private func nearestItem(to point: CGPoint) -> IndexPath? {
         if let path = itemPath(at: point), !isAddTile(path) { return path }
-        var best: (path: IndexPath, distance: CGFloat)?
+        var leading: (path: IndexPath, x: CGFloat)?
+        var above: (path: IndexPath, y: CGFloat, x: CGFloat)?
         for path in collectionView.indexPathsForVisibleItems where !isAddTile(path) {
             guard let frame = gridLayout.layoutAttributesForItem(at: path)?.frame else { continue }
-            let dx = max(frame.minX - point.x, 0, point.x - frame.maxX)
-            let dy = max(frame.minY - point.y, 0, point.y - frame.maxY)
-            let distance = dx * dx + dy * dy
-            if best == nil || distance < (best?.distance ?? 0) { best = (path, distance) }
+            if frame.minY <= point.y, point.y <= frame.maxY, frame.maxX <= point.x {
+                if leading == nil || frame.minX > leading!.x { leading = (path, frame.minX) }
+            } else if frame.maxY <= point.y {
+                if above == nil || frame.minY > above!.y || (frame.minY == above!.y && frame.minX > above!.x) {
+                    above = (path, frame.minY, frame.minX)
+                }
+            }
         }
-        return best?.path
+        return leading?.path ?? above?.path
     }
 
     private func updatePinch(_ gesture: UIPinchGestureRecognizer) {

@@ -850,6 +850,10 @@ enum Thumbs {
         options.deliveryMode = .opportunistic
         options.resizeMode = .fast
         options.isNetworkAccessAllowed = true
+        // 순정 PXPhotoKitUIMediaProvider _setupRequestOptions: 흐린 그림 2장까지, BGRA 선호(loadingMode 0x40000)
+        options.setValue(2, forKey: "opportunisticDegradedImagesToReturn")
+        let mode = (options.value(forKey: "loadingMode") as? Int) ?? 0
+        options.setValue(mode | 0x40000, forKey: "loadingMode")
         return options
     }()
 }
