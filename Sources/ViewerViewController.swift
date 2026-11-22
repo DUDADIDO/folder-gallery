@@ -53,7 +53,18 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
     var onPlaybackChange: (() -> Void)?
     /// 영상 소리 끔 (보기 화면을 닫아도 앱이 켜져 있는 동안 기억)
     /// 순정처럼 처음엔 소리 없이 재생. 한 번 켜면 앱을 끌 때까지 켜진 채로
-    static var videoMuted = true
+    static var videoMuted = true {
+        didSet { observeBackgroundForMute() }
+    }
+    /// 순정 PXVideoMuteController: 앱이 뒤로 가면 음소거 상태를 처음으로 되돌림
+    private static var muteObserver: NSObjectProtocol?
+    private static func observeBackgroundForMute() {
+        guard muteObserver == nil else { return }
+        muteObserver = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification,
+                                                              object: nil, queue: .main) { _ in
+            videoMuted = true
+        }
+    }
 
     private let pageScroll = UIScrollView()   // 정보 모드에서 사진 + 정보를 한 장으로 세로 스크롤
     private let mediaClip = UIView()          // 사진이 보이는 영역 (정보 모드에서 위쪽으로 줄어듦)
@@ -238,9 +249,12 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         return view.bounds.size
     }
 
-    /// 정보를 다 열었을 때 사진이 차지하는 위쪽 (화면 맨 위부터 46%)
+    /// 정보를 다 열었을 때 사진 자리 (순정 PUOneUpViewControllerSpec prefersSquareImageInDetails:
+    /// 세로 화면은 폭만큼의 정사각형, 높이의 절반까지 (squareImageCapToHalfHeight). 가로 화면은 위 30%)
     private var infoMediaRect: CGRect {
-        CGRect(x: 0, y: 0, width: view.bounds.width, height: (view.bounds.height * 0.46).rounded())
+        let b = view.bounds
+        let height = b.height >= b.width ? min(b.width, b.height / 2) : (b.height * 0.3)
+        return CGRect(x: 0, y: 0, width: b.width, height: height.rounded())
     }
 
     /// 정보 진행도(0: 사진만 ~ 1: 사진은 위쪽을 꽉, 아래에 정보)에 맞춰 자리를 잡음
@@ -417,9 +431,34 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         requestID = PHImageManager.default().requestImage(for: asset, targetSize: target, contentMode: .aspectFit,
                                                           options: options) { [weak self] image, _ in
             guard let self, let image else { return }
-            if let current = self.imageView.image,
-               current.size.width * current.scale >= image.size.width * image.scale { return }
+            self.showSharper(image)
+        }
+    }
+
+    /// 순정 fullQualityCrossfadeBehavior: 낮은 화질 → 높은 화질은 0.8초 겹쳐 바뀜
+    private func showSharper(_ image: UIImage) {
+        guard let current = imageView.image else {
+            imageView.image = image
+            return
+        }
+        guard current.size.width * current.scale < image.size.width * image.scale else { return }
+        UIView.transition(with: imageView, duration: 0.8, options: [.transitionCrossDissolve, .allowUserInteraction]) {
             self.imageView.image = image
+        }
+    }
+
+    /// 순정: 확대하면 원본 화질로 (FigPhotoTiledLayer). 우리는 화면 2.5배를 넘게 확대했을 때 원본을 한 번 받음
+    private var fullRequested = false
+    func loadFullResolutionIfNeeded() {
+        guard !fullRequested, zoomScroll.zoomScale > 2.5, !isVideo else { return }
+        fullRequested = true
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .highQualityFormat
+        options.isNetworkAccessAllowed = true
+        PHImageManager.default().requestImage(for: asset, targetSize: PHImageManagerMaximumSize, contentMode: .aspectFit,
+                                              options: options) { [weak self] image, _ in
+            guard let self, let image else { return }
+            self.showSharper(image)
         }
     }
 
@@ -585,6 +624,10 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         scrollView === zoomScroll ? mediaView : nil
     }
 
+    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        loadFullResolutionIfNeeded()
+    }
+
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         guard scrollView === zoomScroll, infoProgress <= 0 else { return }
         centerZoomContent(resetOffset: false)
@@ -646,7 +689,10 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
             }
             let x = clamp(point.x - width / 2, width, fit.minX, fit.maxX)
             let y = clamp(point.y - height / 2, height, fit.minY, fit.maxY)
-            zoomScroll.zoom(to: CGRect(x: x, y: y, width: width, height: height), animated: true)
+            // 순정: UIView 애니메이션 0.3초
+            UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseInOut, .allowUserInteraction]) {
+                self.zoomScroll.zoom(to: CGRect(x: x, y: y, width: width, height: height), animated: false)
+            } completion: { _ in self.loadFullResolutionIfNeeded() }
         }
     }
 
@@ -1238,8 +1284,9 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             videoControls.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 28),
             videoControls.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -28),
             videoControls.heightAnchor.constraint(equalToConstant: 48),
-            liveBadge.topAnchor.constraint(equalTo: guide.topAnchor, constant: 8),
-            liveBadge.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 16),
+            // 순정 배지 줄: 위 12, 옆 최소 20
+            liveBadge.topAnchor.constraint(equalTo: guide.topAnchor, constant: 12),
+            liveBadge.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 20),
         ])
 
         let pan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
@@ -2013,7 +2060,8 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             pinchDriver?.update(pinchScale: gesture.scale,
                                 translation: CGPoint(x: point.x - pinchStart.x, y: point.y - pinchStart.y))
         case .ended:
-            endPinchClose(close: pinchShrinking || gesture.scale < 0.6)
+            // 순정: 마지막 배율 변화 방향(0.05 거름)만으로 정함
+            endPinchClose(close: pinchShrinking)
         case .cancelled, .failed:
             endPinchClose(close: false)
         default:
@@ -2036,7 +2084,8 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             pannedPage = currentPage
             panDismissing = gesture.velocity(in: view).y > 0
             panLastY = 0
-            panLastDirection = 0
+            // 순정: 처음 방향은 시작 속도로 (거의 안 움직이고 놓아도 아래로 시작했으면 닫힘)
+            panLastDirection = gesture.velocity(in: view).y > 0 ? 1 : -1
             // 끄는 동안 옆 사진으로 넘어가지 않게
             pagingScrollView?.isScrollEnabled = false
             if panDismissing {
@@ -2058,8 +2107,9 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             }
             guard let page = pannedPage, !page.isZoomed else { return }
             if panDismissing {
-                let progress = min(1, max(0, move.y) / 320)
-                let scale = 1 - progress * 0.3
+                // 순정 PXSwipeDownSettings: 200pt 동안 0.5배까지
+                let progress = min(1, max(0, move.y) / 200)
+                let scale = 1 - progress * 0.5
                 page.setDismissDrag(CGAffineTransform(translationX: move.x * 0.6, y: max(0, move.y)).scaledBy(x: scale, y: scale))
                 backdrop.alpha = 1 - progress
                 setChromeViewsAlpha(fade: 1 - progress)
@@ -2078,7 +2128,8 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
                 if !close { pagingScrollView?.isScrollEnabled = !infoShown }
                 driver.end(finish: close, velocity: gesture.velocity(in: view))
             } else if panDismissing {
-                if move.y > 110 || (move.y > 30 && speed > 900) {
+                if abs(move.y - panLastY) >= 5 { panLastDirection = move.y > panLastY ? 1 : -1 }
+                if panLastDirection > 0 {
                     navigationController?.popViewController(animated: true)
                 } else {
                     // 조금만 내렸다 놓음: 제자리로
