@@ -1829,41 +1829,205 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // 순정: 년·월에서 스크롤하지 않고 전체로 돌아오면 떠날 때 보던 자리 그대로
         if current == .all { savedGridOffset = collectionView.contentOffset }
         restoreGridOffset = (mode == .all && moments?.userScrolled == false) ? savedGridOffset : nil
-        // 전체 → 월은 보이던 사진들이 날 칸으로 빨려 들어가는 전용 전환
-        if moments == nil && mode == .months { setLibraryMode(.months); return }
-        // 지금 화면 가운데 사진
-        var anchor: (id: String, frame: CGRect, image: UIImage?, radius: CGFloat)?
-        var anchorContent: UIView?
+        // 기준(앵커): 순정 _createAnchorForTransitionToZoomLevel — 지금 화면에서 가장 눈에 띄는 묶음의 사진
+        var anchor: (id: String, frame: CGRect)?
         if let m = moments, let card = m.centerCard() {
-            anchor = (card.id, m.view.convert(card.frame, to: view), card.cell.image, card.cell.contentView.layer.cornerRadius)
-            anchorContent = card.cell.contentView
+            anchor = (card.id, m.view.convert(card.frame, to: view))
         } else if let tile = visibleGridTiles().first {
-            anchor = (tile.id, tile.frame, tile.image, 0)
-            if let path = indexPath(forAssetID: tile.id) { anchorContent = collectionView.cellForItem(at: path)?.contentView }
+            anchor = (tile.id, tile.frame)
         }
-        // 순정: 년에서 월로 돌아가면 년으로 가기 전에 보던 달로 (화면 가운데 연도가 아니라)
+        // 순정: 년에서 월로 돌아가면 년으로 가기 전에 보던 달로
         if current == .months, let id = anchor?.id { lastMonthAnchorID = id }
-        if current == .years, mode == .months, let id = lastMonthAnchorID, let a = anchor { anchor = (id, a.frame, a.image, a.radius) }
-        // 앞 화면을 그대로 찍음 (숨기고 찍으면 그 한 프레임이 실제 화면에 비어 보였음).
-        // 찍힌 그 사진은 날아가는 사진과 같은 길로 커지며 빨리 사라져 두 장으로 보이지 않음
-        _ = anchorContent
-        // 사진 칸들만 찍음 (화면 전체를 찍으면 아래 막대·큰 제목까지 같이 커져 두 겹으로 보였음)
+        if current == .years, mode == .months, let id = lastMonthAnchorID, let a = anchor { anchor = (id, a.frame) }
+        // 앞 화면의 사진들 (전체와 오갈 때 같은 사진끼리 짝지어 날아감)
+        var oldItems: [(id: String, frame: CGRect, image: UIImage?, radius: CGFloat)] = []
+        if let m = moments {
+            oldItems = m.visibleCards().map { ($0.id, m.view.convert($0.frame, to: view), $0.cell.image, $0.cell.contentView.layer.cornerRadius) }
+        } else {
+            oldItems = visibleGridTiles().map { ($0.id, $0.frame, $0.image, 0) }
+        }
         let beforeSource: UIView = moments?.view ?? collectionView
-        // 월 → 전체 (순정 녹화): 화면에 보이던 카드 사진마다 그 사진의 격자 칸으로 줄어들며 날아감
-        let covers: [(id: String, frame: CGRect, image: UIImage?, radius: CGFloat)] = (current == .months && mode == .all)
-            ? (moments?.visibleCovers().compactMap { c in
-                guard let m = moments else { return nil }
-                return (c.id, m.view.convert(c.frame, to: view), c.cell.image, c.cell.contentView.layer.cornerRadius)
-            } ?? []) : []
         let before = frozenImage(of: beforeSource)
+        stockSwitching = true
         setLibraryMode(mode) { [weak self] in
             guard let self else { return }
-            if !covers.isEmpty {
-                self.flyCoversToGrid(covers, anchorID: anchor?.id, before: before)
-            } else {
-                self.morphAnchor(anchor, before: before, to: mode, from: current)
+            self.stockSwitching = false
+            self.runStockModeTransition(from: current, to: mode, anchor: anchor, oldItems: oldItems, before: before)
+        }
+    }
+
+    /// setLibraryMode 의 예전 전용 전환(빨려 들어가기)을 끄고 순정 전환을 씀
+    private var stockSwitching = false
+    private var modeLink: CADisplayLink?
+    private var modeStep: ((CGFloat) -> Void)?
+    private var modeEnd: (() -> Void)?
+    private var modeStart: CFTimeInterval = 0
+
+    /// 순정 PXCuratedLibraryLayout 단계 전환 (PhotosUICore 디스어셈블):
+    ///  - 년↔월 (_PXCuratedLibraryLayoutZoomLevelChangeAnimationHelper): 기준 카드 → 짝 카드로 가는 고른 배율 변환
+    ///    (폭 비율, 0.5~2 로 묶음). 사라지는 쪽은 그 변환으로 날아가며 흐려지고(알파 = max(0, 1 − 속도·p)),
+    ///    나타나는 쪽은 반대 변환에서 제자리로 오며 짙어짐. 년 화면 자체는 움직이지 않고 흐려지기만 (속도 1.3, 월 1.4)
+    ///  - 전체↔년·월 (…ToOrFromAllPhotosAnimationHelper): 카드 화면은 1.25배로 커지며 흐려지고, 격자는 0.8배에서
+    ///    커지며 나타남(가운데 기준). 양쪽에 다 있는 사진은 카드 자리 ↔ 격자 칸으로 날아감 (모서리 카드값 ↔ 0)
+    ///  - 0.58초 (defaultZoomLevelTransitionAnimationDuration · transitionToOrFromAllPhotosAnimationDuration), 곡선 2 (ease-out)
+    private func runStockModeTransition(from old: LibraryMode, to new: LibraryMode,
+                                        anchor: (id: String, frame: CGRect)?,
+                                        oldItems: [(id: String, frame: CGRect, image: UIImage?, radius: CGFloat)],
+                                        before: UIView?) {
+        finishModeTransition()
+        let duration: CFTimeInterval = 0.58
+        // 새 화면을 기준 사진 자리로 맞춤
+        view.layoutIfNeeded()
+        moments?.view.layoutIfNeeded()
+        var newAnchor: CGRect?
+        if new == .all {
+            instantThumbs = true
+            if let offset = restoreGridOffset {
+                collectionView.layoutIfNeeded()
+                collectionView.setContentOffset(offset, animated: false)
+            } else if let id = anchor?.id {
+                reveal(assetID: id)
+            }
+            collectionView.layoutIfNeeded()
+            instantThumbs = false
+            if let id = anchor?.id, let path = indexPath(forAssetID: id), let cell = collectionView.cellForItem(at: path) {
+                newAnchor = cell.convert(cell.bounds, to: view)
+            }
+        } else if let m = moments, let id = anchor?.id, let at = list.index(ofID: id), let date = list[at].creationDate,
+                  let cell = m.focus(id: id, date: date) {
+            newAnchor = cell.convert(cell.bounds, to: view)
+        }
+        if new == .all { titleOverlay.alpha = 0 }
+        let newContent: UIView = new == .all ? collectionView : (moments?.view ?? collectionView)
+        let c = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+        // 화면 한 장은 가운데 기준으로 변환됨
+        func scaleAboutCenter(_ k: CGFloat) -> CGAffineTransform { CGAffineTransform(scaleX: k, y: k) }
+        // 화면 한 장(가운데 기준 변환)에 A→B 를 맞추는 변환
+        func mapping(_ a: CGRect, _ b: CGRect, _ k: CGFloat) -> CGAffineTransform {
+            CGAffineTransform(translationX: b.midX - c.x - k * (a.midX - c.x), y: b.midY - c.y - k * (a.midY - c.y)).scaledBy(x: k, y: k)
+        }
+        func lerp(_ a: CGAffineTransform, _ b: CGAffineTransform, _ p: CGFloat) -> CGAffineTransform {
+            CGAffineTransform(a: a.a + (b.a - a.a) * p, b: a.b + (b.b - a.b) * p, c: a.c + (b.c - a.c) * p,
+                              d: a.d + (b.d - a.d) * p, tx: a.tx + (b.tx - a.tx) * p, ty: a.ty + (b.ty - a.ty) * p)
+        }
+        func lerpRect(_ a: CGRect, _ b: CGRect, _ p: CGFloat) -> CGRect {
+            CGRect(x: a.minX + (b.minX - a.minX) * p, y: a.minY + (b.minY - a.minY) * p,
+                   width: a.width + (b.width - a.width) * p, height: a.height + (b.height - a.height) * p)
+        }
+        // 앞 화면 그림을 새 화면 위에 얹음 (큰 제목·아래 막대는 그 위)
+        if let before {
+            view.insertSubview(before, aboveSubview: newContent)
+            if titleOverlay.superview === view { view.insertSubview(titleOverlay, aboveSubview: before) }
+            view.bringSubviewToFront(modeBar)
+        }
+        var flyers: [(view: UIImageView, from: CGRect, to: CGRect, r0: CGFloat, r1: CGFloat, hidden: UIView?)] = []
+        // 흐려지는 속도: 년↔월은 년 1.3 · 월 1.4 (nonAnchorYears/MonthsFadeSpeed). 전체와 오갈 때는 1 (끝에서 0)
+        let toOrFromAll = old == .all || new == .all
+        let speedOld: CGFloat = toOrFromAll ? 1 : (old == .years ? 1.3 : 1.4)
+        let speedNew: CGFloat = toOrFromAll ? 1 : (new == .years ? 1.3 : 1.4)
+        var oldFrom = CGAffineTransform.identity, oldTo = CGAffineTransform.identity
+        var newFrom = CGAffineTransform.identity
+        if old == .all || new == .all {
+            // 전체 ↔ 카드: 카드 쪽 1.25배, 격자 쪽 0.8배 (가운데 기준)
+            if old == .all { oldTo = scaleAboutCenter(0.8); newFrom = scaleAboutCenter(1.25) }
+            else { oldTo = scaleAboutCenter(1.25); newFrom = scaleAboutCenter(0.8) }
+            // 같은 사진끼리: 카드 자리 ↔ 격자 칸
+            var newItems: [String: (frame: CGRect, content: UIView, radius: CGFloat)] = [:]
+            if new == .all {
+                for item in oldItems {
+                    guard let path = indexPath(forAssetID: item.id), let cell = collectionView.cellForItem(at: path) else { continue }
+                    newItems[item.id] = (cell.convert(cell.bounds, to: view), cell.contentView, 0)
+                }
+            } else if let m = moments {
+                for card in m.visibleCards() {
+                    newItems[card.id] = (m.view.convert(card.frame, to: view), card.cell.contentView, card.cell.contentView.layer.cornerRadius)
+                }
+            }
+            for item in oldItems {
+                guard let target = newItems[item.id], let image = item.image,
+                      target.frame.intersects(view.bounds) else { continue }
+                let flyer = UIImageView(image: image)
+                flyer.contentMode = .scaleAspectFill
+                flyer.clipsToBounds = true
+                flyer.layer.cornerCurve = .continuous
+                flyer.frame = item.frame
+                flyer.layer.cornerRadius = item.radius
+                view.insertSubview(flyer, belowSubview: titleOverlay.superview === view ? titleOverlay : modeBar)
+                target.content.alpha = 0
+                flyers.append((flyer, item.frame, target.frame, item.radius, target.radius, target.content))
+            }
+        } else if let a = anchor?.frame, let b = newAnchor, a.width > 0, b.width > 0 {
+            // 년 ↔ 월: 기준 카드끼리 맞추는 변환 (배율 0.5~2). 년 화면 자체는 움직이지 않음
+            let k = min(2, max(0.5, b.width / a.width))
+            if old != .years { oldTo = mapping(a, b, k) }
+            if new != .years { newFrom = mapping(b, a, 1 / k) }
+        }
+        before?.transform = oldFrom
+        newContent.transform = newFrom
+        newContent.alpha = 0
+        let titleTarget: CGFloat = new == .all ? 1 : titleOverlay.alpha
+        modeStep = { [weak self] p in
+            guard let self else { return }
+            before?.transform = lerp(oldFrom, oldTo, p)
+            before?.alpha = max(0, 1 - speedOld * p)
+            newContent.transform = lerp(newFrom, .identity, p)
+            newContent.alpha = min(1, max(0, 1 - speedNew * (1 - p)))
+            if new == .all { self.titleOverlay.alpha = titleTarget * p }
+            for f in flyers {
+                f.view.frame = lerpRect(f.from, f.to, p)
+                f.view.layer.cornerRadius = f.r0 + (f.r1 - f.r0) * p
             }
         }
+        modeEnd = { [weak self] in
+            before?.removeFromSuperview()
+            newContent.transform = .identity
+            newContent.alpha = 1
+            if new == .all { self?.titleOverlay.alpha = 1 }
+            for f in flyers {
+                f.hidden?.alpha = 1
+                f.view.removeFromSuperview()
+            }
+        }
+        modeStart = CACurrentMediaTime()
+        let link = CADisplayLink(target: self, selector: #selector(modeTick))
+        link.add(to: .main, forMode: .common)
+        modeLink = link
+        modeDuration = duration
+        modeStep?(0)
+    }
+    private var modeDuration: CFTimeInterval = 0.58
+
+    @objc private func modeTick() {
+        let t = min(1, (CACurrentMediaTime() - modeStart) / modeDuration)
+        // 순정 PXG 곡선 2: 녹화(60fps)의 움직임이 앞에 몰리고 프레임마다 약 0.85배로 잦아듦 → 튀지 않는 스프링(0.58초)
+        let omega = 2 * Double.pi / modeDuration, time = t * modeDuration
+        let spring = t >= 1 ? 1 : 1 - (1 + omega * time) * exp(-omega * time)
+        modeStep?(CGFloat(spring))
+        if t >= 1 { finishModeTransition() }
+    }
+
+    private func finishModeTransition() {
+        modeLink?.invalidate()
+        modeLink = nil
+        modeStep?(1)
+        modeEnd?()
+        modeStep = nil
+        modeEnd = nil
+    }
+
+    /// CAMediaTimingFunction easeOut (0, 0, 0.58, 1)
+    static func easeOut(_ x: CGFloat) -> CGFloat {
+        guard x > 0 else { return 0 }
+        guard x < 1 else { return 1 }
+        let p1x: CGFloat = 0, p2x: CGFloat = 0.58, p1y: CGFloat = 0, p2y: CGFloat = 1
+        func bx(_ t: CGFloat) -> CGFloat { 3 * (1 - t) * (1 - t) * t * p1x + 3 * (1 - t) * t * t * p2x + t * t * t }
+        func by(_ t: CGFloat) -> CGFloat { 3 * (1 - t) * (1 - t) * t * p1y + 3 * (1 - t) * t * t * p2y + t * t * t }
+        var lo: CGFloat = 0, hi: CGFloat = 1, t = x
+        for _ in 0..<24 {
+            t = (lo + hi) / 2
+            if bx(t) < x { lo = t } else { hi = t }
+        }
+        return by(t)
     }
 
     /// 월 → 전체 (순정 녹화 프레임): 카드 사진들이 각자 격자 칸으로 0.3초 동안 줄어들며 들어가고,
@@ -2043,7 +2207,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             return
         }
         // 전체에서 월로 (순정): 격자에 보이던 사진이 그날 카드로 빨려 들어감. 지금 보이는 칸을 적어 둠
-        let fromGrid = (moments == nil && mode == .months && month == nil) ? visibleGridTiles() : nil
+        let fromGrid = (moments == nil && mode == .months && month == nil && !stockSwitching) ? visibleGridTiles() : nil
         let child: MomentsViewController
         if let existing = moments {
             child = existing

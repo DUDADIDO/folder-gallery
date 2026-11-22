@@ -376,6 +376,17 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
         }
     }
 
+    /// 화면에 보이는 카드 전부 (년·월 어느 쪽이든). frame 은 이 화면 기준
+    func visibleCards() -> [(id: String, frame: CGRect, cell: MomentCell)] {
+        guard isViewLoaded else { return [] }
+        collectionView.layoutIfNeeded()
+        return collectionView.visibleCells.compactMap { cell in
+            guard let cell = cell as? MomentCell, let id = cell.assetID else { return nil }
+            let frame = cell.convert(cell.bounds, to: view)
+            return view.bounds.intersects(frame) ? (id, frame, cell) : nil
+        }
+    }
+
     /// 이 화면을 띄운 뒤 손으로 스크롤했는지 (안 했으면 전체로 돌아갈 때 보던 자리 그대로 — 순정)
     private(set) var userScrolled = false
 
