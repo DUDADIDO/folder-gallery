@@ -430,21 +430,26 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
         return UICollectionViewCompositionalLayout { [weak self] section, environment in
             let width = environment.container.effectiveContentSize.width
             if mode == .years {
-                // 연도 카드: 거의 화면 너비, 가로로 조금 긴 비율, 카드 사이 넓게
+                // 연도 카드 (순정 PXCuratedLibraryLayout 아이폰 세로): 양옆 17.85, 4:3, 사이 30, 위 8 · 아래 10,
+                // 높이는 화면 높이의 80% 까지
+                let side: CGFloat = 17.85
+                let cardWidth = width - side * 2
+                let screenHeight = environment.container.contentSize.height
+                let cardHeight = min((cardWidth * 0.75).rounded(), (screenHeight * 0.8).rounded())
                 let item = NSCollectionLayoutItem(layoutSize: .init(widthDimension: .fractionalWidth(1), heightDimension: .fractionalHeight(1)))
                 let group = NSCollectionLayoutGroup.vertical(layoutSize: .init(widthDimension: .fractionalWidth(1),
-                                                                              heightDimension: .absolute(((width - 40) * 0.743).rounded())),
+                                                                              heightDimension: .absolute(cardHeight)),
                                                              subitems: [item])
                 let layout = NSCollectionLayoutSection(group: group)
-                layout.interGroupSpacing = 24
-                layout.contentInsets = NSDirectionalEdgeInsets(top: 16, leading: 20, bottom: 16, trailing: 20)
+                layout.interGroupSpacing = 30
+                layout.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: side, bottom: 10, trailing: side)
                 return layout
             }
             // 월 (순정 iOS 27 녹화와 비교): 달마다 배치가 다름
             // 하루: 가로로 긴 큰 카드 하나 / 이틀: 반반 / 사흘 이상: 짝수 달은 가로로 긴 큰 카드 + 3칸 줄,
             // 홀수 달은 왼쪽 작은 두 칸 + 오른쪽 2×2, 그 뒤로 3칸 줄
             let gap: CGFloat = 6
-            let inset: CGFloat = 20
+            let inset: CGFloat = 17.85   // 순정 양옆 여백 (년 카드와 같음)
             let full = width - inset * 2
             let side = floor((full - gap * 2) / 3)
             let wideHeight = (full * 0.66).rounded()

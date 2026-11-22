@@ -622,15 +622,13 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
     private func authenticate() {
         guard isLocked, !authenticating else { return }
         authenticating = true
-        Auth.verify(reason: "숨긴 앨범을 보려면 인증이 필요해요") { [weak self] ok in
+        // 순정 '가려진 항목' 잠금과 같은 문구·흐름 (취소하면 잠긴 화면에 그대로 머묾)
+        Auth.verify(reason: "‘숨긴 앨범’ 보기") { [weak self] ok in
             guard let self else { return }
             self.authenticating = false
             if ok {
                 self.unlocked = true
                 self.reload(force: true)
-            } else if let nav = self.navigationController, let index = nav.viewControllers.firstIndex(of: self), index > 0 {
-                // 취소하면 앨범으로 돌아감 (다시 묻지 않게)
-                nav.popToViewController(nav.viewControllers[index - 1], animated: true)
             }
         }
     }
@@ -767,7 +765,7 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
             collectionView.reloadData()
             collectionView.isHidden = true
             navigationItem.rightBarButtonItems = nil
-            showMessage("숨긴 앨범은 Face ID 로 확인한 뒤에 볼 수 있어요.", button: "잠금 풀기") { [weak self] in
+            showMessage("이 앨범을 보려면 Face ID를 사용하거나 암호를 입력하십시오.", button: "앨범 보기") { [weak self] in
                 self?.authenticate()
             }
             return

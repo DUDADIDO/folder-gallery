@@ -4844,7 +4844,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             UIAction(title: "앨범으로 이동", image: UIImage(systemName: "folder")) { [weak self] _ in self?.send(assets, copy: false) },
         ]
         if folder.isUser {
-            addActions.append(UIAction(title: "이 앨범에서 빼기", image: UIImage(systemName: "minus.circle")) { [weak self] _ in
+            addActions.append(UIAction(title: "앨범에서 제거", image: UIImage(systemName: "minus.circle")) { [weak self] _ in
                 self?.removeFromAlbum(assets)
             })
         }
@@ -5342,8 +5342,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     private func hideAssets(_ assets: [PHAsset]) {
         guard !assets.isEmpty else { return }
-        Library.shared.setHidden(assets, true) { [weak self] ok in
-            if ok { self?.setSelecting(false) }
+        confirmHide(assets) { [weak self] in
+            Library.shared.setHidden(assets, true) { ok in
+                if ok { self?.setSelecting(false) }
+            }
         }
     }
 
@@ -5376,9 +5378,26 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     private func deleteAssets(_ list: [PHAsset]) {
         guard !list.isEmpty else { return }
-        Library.shared.delete(list) { [weak self] ok in
-            if ok { self?.setSelecting(false) }
+        let delete = { [weak self] in
+            Library.shared.delete(list) { ok in
+                if ok { self?.setSelecting(false) }
+            }
         }
+        // 순정: 내 앨범 안에서는 앨범에서 제거할지 보관함에서 삭제할지 먼저 물음
+        guard folder.isUser else { delete(); return }
+        let noun = list.allSatisfy { $0.mediaType == .video } ? "비디오" : (list.allSatisfy { $0.mediaType == .image } ? "사진" : "항목")
+        let message = list.count == 1
+            ? "이 \(noun)\(noun == "사진" ? "을" : "를") 삭제하겠습니까, 아니면 이 앨범에서 제거하겠습니까?"
+            : "이 \(noun)들을 삭제하겠습니까, 아니면 이 앨범에서 제거하겠습니까?"
+        let sheet = UIAlertController(title: nil, message: message, preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "앨범에서 제거", style: .default) { [weak self] _ in self?.removeFromAlbum(list) })
+        sheet.addAction(UIAlertAction(title: "보관함에서 삭제", style: .destructive) { _ in delete() })
+        sheet.addAction(UIAlertAction(title: "취소", style: .cancel))
+        if let popover = sheet.popoverPresentationController {
+            popover.sourceView = view
+            popover.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.maxY - 80, width: 1, height: 1)
+        }
+        present(sheet, animated: true)
     }
 }
 
@@ -5522,6 +5541,35 @@ final class LibraryTitleOverlay: UIView {
         subtitleLabel.frame = CGRect(x: leading + 1, y: titleLabel.frame.maxY - 2,
                                      width: min(subtitleLabel.bounds.width, bounds.width - leading * 2),
                                      height: subtitleLabel.bounds.height)
+    }
+}
+
+// MARK: - 가리기 확인 (순정 문구)
+
+extension UIViewController {
+    /// 순정: 가리기 전에 확인 시트. 사진/비디오/항목, 한 장/여러 장에 따라 문구가 다름
+    func confirmHide(_ assets: [PHAsset], perform: @escaping () -> Void) {
+        let count = assets.count
+        let videos = assets.allSatisfy { $0.mediaType == .video }
+        let photos = assets.allSatisfy { $0.mediaType == .image }
+        let noun = photos ? "사진" : (videos ? "비디오" : "항목")
+        let message: String
+        let button: String
+        if count == 1 {
+            message = "이 \(noun)\(noun == "사진" ? "은" : "는") 가려지지만, ‘가려진 항목’ 앨범에서 볼 수 있습니다. 설정에서 ‘가려진 항목’ 앨범을 표시할지 가릴지 선택할 수 있습니다."
+            button = "\(noun) 가리기"
+        } else {
+            message = "이 \(noun)들은 가려지지만, ‘가려진 항목’ 앨범에서 볼 수 있습니다. 설정에서 ‘가려진 항목’ 앨범을 표시할지 가릴지 선택할 수 있습니다."
+            button = photos ? "\(count)장의 사진 가리기" : "\(count)개의 \(noun) 가리기"
+        }
+        let sheet = UIAlertController(title: nil, message: message, preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: button, style: .destructive) { _ in perform() })
+        sheet.addAction(UIAlertAction(title: "취소", style: .cancel))
+        if let popover = sheet.popoverPresentationController {
+            popover.sourceView = view
+            popover.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.maxY - 80, width: 1, height: 1)
+        }
+        present(sheet, animated: true)
     }
 }
 

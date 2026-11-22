@@ -2416,8 +2416,10 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
     private func hideCurrent() {
         guard let asset = currentAsset else { return }
         let id = asset.localIdentifier
-        Library.shared.setHidden([asset], true) { [weak self] ok in
-            if ok { self?.remove(id: id) }
+        confirmHide([asset]) { [weak self] in
+            Library.shared.setHidden([asset], true) { ok in
+                if ok { self?.remove(id: id) }
+            }
         }
     }
 

@@ -179,7 +179,7 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
         view.addSubview(tableView)
 
         // 순정처럼 검색창은 아래 (키보드 바로 위)
-        searchBar.placeholder = "보관함 검색..."
+        searchBar.placeholder = "보관함 검색…"
         searchBar.searchBarStyle = .minimal
         searchBar.delegate = self
         searchBar.translatesAutoresizingMaskIntoConstraints = false
@@ -378,6 +378,13 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
     func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
         if showingRecent { return nil }
         return hits.isEmpty ? "결과 없음" : nil
+    }
+
+    /// 순정: 결과가 없으면 안내 문구
+    func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
+        if showingRecent || !hits.isEmpty { return nil }
+        let text = (searchBar.text ?? "").trimmingCharacters(in: .whitespaces)
+        return "‘\(text)’에 관한 결과가 없습니다. 새로운 검색을 시도하십시오."
     }
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
