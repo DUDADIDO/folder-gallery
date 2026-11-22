@@ -1746,11 +1746,75 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         _ = anchorContent
         // 사진 칸들만 찍음 (화면 전체를 찍으면 아래 막대·큰 제목까지 같이 커져 두 겹으로 보였음)
         let beforeSource: UIView = moments?.view ?? collectionView
+        // 월 → 전체 (순정 녹화): 화면에 보이던 카드 사진마다 그 사진의 격자 칸으로 줄어들며 날아감
+        let covers: [(id: String, frame: CGRect, image: UIImage?, radius: CGFloat)] = (current == .months && mode == .all)
+            ? (moments?.visibleCovers().compactMap { c in
+                guard let m = moments else { return nil }
+                return (c.id, m.view.convert(c.frame, to: view), c.cell.image, c.cell.contentView.layer.cornerRadius)
+            } ?? []) : []
         let before = frozenImage(of: beforeSource)
         setLibraryMode(mode) { [weak self] in
             guard let self else { return }
-            self.morphAnchor(anchor, before: before, to: mode, from: current)
+            if !covers.isEmpty {
+                self.flyCoversToGrid(covers, anchorID: anchor?.id, before: before)
+            } else {
+                self.morphAnchor(anchor, before: before, to: mode, from: current)
+            }
         }
+    }
+
+    /// 월 → 전체 (순정 녹화 프레임): 카드 사진들이 각자 격자 칸으로 0.3초 동안 줄어들며 들어가고,
+    /// 월 화면은 겹쳐 사라지며 격자·큰 제목이 드러남
+    private func flyCoversToGrid(_ covers: [(id: String, frame: CGRect, image: UIImage?, radius: CGFloat)],
+                                 anchorID: String?, before: UIView?) {
+        let duration: TimeInterval = 0.3
+        instantThumbs = true
+        if let offset = restoreGridOffset {
+            collectionView.layoutIfNeeded()
+            collectionView.setContentOffset(offset, animated: false)
+        } else if let id = anchorID {
+            reveal(assetID: id)
+        }
+        collectionView.layoutIfNeeded()
+        instantThumbs = false
+        if let before {
+            view.insertSubview(before, aboveSubview: collectionView)
+            if titleOverlay.superview === view { view.insertSubview(titleOverlay, aboveSubview: before) }
+            view.bringSubviewToFront(modeBar)
+            UIView.animate(withDuration: 0.2, delay: 0, options: [.curveLinear],
+                           animations: { before.alpha = 0 }, completion: { _ in before.removeFromSuperview() })
+        }
+        titleOverlay.alpha = 0
+        UIView.animate(withDuration: 0.2) { self.titleOverlay.alpha = 1 }
+        var flights: [(UIImageView, CGRect, UIView)] = []
+        for cover in covers {
+            guard let path = indexPath(forAssetID: cover.id), let cell = collectionView.cellForItem(at: path) else { continue }
+            let target = cell.convert(cell.bounds, to: view)
+            guard target.intersects(view.bounds), let image = cover.image else { continue }
+            let flyer = UIImageView(image: image)
+            flyer.contentMode = .scaleAspectFill
+            flyer.clipsToBounds = true
+            flyer.layer.cornerCurve = .continuous
+            flyer.layer.cornerRadius = cover.radius
+            flyer.frame = cover.frame
+            view.insertSubview(flyer, belowSubview: titleOverlay.superview === view ? titleOverlay : modeBar)
+            cell.contentView.alpha = 0
+            flights.append((flyer, target, cell.contentView))
+        }
+        guard !flights.isEmpty else { return }
+        let anim = UIViewPropertyAnimator(duration: duration, dampingRatio: 1) {
+            for (flyer, target, _) in flights {
+                flyer.frame = target
+                flyer.layer.cornerRadius = 0
+            }
+        }
+        anim.addCompletion { _ in
+            for (flyer, _, content) in flights {
+                content.alpha = 1
+                flyer.removeFromSuperview()
+            }
+        }
+        anim.startAnimation()
     }
 
     private func morphAnchor(_ anchor: (id: String, frame: CGRect, image: UIImage?, radius: CGFloat)?, before: UIView?,
@@ -1893,7 +1957,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         }
         // 순정 년·월 보기에는 큰 제목·위 버튼이 없음 (서서히 사라짐)
         if !titleOverlay.isHidden {
-            UIView.animate(withDuration: 0.2, animations: { self.titleOverlay.alpha = 0 }, completion: { _ in
+            UIView.animate(withDuration: 0.1, animations: { self.titleOverlay.alpha = 0 }, completion: { _ in   // 순정 녹화: 0.1초 안에 사라짐
                 if self.moments != nil { self.titleOverlay.isHidden = true }
                 self.titleOverlay.alpha = 1
             })
@@ -1920,6 +1984,44 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                     if let fromGrid { self.suckIntoMonths(child, fromGrid) }
                     onShown?()
                 }
+                self.refineMomentCovers(data, version: version)
+            }
+        }
+    }
+
+    /// 순정 대표 사진(하이라이트 큐레이션)으로 카드 사진을 바꿈. 뒤에서 계산
+    private var coversRefinedVersion = -1
+    private func refineMomentCovers(_ data: MomentsData, version: Int) {
+        guard coversRefinedVersion != version else { return }
+        coversRefinedVersion = version
+        let ids = Set(list.array().map(\.localIdentifier))
+        DispatchQueue.global(qos: .utility).async {
+            let refined = MomentsData.withCuratedCovers(data, ids: ids)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.momentsVersion == version else { return }
+                self.momentsData = refined
+                self.moments?.updateCovers(refined)
+            }
+        }
+    }
+
+    /// 보관함을 띄우면 년·월 자료와 순정 대표 사진을 미리 만들어 둠 (전환 때 사진이 제자리에서 날아가게)
+    private func prepareMomentsData() {
+        guard isRoot, folder.id == "all", momentsData == nil || momentsVersion != list.version else {
+            if let data = momentsData { refineMomentCovers(data, version: momentsVersion) }
+            return
+        }
+        let version = list.version
+        let current = list
+        DispatchQueue.global(qos: .utility).async {
+            let data = MomentsData.build(current.array())
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.list.version == version else { return }
+                if self.momentsVersion != version {
+                    self.momentsData = data
+                    self.momentsVersion = version
+                }
+                if let data = self.momentsData { self.refineMomentCovers(data, version: version) }
             }
         }
     }
@@ -2075,10 +2177,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // (둘 다 반투명이면 흰 바탕이 비쳐 칸이 모두 깜빡였음)
         child.view.alpha = 1
         if let gridShot {
-            UIView.animate(withDuration: 0.38, delay: 0, options: [.curveEaseInOut], animations: { gridShot.alpha = 0 },
+            UIView.animate(withDuration: 0.2, delay: 0.05, options: [.curveLinear], animations: { gridShot.alpha = 0 },
                            completion: { _ in gridShot.removeFromSuperview() })
         }
-        let anim = UIViewPropertyAnimator(duration: 0.4, dampingRatio: 1) {
+        // 순정 녹화: 누른 뒤 약 0.3초에 착지
+        let anim = UIViewPropertyAnimator(duration: 0.3, dampingRatio: 1) {
             for (flyer, target, cell) in flights {
                 flyer.frame = target
                 flyer.layer.cornerRadius = cell.contentView.layer.cornerRadius
@@ -2526,6 +2629,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        // 순정처럼 년·월 자료·대표 사진을 미리 (1초 뒤, 스크롤과 겹치지 않게 낮은 우선순위)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.prepareMomentsData() }
         scheduleStripCheck(after: 0.6)
         DispatchQueue.main.async { [weak self] in self?.runActionAfterOpening() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.warmMetal() }

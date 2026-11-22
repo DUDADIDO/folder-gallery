@@ -78,10 +78,6 @@ struct MomentsData {
                 dayBest = asset
             }
             dayCount += 1
-            // 대표 사진: 그날 즐겨찾기가 있으면 그것, 아니면 첫 사진 (동영상보다 사진)
-            if let best = dayBest, !best.isFavorite, asset.isFavorite || (best.mediaType == .video && asset.mediaType == .image) {
-                dayBest = asset
-            }
         }
         closeMonth()
 
@@ -101,6 +97,7 @@ struct MomentsData {
         }
         // 순정 월 보기 (같은 사진으로 맞춰 봄): 5장 이상 찍은 날만 많아야 4날 (날짜 순).
         // 그런 날이 없으면 가장 많이 찍은 하루 (같으면 앞날)
+        let ids = Set(assets.map(\.localIdentifier))
         let shownMonths = months.map { month -> Month in
             let busy = month.days.filter { $0.count >= 5 }
             var picked = busy.count > 4
@@ -113,7 +110,71 @@ struct MomentsData {
             picked.sort { $0.day < $1.day }
             return Month(year: month.year, month: month.month, days: picked)
         }
+        _ = ids
         return MomentsData(months: shownMonths, years: years)
+    }
+
+    /// 순정 월 카드 사진 = 그날 '하이라이트'의 큐레이션 대표 사진
+    /// (+[PHAsset fetchKeyCuratedAssetInAssetCollection:referenceAsset:] — 시뮬레이터에서 순정 화면과 4장 모두 일치 확인).
+    /// 혼자 쓰는 앱이라 PhotoKit 내부 API 사용. 오래 걸릴 수 있어 뒤에서 부르고, 못 읽은 날은 그날 첫 사진 그대로
+    static func withCuratedCovers(_ data: MomentsData, ids: Set<String>) -> MomentsData {
+        guard let highlightClass = NSClassFromString("PHPhotosHighlight") as AnyObject?,
+              let highlights = highlightClass.perform(NSSelectorFromString("fetchHighlightsWithOptions:"), with: nil)?
+                .takeUnretainedValue() as? PHFetchResult<PHAssetCollection>, highlights.count > 0 else { return data }
+        let assetClass: AnyObject = PHAsset.self
+        let calendar = Calendar.current
+        func uuid(_ id: String) -> String { String(id.split(separator: "/").first ?? Substring(id)) }
+        var wantedDays = Set<Int>()
+        for month in data.months { for day in month.days { wantedDays.insert(month.year * 10000 + month.month * 100 + day.day) } }
+        // 하이라이트 → 날짜 (대표 사진의 날짜). 한 번 읽은 건 저장해 둠
+        let cache = HighlightDays.shared
+        let curatedSel = NSSelectorFromString("fetchKeyCuratedAssetInAssetCollection:referenceAsset:")
+        var coverByDay: [Int: PHAsset] = [:]
+        highlights.enumerateObjects { highlight, _, _ in
+            let id = uuid(highlight.localIdentifier)
+            var day = cache.day(id)
+            if day == nil, let key = PHAsset.fetchKeyAssets(in: highlight, options: nil)?.firstObject, let date = key.creationDate {
+                let c = calendar.dateComponents([.year, .month, .day], from: date)
+                day = (c.year ?? 0) * 10000 + (c.month ?? 0) * 100 + (c.day ?? 0)
+                cache.set(id, day!)
+            }
+            guard let d = day, wantedDays.contains(d), coverByDay[d] == nil,
+                  let got = assetClass.perform(curatedSel, with: highlight, with: nil)?.takeUnretainedValue() else { return }
+            let cover = (got as? PHAsset) ?? (got as? PHFetchResult<PHAsset>)?.firstObject
+            if let cover, ids.contains(cover.localIdentifier) { coverByDay[d] = cover }
+        }
+        cache.save()
+        guard !coverByDay.isEmpty else { return data }
+        var result = data
+        result.months = data.months.map { month in
+            Month(year: month.year, month: month.month, days: month.days.map { day in
+                guard let cover = coverByDay[month.year * 10000 + month.month * 100 + day.day] else { return day }
+                return Day(day: day.day, cover: cover, firstID: day.firstID, count: day.count)
+            })
+        }
+        return result
+    }
+}
+
+/// 하이라이트 UUID → 날짜(yyyymmdd). 앱 캐시 폴더에 저장
+final class HighlightDays {
+    static let shared = HighlightDays()
+    private var map: [String: Int]
+    private var dirty = false
+    private let url = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("highlightDays.plist")
+    private let lock = NSLock()
+
+    private init() {
+        map = (NSDictionary(contentsOf: url) as? [String: Int]) ?? [:]
+    }
+
+    func day(_ id: String) -> Int? { lock.lock(); defer { lock.unlock() }; return map[id] }
+    func set(_ id: String, _ day: Int) { lock.lock(); map[id] = day; dirty = true; lock.unlock() }
+    func save() {
+        lock.lock(); defer { lock.unlock() }
+        guard dirty else { return }
+        (map as NSDictionary).write(to: url, atomically: true)
+        dirty = false
     }
 }
 
@@ -380,6 +441,16 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
                                 withReuseIdentifier: MonthHeaderView.reuse)
         view.addSubview(collectionView)
         setContentScrollView(collectionView, for: [.top, .bottom])
+    }
+
+    /// 뒤에서 순정 대표 사진을 다 찾음: 배치는 그대로, 카드 사진만 바꿈
+    func updateCovers(_ data: MomentsData) {
+        guard isViewLoaded, data.months.count == self.data.months.count else { return }
+        self.data = data
+        let offset = collectionView.contentOffset
+        collectionView.reloadData()
+        collectionView.layoutIfNeeded()
+        collectionView.contentOffset = offset
     }
 
     func show(_ data: MomentsData, mode: LibraryMode, scrollToMonth: Int? = nil) {
