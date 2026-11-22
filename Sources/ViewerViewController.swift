@@ -688,12 +688,13 @@ final class StripLayout: UICollectionViewLayout {
     var aspect: (Int) -> CGFloat = { _ in 1 }
     var focus: CGFloat = 0
 
-    let itemHeight: CGFloat = 34
-    let baseWidth: CGFloat = 21
-    let gap: CGFloat = 2
-    let focusGap: CGFloat = 7
+    // 순정 OneUpChromeSpec: 높이 32, 슬릿 비율 0.666 (21.3), 사이 3 · 묶음 사이 4, 펼친 칸 비율 최대 2
+    let itemHeight: CGFloat = 32
+    let baseWidth: CGFloat = 32 * 0.666
+    let gap: CGFloat = 3
+    let focusGap: CGFloat = 4
     var step: CGFloat { baseWidth + gap }
-    var maxWide: CGFloat { itemHeight * 1.7 }
+    var maxWide: CGFloat { itemHeight * 2 }
     /// 맨 앞 칸 앞의 여유 (넓어진 칸이 앞으로 밀려도 0 아래로 안 가게)
     var lead: CGFloat { (maxWide + focusGap * 2) * 2 }
 
@@ -779,7 +780,7 @@ final class ScrubberView: UIView, UICollectionViewDataSource, UICollectionViewDe
             super.init(frame: frame)
             imageView.contentMode = .scaleAspectFill
             imageView.clipsToBounds = true
-            imageView.layer.cornerRadius = 4
+            imageView.layer.cornerRadius = 3   // 순정 모서리 3
             imageView.layer.cornerCurve = .continuous
             imageView.backgroundColor = .secondarySystemBackground
             imageView.frame = contentView.bounds
@@ -882,7 +883,8 @@ final class ScrubberView: UIView, UICollectionViewDataSource, UICollectionViewDe
             return
         }
         if animated && window != nil {
-            UIView.animate(withDuration: 0.3, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction], animations: {
+            // 순정: 눌러서 옮길 때 0.5초
+            UIView.animate(withDuration: 0.5, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction], animations: {
                 self.applyFocus(value)
                 self.collectionView.layoutIfNeeded()
             }, completion: nil)
@@ -1230,7 +1232,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             stripBottom,
             scrubber.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scrubber.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            scrubber.heightAnchor.constraint(equalToConstant: 40),
+            scrubber.heightAnchor.constraint(equalToConstant: 32),   // 순정 libraryScrubberHeight 32, 아래 8
             // 순정 iOS 27: 영상 막대는 썸네일 줄 바로 위, 양옆 28
             videoControls.bottomAnchor.constraint(equalTo: scrubber.topAnchor, constant: -10),
             videoControls.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 28),
@@ -2755,7 +2757,7 @@ final class SlideshowViewController: UIViewController, UIGestureRecognizerDelega
     /// 지금 사진 앞뒤 썸네일 (지금 것만 넓게). 누르면 그 사진으로
     private func rebuildStrip() {
         strip.subviews.forEach { $0.removeFromSuperview() }
-        let height: CGFloat = 34, narrow: CGFloat = 21, wide: CGFloat = 54, gap: CGFloat = 2
+        let height: CGFloat = 32, narrow: CGFloat = 32 * 0.666, wide: CGFloat = 64, gap: CGFloat = 3   // 순정 값
         let range = max(0, index - 12)...min(count - 1, index + 12)
         var x: CGFloat = 0
         var currentMid: CGFloat = 0

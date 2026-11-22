@@ -1791,7 +1791,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                            animations: { before.alpha = 0 }, completion: { _ in before.removeFromSuperview() })
         }
         titleOverlay.alpha = 0
-        UIView.animate(withDuration: 0.2) { self.titleOverlay.alpha = 1 }
+        UIView.animate(withDuration: 0.45, delay: 0.05, options: []) { self.titleOverlay.alpha = 1 }   // 순정 0.05초 뒤 0.45초
         var flights: [(UIImageView, CGRect, UIView)] = []
         for cover in covers {
             guard let path = indexPath(forAssetID: cover.id), let cell = collectionView.cellForItem(at: path) else { continue }
@@ -1843,7 +1843,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         }
         if mode == .all {
             titleOverlay.alpha = 0
-            UIView.animate(withDuration: 0.2) { self.titleOverlay.alpha = 1 }
+            UIView.animate(withDuration: 0.45, delay: 0.05, options: []) { self.titleOverlay.alpha = 1 }   // 순정 0.05초 뒤 0.45초
         }
         guard let anchor, let at = list.index(ofID: anchor.id), let date = list[at].creationDate else {
             fadeBefore(to: .identity)
