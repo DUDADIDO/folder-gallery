@@ -79,12 +79,44 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
         } else {
             tabs.viewControllers = [libraryNav, albumsNav, unsortedNav]
         }
-        tabs.selectedIndex = 1   // 켜면 앨범 탭부터
+        // 순정: 마지막에 보던 탭으로 (처음이면 보관함)
+        let saved = UserDefaults.standard.object(forKey: "lastSelectedTab") as? Int ?? 0
+        tabs.selectedIndex = min(max(0, saved), 2)
         tabs.delegate = self
+        self.tabs = tabs
+        self.mainNavs = [libraryNav, albumsNav, unsortedNav]
+        self.libraryGrid = library
         window.rootViewController = tabs
         window.makeKeyAndVisible()
         self.window = window
         Library.shared.start()
+    }
+
+    private weak var tabs: UITabBarController?
+    private var mainNavs: [UINavigationController] = []
+    private weak var libraryGrid: GridViewController?
+    private var backgroundedAt: Date?
+
+    /// 고른 탭을 기억 (다음에 켤 때 그 탭으로)
+    func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
+        if let index = mainNavs.firstIndex(where: { $0 === viewController }) {
+            UserDefaults.standard.set(index, forKey: "lastSelectedTab")
+        }
+    }
+
+    func sceneDidEnterBackground(_ scene: UIScene) {
+        backgroundedAt = Date()
+    }
+
+    /// 순정 PXKitSettings.viewResetTimeoutDuration: 백그라운드에 8분(480초) 넘게 있다 돌아오면
+    /// 탭마다 첫 화면으로, 보관함은 최신 사진(맨 아래)으로
+    func sceneWillEnterForeground(_ scene: UIScene) {
+        defer { backgroundedAt = nil }
+        guard let since = backgroundedAt, Date().timeIntervalSince(since) > 480 else { return }
+        for nav in mainNavs where nav.viewControllers.count > 1 {
+            nav.popToRootViewController(animated: false)
+        }
+        libraryGrid?.scrollToLatest(animated: false)
     }
 
     /// 순정처럼 지금 탭을 다시 누르면: 안쪽 화면이면 맨 처음 화면으로, 처음 화면이면 최신 사진(끝)으로 스크롤

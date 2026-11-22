@@ -30,6 +30,8 @@ targets:
         UILaunchScreen: {}
         # ProMotion 120Hz 로 그림 (없으면 아이폰에서 60Hz 로 막힘)
         CADisableMinimumFrameDurationOnPhone: true
+        # 순정 사진 앱: True Tone 에서 사진 색이 덜 노래지게
+        _UIWhitePointAdaptivityStyle: _UIWhitePointAdaptivityStylePhoto
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
           UISceneConfigurations:

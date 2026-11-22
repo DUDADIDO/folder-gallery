@@ -3631,6 +3631,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         gridLayout.setSections(layoutCounts)
         buildAspectTable()
         refillAfterCountChange()
+        // 목록이 바뀌면 '사진이 적으면 아래로 붙이기'도 다시 (켜자마자 빈 목록일 때 넣은 여백이 남지 않게)
+        alignShortContentToBottom()
         collectionView.reloadData()
         if !Library.shared.canRead {
             emptyLabel.text = "사진 접근 권한이 필요해요.\n앨범 탭에서 설정을 열 수 있어요."
@@ -4924,6 +4926,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             gridLayout.setSections(layoutCounts)
         buildAspectTable()
         refillAfterCountChange()
+        // 목록이 바뀌면 '사진이 적으면 아래로 붙이기'도 다시 (켜자마자 빈 목록일 때 넣은 여백이 남지 않게)
+        alignShortContentToBottom()
             collectionView.reloadData()
             for flat in list.indexes(ofIDs: keep) {
                 if let path = indexPath(forFlat: flat) { collectionView.selectItem(at: path, animated: false, scrollPosition: []) }
@@ -5295,6 +5299,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         gridLayout.setSections(layoutCounts)
         buildAspectTable()
         refillAfterCountChange()
+        // 목록이 바뀌면 '사진이 적으면 아래로 붙이기'도 다시 (켜자마자 빈 목록일 때 넣은 여백이 남지 않게)
+        alignShortContentToBottom()
         collectionView.reloadData()
         collectionView.layoutIfNeeded()
         for flat in list.indexes(ofIDs: keep) {
