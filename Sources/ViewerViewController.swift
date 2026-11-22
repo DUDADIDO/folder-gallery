@@ -73,7 +73,11 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
     private let imageView = UIImageView()
     private var livePhotoView: PHLivePhotoView?
     private var playerView: PlayerView?
-    private let spinner = UIActivityIndicatorView(style: .medium)
+    /// 받는 중 표시 (가운데 큰 동글이 + 퍼센트). 페이지 배치와 따로 놀게 프레임으로만 놓음
+    private let loadingBadge = LoadingBadge()
+    /// 진행 콜백은 아주 자주 옴: 퍼센트가 바뀔 때만 메인으로 보냄 (메인이 막히면 좌우 넘기기가 안 먹음)
+    private let progressLock = NSLock()
+    private var lastPercent = -1
     /// iCloud 에서 받는 중·실패 표시 (가운데 아래)
     private let cloudLabel = PaddedLabel()
     private var infoPanel: InfoPanelView?
@@ -191,14 +195,10 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
             cloudLabel.topAnchor.constraint(equalTo: view.centerYAnchor, constant: 28),
             cloudLabel.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -48),
         ])
-        spinner.hidesWhenStopped = true
-        spinner.color = .gray   // 밝은 바탕·어두운 바탕 모두에서 보이게
-        spinner.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(spinner)
-        NSLayoutConstraint.activate([
-            spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-        ])
+        loadingBadge.frame = CGRect(x: 0, y: 0, width: LoadingBadge.side, height: LoadingBadge.side)
+        loadingBadge.center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+        loadingBadge.autoresizingMask = [.flexibleLeftMargin, .flexibleRightMargin, .flexibleTopMargin, .flexibleBottomMargin]
+        view.addSubview(loadingBadge)
 
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(doubleTapped(_:)))
         doubleTap.numberOfTapsRequired = 2
@@ -446,7 +446,9 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         let options = PHImageRequestOptions()
         options.deliveryMode = .opportunistic
         options.isNetworkAccessAllowed = true
-        options.progressHandler = { [weak self] progress, _, _, _ in self?.cloudProgress(progress) }
+        if !isVideo {
+            options.progressHandler = { [weak self] progress, _, _, _ in self?.cloudProgress(progress) }
+        }
         requestID = PHImageManager.default().requestImage(for: asset, targetSize: target, contentMode: .aspectFit,
                                                           options: options) { [weak self] image, info in
             guard let self else { return }
@@ -458,14 +460,25 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
 
     /// iCloud 진행·실패 글자 (메인 줄에서)
     private func showCloud(_ text: String?) {
+        // 영상을 받는 중이면 그림이 끝나도 표시는 그대로
+        if text == nil, videoRequestID == PHInvalidImageRequestID { loadingBadge.hide() }
+        guard cloudLabel.text != text else { return }
         cloudLabel.text = text
         cloudLabel.isHidden = text == nil
     }
 
+    /// 아무 줄에서나 불림. 같은 퍼센트면 버림
     private func cloudProgress(_ progress: Double) {
+        let percent = min(100, max(0, Int(progress * 100)))
+        progressLock.lock()
+        let changed = percent != lastPercent
+        lastPercent = percent
+        progressLock.unlock()
+        guard changed else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.showCloud(progress < 1 ? "iCloud에서 받는 중 \(Int(progress * 100))%" : nil)
+            // 영상은 다 받아도 재생 준비가 끝날 때(완료 콜백)까지 동글이를 둠
+            if percent >= 100, !self.isVideo { self.loadingBadge.hide() } else { self.loadingBadge.show(percent: min(percent, 99)) }
         }
     }
 
@@ -474,6 +487,7 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         guard let info, (info[PHImageCancelledKey] as? Bool) != true else { return }
         if let error = info[PHImageErrorKey] as? NSError {
             DispatchQueue.main.async { [weak self] in
+                self?.loadingBadge.hide()
                 self?.showCloud("iCloud에서 받지 못했어요 (\(error.domain) \(error.code))\n\(error.localizedDescription)")
             }
         }
@@ -558,7 +572,8 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
 
     private func loadVideoIfNeeded() {
         guard isVideo, isViewLoaded, player == nil, videoRequestID == PHInvalidImageRequestID, !videoFailed else { return }
-        spinner.startAnimating()
+        progressLock.lock(); lastPercent = -1; progressLock.unlock()
+        loadingBadge.show(percent: nil, after: 0.25)
         let options = PHVideoRequestOptions()
         options.isNetworkAccessAllowed = true
         options.deliveryMode = .automatic
@@ -567,7 +582,7 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.videoRequestID = PHInvalidImageRequestID
-                self.spinner.stopAnimating()
+                self.loadingBadge.hide()
                 guard let item else {
                     self.cloudFailure(info)
                     self.videoFailed = true
@@ -3036,6 +3051,70 @@ final class SlideshowViewController: UIViewController, UIGestureRecognizerDelega
                     ?? (current as? UINavigationController)?.topViewController
                 if screen === current { break }
             }
+        }
+    }
+}
+
+/// 가운데 받는 중 표시: 어두운 둥근 판 위에 흰 동글이, 아래에 퍼센트.
+/// 글자가 바뀌어도 페이지 전체가 다시 배치되지 않게 자동 배치를 안 씀
+final class LoadingBadge: UIView {
+    static let side: CGFloat = 96
+    private let spinner = UIActivityIndicatorView(style: .large)
+    private let label = UILabel()
+    private var showToken = 0
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        layer.cornerRadius = 20
+        layer.cornerCurve = .continuous
+        alpha = 0
+        isHidden = true
+        spinner.color = .white
+        spinner.hidesWhenStopped = false
+        addSubview(spinner)
+        label.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        label.textColor = .white
+        label.textAlignment = .center
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let hasText = !(label.text ?? "").isEmpty
+        spinner.center = CGPoint(x: bounds.midX, y: hasText ? bounds.midY - 10 : bounds.midY)
+        label.frame = CGRect(x: 4, y: bounds.midY + 18, width: bounds.width - 8, height: 18)
+    }
+
+    /// percent 가 nil 이면 동글이만. after 초 뒤에도 아직 받는 중일 때만 보임 (바로 끝나는 건 안 깜빡이게)
+    func show(percent: Int?, after delay: TimeInterval = 0) {
+        let text = percent.map { "\($0)%" } ?? ""
+        if label.text != text {
+            label.text = text
+            setNeedsLayout()
+        }
+        showToken += 1
+        let token = showToken
+        let appear = { [weak self] in
+            guard let self, self.showToken == token, self.isHidden || self.alpha < 1 else { return }
+            self.isHidden = false
+            self.spinner.startAnimating()
+            UIView.animate(withDuration: 0.2) { self.alpha = 1 }
+        }
+        if delay > 0, isHidden { DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: appear) } else { appear() }
+    }
+
+    func hide() {
+        showToken += 1
+        guard !isHidden else { return }
+        let token = showToken
+        UIView.animate(withDuration: 0.2, animations: { self.alpha = 0 }) { _ in
+            guard self.showToken == token else { return }
+            self.isHidden = true
+            self.spinner.stopAnimating()
         }
     }
 }
