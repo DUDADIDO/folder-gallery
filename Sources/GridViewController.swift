@@ -2627,6 +2627,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        if scrollView === collectionView { userScrolledSinceOpen = true }
         #if DEBUG
         if scrollView === collectionView { hitchStart() }
         #endif
@@ -3289,11 +3290,24 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     /// 밖에서 붙인 '아래로 끌어 닫기'를 해도 되는지 (고르는 중·칸 바꾸는 중이 아님)
     var allowsPullClose: Bool { !selecting && !isPinching }
 
+    /// 위쪽 막대 자리에서 아래로 끌면 어디서든 닫을지 (순정은 맨 위일 때만. 사진 정리 앱이 켬)
+    static var pullCloseFromTopBar = false
+    /// 열린 뒤 손으로 스크롤했는지 (안 했으면 아래로 끌어 바로 닫을 수 있음)
+    private var userScrolledSinceOpen = false
+    /// 위쪽 막대 자리의 아래 끝 (화면 좌표)
+    var topBarZone: CGFloat { view.safeAreaInsets.top + 60 }
+
     func allowsZoomDismiss(location: CGPoint, velocity: CGPoint) -> Bool {
         if selecting || isPinching { return false }
         // 순정 iOS 27: 앨범 어디서든 오른쪽으로 쓸면 닫힘 (가장자리만이 아님)
         if velocity.x > 0 && velocity.x > abs(velocity.y) { return true }
         guard ZoomGesture.isDownward(velocity), isViewLoaded, collectionView != nil else { return false }
+        // (사진 정리 앱) 위쪽 막대 자리에서 시작한 아래로 끌기는 스크롤 위치와 상관없이 닫기
+        if GridViewController.pullCloseFromTopBar {
+            // 열리는 중이거나 열린 뒤 아직 스크롤하지 않았으면 어디를 잡아 내려도 닫기 (열리자마자 끌어내리기)
+            if transitioning || !userScrolledSinceOpen { return true }
+            if location.y <= topBarZone { return true }
+        }
         let top = -collectionView.adjustedContentInset.top
         return collectionView.contentOffset.y <= top + 1
     }
