@@ -72,9 +72,12 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
             } else {
                 tabs.tabs = [tab(libraryNav, "library"), tab(albumsNav, "albums"), tab(unsortedNav, "unsorted"), search]
                 // iOS 27: 검색 탭을 따로 떨어진 둥근 버튼으로 (순정과 같은 자리)
+                // (iOS 27 SDK 가 없는 Xcode 26 에서도 빌드되게. GitHub 빌드가 아직 Xcode 26)
+                #if compiler(>=6.4)
                 if #available(iOS 27.0, *) {
                     tabs.prominentTabIdentifier = search.identifier
                 }
+                #endif
             }
         } else {
             tabs.viewControllers = [libraryNav, albumsNav, unsortedNav]

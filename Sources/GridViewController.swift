@@ -4284,10 +4284,15 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // 순정: 화면 크기가 바뀌면 (맨 위에서 두 화면 넘게 내려와 있으면) 마지막 줄을 다시 꽉 채움
         if isRoot, scrollDepth > 2 { gridLayout.fillLastRow(columns: columns) }
         let wasAtLatest = isAtLatest
-        let topItem = collectionView.indexPathsForVisibleItems
-            .compactMap { path in gridLayout.layoutAttributesForItem(at: path).map { (path, $0.frame.minY) } }
-            .filter { $0.1 >= collectionView.contentOffset.y + collectionView.adjustedContentInset.top - 1 }
-            .min { $0.1 < $1.1 }?.0
+        // 한 식으로 이으면 Xcode 26 이 시간 안에 풀지 못해서 나눔
+        let visibleTop: CGFloat = collectionView.contentOffset.y + collectionView.adjustedContentInset.top - 1
+        var topItem: IndexPath?
+        var topY = CGFloat.greatestFiniteMagnitude
+        for path in collectionView.indexPathsForVisibleItems {
+            guard let y = gridLayout.layoutAttributesForItem(at: path)?.frame.minY, y >= visibleTop, y < topY else { continue }
+            topItem = path
+            topY = y
+        }
         let wasAtTop = !isRoot && collectionView.contentOffset.y <= -collectionView.adjustedContentInset.top + 1
         coordinator.animate(alongsideTransition: { [weak self] _ in
             guard let self else { return }
