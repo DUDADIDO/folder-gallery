@@ -1,6 +1,7 @@
 import LinkPresentation
 import Photos
 import UIKit
+import UniformTypeIdentifiers
 
 final class Flag {
     var on = false
@@ -18,10 +19,17 @@ extension UIViewController {
             field.autocapitalizationType = .none
         }
         alert.addAction(UIAlertAction(title: "취소", style: .cancel))
-        alert.addAction(UIAlertAction(title: confirm, style: .default) { [weak alert] _ in
+        let ok = UIAlertAction(title: confirm, style: .default) { [weak alert] _ in
             let text = (alert?.textFields?.first?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty { done(text) }
-        })
+        }
+        // 이름이 비어 있으면 누를 수 없게 (순정과 같음)
+        ok.isEnabled = !initial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        alert.textFields?.first?.addAction(UIAction { [weak ok] action in
+            let text = (action.sender as? UITextField)?.text ?? ""
+            ok?.isEnabled = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }, for: .editingChanged)
+        alert.addAction(ok)
         present(alert, animated: true)
     }
 
@@ -32,8 +40,23 @@ extension UIViewController {
         present(alert, animated: true)
     }
 
+    /// 지금 맨 위에 떠 있는 화면 (잠금·가림 창은 빼고)
+    static var topmost: UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = scenes.flatMap(\.windows).first { $0.windowLevel == .normal && !$0.isHidden && $0.rootViewController != nil }
+        var top = window?.rootViewController
+        while let presented = top?.presentedViewController, !presented.isBeingDismissed { top = presented }
+        return top
+    }
+
+    /// 실패 안내. iOS 확인 창에서 직접 '허용 안 함'을 누른 것은 알리지 않음
+    func toastFailure(_ text: String) {
+        if !Library.lastChangeCancelled { toast(text) }
+    }
+
     /// 잠깐 떴다 사라지는 안내
     func toast(_ text: String) {
+        UIAccessibility.post(notification: .announcement, argument: text)
         let host: UIView = view.window ?? view
         // 아이패드: 사이드바를 뺀 내용 자리 가운데, 아래 막대보다 위
         let isPad = traitCollection.userInterfaceIdiom == .pad
@@ -152,7 +175,7 @@ enum AlbumPickerSheet {
     static func make(title: String, excludeAlbumID: String?, preview: PHAsset? = nil,
                      onPick: @escaping (PHAssetCollection) -> Void,
                      onPickVirtual: ((Folder) -> Void)? = nil,
-                     onCreate: @escaping (String) -> Void) -> UINavigationController {
+                     onCreate: @escaping (_ name: String, _ container: String) -> Void) -> UINavigationController {
         let picker = FoldersViewController(mode: .top)
         var options = FoldersViewController.Options()
         options.showsAuto = false
@@ -161,7 +184,10 @@ enum AlbumPickerSheet {
         options.title = title
         options.pickExcludeAlbumID = excludeAlbumID
         // 가상 앨범(사진 정리 앱의 숨김 목록)도 앨범 화면과 같은 자리에 보여 주고 고를 수 있게
-        if onPickVirtual != nil { options.extraTopGroups = FoldersViewController.defaultOptions.extraTopGroups }
+        if onPickVirtual != nil {
+            options.extraTopGroups = FoldersViewController.defaultOptions.extraTopGroups
+            options.excludedIDs = FoldersViewController.defaultOptions.excludedIDs
+        }
         options.onPick = { folder in
             if folder.isVirtual {
                 onPickVirtual?(folder)
@@ -187,22 +213,60 @@ enum AlbumPickerSheet {
 enum Mover {
     /// 가상 앨범(숨김 목록)을 골랐을 때 (사진 정리 앱이 정함): 앨범, 사진, 원래 앨범 id, 복사인지, 끝나면 done
     static var virtualTarget: ((Folder, [PHAsset], String?, Bool, @escaping (Bool) -> Void) -> Void)?
+    /// 가상 앨범에서 사진을 뺌 (사진 정리 앱이 정함)
+    static var virtualRemove: ((Folder, [PHAsset], @escaping (Bool) -> Void) -> Void)?
+    /// 가상 앨범에서 빼기 전에 본인 확인이 필요하면 확인 (숨기는 중이면 빼는 순간 다시 보이므로)
+    static var virtualGate: ((@escaping (Bool) -> Void) -> Void)?
+    /// 가상 앨범에 새 사진(복제한 것)을 넣음
+    static var virtualInsert: ((Folder, [String]) -> Void)?
+
+    /// 가상 앨범에서 사진 빼기 (본인 확인 → 빼기)
+    static func removeFromVirtual(_ folder: Folder, _ assets: [PHAsset], host: UIViewController, done: @escaping (Bool) -> Void) {
+        let remove = { [weak host] in
+            virtualRemove?(folder, assets) { ok in
+                if ok { host?.toast("\(assets.count)장을 '\(folder.title)' 앨범에서 뺐어요. 사진은 그대로 있어요") }
+                done(ok)
+            }
+        }
+        if let virtualGate { virtualGate { if $0 { remove() } } } else { remove() }
+    }
 
     /// 고른 사진을 내 앨범으로 이동(copy: false)하거나 복사(copy: true)하는 시트. 끝나면 done(성공 여부)
-    static func present(from host: UIViewController, assets: [PHAsset], sourceAlbumID: String?, copy: Bool,
-                        done: @escaping (Bool) -> Void) {
+    /// source: 지금 보고 있는 앨범 (가상 앨범에서 '이동'하면 옮긴 뒤 거기서 뺌)
+    static func present(from host: UIViewController, assets: [PHAsset], sourceAlbumID: String?, source folder: Folder? = nil,
+                        copy: Bool, done: @escaping (Bool) -> Void) {
         guard !assets.isEmpty else { return }
+        if !copy, let folder, folder.isVirtual {
+            let open = { [weak host] in
+                guard let host else { return }
+                showPicker(from: host, assets: assets, sourceAlbumID: nil, leaving: folder, copy: false, done: done)
+            }
+            if let virtualGate { virtualGate { if $0 { open() } } } else { open() }
+            return
+        }
+        showPicker(from: host, assets: assets, sourceAlbumID: sourceAlbumID, leaving: nil, copy: copy, done: done)
+    }
+
+    private static func showPicker(from host: UIViewController, assets: [PHAsset], sourceAlbumID: String?, leaving: Folder?,
+                                   copy: Bool, done finished: @escaping (Bool) -> Void) {
+        // 가상 앨범에서 옮기는 것이면 대상에 넣은 뒤 그 앨범에서 뺌
+        let done: (Bool) -> Void = { ok in
+            guard ok, let leaving, let virtualRemove else { finished(ok); return }
+            virtualRemove(leaving, assets, finished)
+        }
         // 복사는 원래 앨범에서 빼지 않음
         let source: PHAssetCollection? = copy ? nil : sourceAlbumID.flatMap { Library.shared.album(id: $0) }
-        let verb = copy ? "복사" : "이동"
+        // 순정 메뉴 이름에 맞춤: '앨범에 추가' → 추가, '앨범으로 이동' → 이동
+        let verb = copy ? "추가" : "이동"
+        let particle = copy ? "에" : "으로"
         let count = assets.count
         var onPick: ((PHAssetCollection) -> Void)?
-        var onCreate: ((String) -> Void)?
+        var onCreate: ((String, String) -> Void)?
         onPick = { [weak host] album in
             host?.dismiss(animated: true)
             let name = album.localizedTitle ?? ""
             let finish: (Bool) -> Void = { ok in
-                host?.toast(ok ? "\(count)장을 '\(name)' 앨범으로 \(verb)했어요" : "\(verb)하지 못했어요")
+                if ok { host?.toast("\(count)장을 '\(name)' 앨범\(particle) \(verb)했어요") } else { host?.toastFailure("\(verb)하지 못했어요") }
                 done(ok)
             }
             if copy {
@@ -211,10 +275,10 @@ enum Mover {
                 Library.shared.move(assets, to: album, from: source, completion: finish)
             }
         }
-        onCreate = { [weak host] name in
+        onCreate = { [weak host] name, container in
             host?.dismiss(animated: true)
-            Library.shared.createAlbum(title: name, adding: assets, from: source) { ok in
-                host?.toast(ok ? "'\(name)' 앨범을 만들고 \(count)장을 \(verb)했어요" : "앨범을 만들지 못했어요")
+            Library.shared.createAlbum(title: name, in: container, adding: assets, from: source) { ok in
+                if ok { host?.toast("'\(name)' 앨범을 만들고 \(count)장을 \(verb)했어요") } else { host?.toastFailure("앨범을 만들지 못했어요") }
                 done(ok)
             }
         }
@@ -222,15 +286,20 @@ enum Mover {
         if let virtualTarget {
             onPickVirtual = { [weak host] folder in
                 host?.dismiss(animated: true)
+                if folder.id == leaving?.id {
+                    host?.toast("이미 이 앨범에 있어요")
+                    return
+                }
                 virtualTarget(folder, assets, copy ? nil : sourceAlbumID, copy) { ok in
-                    host?.toast(ok ? "\(count)장을 '\(folder.title)' 숨긴 앨범으로 \(verb)했어요" : "\(verb)하지 못했어요")
+                    // 실패는 쓰는 쪽(사진 정리 앱)이 알림
+                    if ok { host?.toast("\(count)장을 숨김 목록의 '\(folder.title)' 앨범\(particle) \(verb)했어요") }
                     done(ok)
                 }
             }
         }
         let nav = AlbumPickerSheet.make(title: copy ? "앨범에 추가" : "앨범으로 이동", excludeAlbumID: sourceAlbumID,
                                         preview: assets.first,
-                                        onPick: { onPick?($0) }, onPickVirtual: onPickVirtual, onCreate: { onCreate?($0) })
+                                        onPick: { onPick?($0) }, onPickVirtual: onPickVirtual, onCreate: { onCreate?($0, $1) })
         host.present(nav, animated: true)
     }
 }
@@ -259,18 +328,22 @@ enum Sharer {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent("share", isDirectory: true)
             try? FileManager.default.removeItem(at: root)
             var urls: [URL] = []
+            var exported: [PHAsset] = []
             for (index, asset) in assets.enumerated() {
                 if cancelled.on { break }
                 let dir = root.appendingPathComponent(String(index), isDirectory: true)
                 try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                if let url = export(asset, to: dir) { urls.append(url) }
+                if let url = export(asset, to: dir) {
+                    urls.append(url)
+                    exported.append(asset)
+                }
                 DispatchQueue.main.async { progress.message = "\(index + 1) / \(total)" }
             }
-            let result = urls
+            let result = urls, ready = exported
             DispatchQueue.main.async {
                 finished.on = true
                 if cancelled.on { return }
-                let show = { present(result, assets: assets, from: host, barButtonItem: barButtonItem, addToAlbum: addToAlbum) }
+                let show = { present(result, assets: ready, missing: total - ready.count, from: host, barButtonItem: barButtonItem, addToAlbum: addToAlbum) }
                 if progressShown {
                     // 알림창이 다 뜬 뒤에 닫아야 닫기가 무시되지 않음
                     func dismissWhenReady() {
@@ -288,7 +361,7 @@ enum Sharer {
         }
     }
 
-    private static func present(_ urls: [URL], assets: [PHAsset], from host: UIViewController,
+    private static func present(_ urls: [URL], assets: [PHAsset], missing: Int, from host: UIViewController,
                                 barButtonItem: UIBarButtonItem?, addToAlbum: (() -> Void)?) {
         guard !urls.isEmpty else {
             host.toast("공유할 파일을 준비하지 못했어요")
@@ -321,7 +394,38 @@ enum Sharer {
                 popover.sourceRect = CGRect(x: host.view.bounds.midX, y: host.view.bounds.maxY - 60, width: 1, height: 1)
             }
         }
-        host.present(sheet, animated: true)
+        host.present(sheet, animated: true) {
+            // 준비하지 못해 빠진 것이 있으면 알림 (장수가 모르게 줄지 않게)
+            if missing > 0 { sheet.toast("\(missing)개는 준비하지 못해서 빠졌어요") }
+        }
+    }
+
+    /// 클립보드에 복사. 비디오도 같이, 고른 순서 그대로. 하나도 못 꺼냈으면 클립보드는 그대로 둠
+    static func copy(_ assets: [PHAsset], from host: UIViewController) {
+        guard !assets.isEmpty else { return }
+        let total = assets.count
+        DispatchQueue.global(qos: .userInitiated).async { [weak host] in
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("copy-" + UUID().uuidString, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            var items: [[String: Any]] = []
+            for (index, asset) in assets.enumerated() {
+                let dir = root.appendingPathComponent(String(index), isDirectory: true)
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                guard let url = export(asset, to: dir),
+                      let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { continue }
+                let type = UTType(filenameExtension: url.pathExtension) ?? (asset.mediaType == .video ? .movie : .jpeg)
+                items.append([type.identifier: data])
+            }
+            if !items.isEmpty { UIPasteboard.general.items = items }
+            let copied = items.count
+            DispatchQueue.main.async {
+                if copied == total {
+                    host?.toast(total == 1 ? "복사했어요" : "\(total)개를 복사했어요")
+                } else {
+                    host?.toast(copied == 0 ? "복사하지 못했어요" : "\(total)개 중 \(copied)개만 복사했어요")
+                }
+            }
+        }
     }
 
     private static func export(_ asset: PHAsset, to dir: URL) -> URL? {

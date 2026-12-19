@@ -62,8 +62,20 @@ final class AlbumCell: UICollectionViewCell {
         if card.center != center { card.center = center }
     }
 
+    /// 기기 글자 크기를 따르는 글꼴 (카드가 작아서 1.5배까지)
+    static func font(_ size: CGFloat, _ weight: UIFont.Weight = .regular) -> UIFont {
+        UIFontMetrics.default.scaledFont(for: .systemFont(ofSize: size, weight: weight), maximumPointSize: size * 1.5)
+    }
+
+    override func traitCollectionDidChange(_ previous: UITraitCollection?) {
+        super.traitCollectionDidChange(previous)
+        if previous?.preferredContentSizeCategory != traitCollection.preferredContentSizeCategory { setNeedsLayout() }
+    }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
+        isAccessibilityElement = true
+        accessibilityTraits = .button
         contentView.addSubview(card)
         card.layer.cornerCurve = .continuous
         card.clipsToBounds = true
@@ -84,7 +96,7 @@ final class AlbumCell: UICollectionViewCell {
             let tile = UIImageView()
             tile.contentMode = .scaleAspectFill
             tile.clipsToBounds = true
-            tile.backgroundColor = .systemGray6
+            tile.backgroundColor = .folderTile
             tile.layer.cornerCurve = .continuous
             card.addSubview(tile)
             tiles.append(tile)
@@ -134,7 +146,7 @@ final class AlbumCell: UICollectionViewCell {
     /// covers: 앨범이면 대표 사진 1장, 폴더면 안의 앨범 대표 사진 최대 4장
     /// 장수 글자만 바꿈 (표지는 그대로)
     func setCountText(_ text: String) {
-        if countLabel.text != text { countLabel.text = text }
+        if countLabel.text != text { countLabel.text = text; accessibilityValue = text }
     }
 
     func configure(title: String, countText: String, isFolder: Bool, covers: [PHAsset], thumbSize: CGSize) {
@@ -142,6 +154,8 @@ final class AlbumCell: UICollectionViewCell {
         self.isFolder = isFolder
         titleLabel.text = title
         countLabel.text = countText
+        accessibilityLabel = title + (isFolder ? ", 폴더" : ", 앨범")
+        accessibilityValue = countText
         coverView.image = nil
         for tile in tiles {
             tile.image = nil
@@ -188,13 +202,16 @@ final class AlbumCell: UICollectionViewCell {
             separator.isHidden = true
             countIcon.isHidden = true
             countLabel.isHidden = true
-            titleLabel.font = .systemFont(ofSize: 17, weight: .medium)
+            titleLabel.font = AlbumCell.font(17, .medium)
+            // 이름 칸: 기본 글자에서는 24 (순정 값), 글자를 키우면 같이 커짐
+            let titleHeight = max(24, titleLabel.font.lineHeight.rounded(.up))
+            let titleFrame = CGRect(x: 10, y: bounds.height - 10 - titleHeight, width: bounds.width - 20, height: titleHeight)
             if isFolder {
                 // 흰 카드 + 사진 넉 장 + 아래 이름
-                card.backgroundColor = .secondarySystemGroupedBackground
+                card.backgroundColor = .folderCard
                 coverView.isHidden = true
                 shade.isHidden = true
-                let pad: CGFloat = 8, gap: CGFloat = 6, footer: CGFloat = 34
+                let pad: CGFloat = 8, gap: CGFloat = 6, footer = titleHeight + 10
                 let tileWidth = (bounds.width - pad * 2 - gap) / 2
                 let tileHeight = max(10, (bounds.height - pad - footer - gap) / 2)
                 for (index, tile) in tiles.enumerated() {
@@ -205,10 +222,12 @@ final class AlbumCell: UICollectionViewCell {
                                         width: tileWidth, height: tileHeight)
                 }
                 titleLabel.textColor = .label
-                titleLabel.frame = CGRect(x: 12, y: bounds.height - footer + 4, width: bounds.width - 24, height: 24)
+                titleLabel.frame = titleFrame
             } else {
                 // 사진이 카드 전체, 아래에 흰 이름
-                card.backgroundColor = .systemGray5
+                // 바탕은 사진 쪽에 (카드 바탕이면 앨범을 닫을 때 줄어드는 카드 밑에 흰 띠로 보임)
+                card.backgroundColor = .clear
+                coverView.backgroundColor = .systemGray5
                 coverView.isHidden = false
                 coverView.frame = CGRect(origin: .zero, size: bounds.size)
                 for tile in tiles {
@@ -219,7 +238,7 @@ final class AlbumCell: UICollectionViewCell {
                 placeholder.frame = CGRect(x: bounds.midX - 22, y: bounds.midY - 30, width: 44, height: 36)
                 titleLabel.textColor = .white
                 // 순정처럼 왼쪽 아래에 흰 이름
-                titleLabel.frame = CGRect(x: 10, y: bounds.height - 34, width: bounds.width - 20, height: 24)
+                titleLabel.frame = titleFrame
             }
         case .pick:
             placeCard(bounds)
@@ -253,10 +272,11 @@ final class AlbumCell: UICollectionViewCell {
             for tile in tiles { card.bringSubviewToFront(tile) }
             shade.removeFromSuperlayer()
             card.layer.addSublayer(shade)
-            titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+            titleLabel.font = AlbumCell.font(15, .semibold)
             titleLabel.textColor = .white
             titleLabel.numberOfLines = 2
-            let titleHeight = min(40, titleLabel.sizeThatFits(CGSize(width: bounds.width - 20, height: 40)).height)
+            let limit = max(40, (titleLabel.font.lineHeight * 2).rounded(.up))
+            let titleHeight = min(limit, titleLabel.sizeThatFits(CGSize(width: bounds.width - 20, height: limit)).height)
             titleLabel.frame = CGRect(x: 10, y: bounds.height - titleHeight - 9, width: bounds.width - 20, height: titleHeight)
             contentView.bringSubviewToFront(titleLabel)
         case .row:
@@ -279,7 +299,9 @@ final class AlbumCell: UICollectionViewCell {
                     tile.frame = CGRect(x: column * (tileSide + gap), y: row * (tileSide + gap), width: tileSide, height: tileSide)
                 }
             } else {
-                card.backgroundColor = .systemGray5
+                // 바탕은 사진 쪽에 (카드 바탕이면 앨범을 닫을 때 줄어드는 카드 밑에 흰 띠로 보임)
+                card.backgroundColor = .clear
+                coverView.backgroundColor = .systemGray5
                 coverView.isHidden = false
                 coverView.frame = CGRect(x: 0, y: 0, width: side, height: side)
                 for tile in tiles {
@@ -289,9 +311,11 @@ final class AlbumCell: UICollectionViewCell {
             }
             let textX = side + 14
             titleLabel.numberOfLines = 1
-            titleLabel.font = .systemFont(ofSize: 17)
+            titleLabel.font = AlbumCell.font(17)
+            countLabel.font = AlbumCell.font(15)
             titleLabel.textColor = .label
-            titleLabel.frame = CGRect(x: textX, y: bounds.midY - 24, width: bounds.width - textX, height: 24)
+            let rowTitle = max(24, titleLabel.font.lineHeight.rounded(.up))
+            titleLabel.frame = CGRect(x: textX, y: bounds.midY - rowTitle, width: bounds.width - textX, height: rowTitle)
             countIcon.isHidden = !isFolder
             countLabel.isHidden = false
             var countX = textX
@@ -299,7 +323,8 @@ final class AlbumCell: UICollectionViewCell {
                 countIcon.frame = CGRect(x: textX, y: bounds.midY + 3, width: 18, height: 16)
                 countX += 24
             }
-            countLabel.frame = CGRect(x: countX, y: bounds.midY, width: bounds.width - countX, height: 22)
+            countLabel.frame = CGRect(x: countX, y: bounds.midY, width: bounds.width - countX,
+                                      height: max(22, countLabel.font.lineHeight.rounded(.up)))
         }
     }
 }
@@ -312,9 +337,11 @@ final class SectionHeaderView: UICollectionReusableView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        label.font = .systemFont(ofSize: 22, weight: .bold)
+        label.font = AlbumCell.font(22, .bold)
+        label.adjustsFontForContentSizeCategory = true
         label.translatesAutoresizingMaskIntoConstraints = false
-        detail.font = .systemFont(ofSize: 13)
+        detail.font = AlbumCell.font(13)
+        detail.adjustsFontForContentSizeCategory = true
         detail.textColor = .secondaryLabel
         detail.textAlignment = .right
         detail.translatesAutoresizingMaskIntoConstraints = false
@@ -366,19 +393,23 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
         /// 있으면 '앨범 고르기': 앨범을 누르면 열지 않고 이걸 부름 (폴더는 들어감)
         var onPick: ((Folder) -> Void)?
         /// 고르기에서 + 로 새 앨범 만들기
-        var onPickCreate: ((String) -> Void)?
+        var onPickCreate: ((_ name: String, _ container: String) -> Void)?
         /// 고르기에서 뺄 앨범 (사진 앱 앨범 id)
         var pickExcludeAlbumID: String?
         /// 새 앨범 화면에 보여 줄 사진 (고른 사진 중 하나)
         var pickPreview: PHAsset?
         /// 첫 화면 '나의 앨범' 위에 더 보여 줄 칸 (제목, 그 칸의 앨범·폴더 id). 가상 앨범(숨김 목록)용
         var extraTopGroups: (() -> [(title: String, ids: [String])])?
+        /// 위 칸에 이미 나와서 '나의 앨범'과 폴더 안에서는 뺄 앨범 id
+        var excludedIDs: (() -> Set<String>)?
     }
     /// 새로 만드는 화면의 기본 설정 (사진 정리 앱이 바꿔 둠)
     static var defaultOptions = Options()
     var options = FoldersViewController.defaultOptions
     private var isPicking: Bool { options.onPick != nil }
     private var headerHeight: CGFloat = 0
+    /// 이름순 등으로 보는 중이라 순서 바꾸기를 못 받은 끌기인지
+    private var refusedBySort = false
 
     private let mode: Mode
     private var collectionView: UICollectionView!
@@ -460,6 +491,8 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
         NotificationCenter.default.addObserver(self, selector: #selector(libraryChanged), name: Library.didChange, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(libraryChanged),
                                                name: UIApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(textSizeChanged),
+                                               name: UIContentSizeCategory.didChangeNotification, object: nil)
         if mode == .hidden {
             NotificationCenter.default.addObserver(self, selector: #selector(lock),
                                                    name: UIApplication.didEnterBackgroundNotification, object: nil)
@@ -525,6 +558,11 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
         view.setNeedsLayout()
     }
 
+    /// 기기 글자 크기가 바뀜: 위에 얹은 화면의 높이를 다시 잼
+    @objc private func textSizeChanged() {
+        DispatchQueue.main.async { [weak self] in self?.topHeaderChanged() }
+    }
+
     private func layoutTopHeader() {
         guard mode == .top, let header = options.topHeader?.view else { return }
         let width = collectionView.bounds.width
@@ -534,9 +572,15 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
                                                          verticalFittingPriority: .fittingSizeLevel).height)
         if abs(height - headerHeight) > 0.5 {
             let atTop = collectionView.contentOffset.y <= -collectionView.adjustedContentInset.top + 1
+            // 여백만 먼저 늘면 내려간 것으로 보고 큰 제목이 접히므로, 갈 자리를 미리 셈해 둠
+            let top = collectionView.contentOffset.y - (height - headerHeight)
             collectionView.contentInset.top += height - headerHeight
             headerHeight = height
-            if atTop { collectionView.contentOffset.y = -collectionView.adjustedContentInset.top }
+            if atTop {
+                collectionView.contentOffset.y = top
+                // 큰 제목이 다시 펴지며 iOS 가 그 높이만큼 더 밀어내므로 한 번 더 맞춤
+                collectionView.contentOffset.y = -collectionView.adjustedContentInset.top
+            }
         }
         header.frame = CGRect(x: 0, y: -headerHeight, width: width, height: headerHeight)
     }
@@ -570,8 +614,8 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
         }
         guard show else { return }
         compactTitle.text = navigationItem.title
-        let top = collectionView.adjustedContentInset.top
-        compactTitle.frame = CGRect(x: view.safeAreaInsets.left + 16, y: -top + (top - Self.compactTitleHeight) + 2,
+        // 목록 위에 얹은 머리 부분(스위치 등)이 있으면 그 위에
+        compactTitle.frame = CGRect(x: view.safeAreaInsets.left + 16, y: -headerHeight - Self.compactTitleHeight + 2,
                                     width: max(0, collectionView.bounds.width - view.safeAreaInsets.left - 32),
                                     height: Self.compactTitleHeight - 8)
     }
@@ -802,8 +846,16 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
 
     private func currentGroups(_ snapshot: Snapshot) -> [Group] {
         let hidden = Prefs.hiddenAlbums
+        let excluded = options.excludedIDs?() ?? []
         func nodes(in container: String) -> [Folder] {
-            (snapshot.children[container] ?? []).compactMap { snapshot.nodes[$0] }
+            (snapshot.children[container] ?? []).compactMap { snapshot.nodes[$0] }.filter { folder in
+                if excluded.isEmpty { return true }
+                if excluded.contains(folder.id) { return false }
+                // 안의 앨범이 모두 빠지는 폴더도 뺌 (원래 빈 폴더는 그대로)
+                guard folder.isGroup else { return true }
+                let inside = snapshot.albums(under: folder.id)
+                return inside.isEmpty || !inside.allSatisfy { excluded.contains($0.id) }
+            }
         }
         switch mode {
         case .top:
@@ -832,7 +884,9 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
     private func covers(_ folder: Folder, _ snapshot: Snapshot) -> [PHAsset] {
         if folder.isGroup {
             var result: [PHAsset] = []
-            for album in snapshot.albums(under: folder.id) {
+            // 열었을 때 안 보이는 앨범(숨김 목록)은 카드에도 안 나오게
+            let excluded = options.excludedIDs?() ?? []
+            for album in snapshot.albums(under: folder.id) where !excluded.contains(album.id) {
                 if let cover = snapshot.cover(album.id) { result.append(cover) }
                 if result.count == 4 { break }
             }
@@ -844,7 +898,8 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
 
     private func countText(_ folder: Folder, _ snapshot: Snapshot) -> String {
         if folder.isGroup {
-            return String(snapshot.children[folder.id]?.count ?? 0)
+            let excluded = options.excludedIDs?() ?? []
+            return String(snapshot.children[folder.id]?.filter { !excluded.contains($0) }.count ?? 0)
         }
         // 켤 때의 임시 목록(자동 분류)은 장수를 모름: 전체 목록이 온 뒤에 (틀린 숫자를 보이지 않게)
         if snapshot.isProvisional(folder.id) { return "" }
@@ -920,9 +975,11 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
         groups = newGroups
         lastSignature = newSignature
         // 숨긴 앨범·폴더 안이 비면 가운데에 안내 (제목 없는 칸이라 머리글 안내가 안 보임)
-        if mode != .top, snapshot.loaded, messageView.isHidden, newGroups.allSatisfy({ $0.folders.isEmpty }) {
+        if mode != .top || isPicking, snapshot.loaded, messageView.isHidden, newGroups.allSatisfy({ $0.folders.isEmpty }) {
             let empty = UILabel()
-            empty.text = mode == .hidden ? "숨긴 앨범이 없어요" : "비어 있어요"
+            empty.text = mode == .hidden ? "숨긴 앨범이 없어요" : (isPicking && !isVirtualContainer
+                ? "고를 앨범이 없어요.\n오른쪽 위 + 로 만들 수 있어요." : "비어 있어요")
+            empty.numberOfLines = 0
             empty.textColor = .secondaryLabel
             empty.font = .systemFont(ofSize: 17)
             empty.textAlignment = .center
@@ -1037,14 +1094,12 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
         if !folder.isGroup, #available(iOS 18.0, *) {
             let id = folder.id
             let options = UIViewController.Transition.ZoomOptions()
+            // 여닫는 동안 뒤의 목록을 어둡고 흐리게 (순정 녹화와 맞춤)
+            options.dimmingColor = UIColor.black.withAlphaComponent(0.78)
+            options.dimmingVisualEffect = UIBlurEffect(style: .dark)
             // 카드(정사각형)를 앨범 화면 맨 위의 정사각형 표지에 맞춤. 닫힐 때 끝에서 크기가 덜컥 바뀌지 않게
             let grid = next as? GridViewController
             if let grid {
-                grid.opensWithZoom = true
-                // 전환 동안 표지 모서리를 이 카드와 같은 비율로 (목록 보기·자동 분류 카드는 비율이 다름)
-                if let card = (collectionView.cellForItem(at: indexPath) as? AlbumCell)?.cardView {
-                    grid.zoomCornerRatio = Self.cornerRatio(of: card)
-                }
                 options.alignmentRectProvider = { [weak grid] _ in
                     grid?.zoomCoverRect() ?? .zero
                 }
@@ -1055,22 +1110,11 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
                                                   velocity: ZoomGesture.point(context.velocity))
                 }
             }
-            next.preferredTransition = .zoom(options: options, sourceViewProvider: { [weak self, weak grid] _ in
-                let card = self?.cardView(forFolderID: id)
-                // 닫힐 때 돌아갈 카드가 그사이 바뀌었을 수 있어 (회전 등) 그 카드에서 다시 잼
-                if let card, let grid, card.bounds.width > 0 {
-                    grid.zoomCornerRatio = FoldersViewController.cornerRatio(of: card)
-                }
-                return card
+            next.preferredTransition = .zoom(options: options, sourceViewProvider: { [weak self] _ in
+                self?.cardView(forFolderID: id)
             })
         }
         navigationController?.pushViewController(next, animated: true)
-    }
-
-    /// 카드 모서리 반지름 ÷ 카드 한 변 (짧은 쪽). 크기를 아직 모르면 0
-    private static func cornerRatio(of card: UIView) -> CGFloat {
-        let side = min(card.bounds.width, card.bounds.height)
-        return side > 0 ? card.layer.cornerRadius / side : 0
     }
 
     /// 확대 전환이 시작하고 돌아올 자리 (그 앨범 카드)
@@ -1152,7 +1196,7 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
                     self?.open(at: indexPath, then: .addPhotos)
                 })
             }
-            middle.append(UIAction(title: "슬라이드쇼 재생", image: UIImage(systemName: "play.rectangle")) { [weak self] _ in
+            middle.append(UIAction(title: "슬라이드쇼 시작", image: UIImage(systemName: "play.rectangle")) { [weak self] _ in
                 self?.open(at: indexPath, then: .slideshow)
             })
         }
@@ -1173,12 +1217,12 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
                     Library.shared.moveCollection(folder.id, into: Snapshot.top)
                 })
             }
-            let lists = snapshot.nodes.values.filter { $0.isGroup && $0.id != folder.id && $0.id != parent }
+            let lists = snapshot.nodes.values.filter { $0.isGroup && !$0.isVirtual && $0.id != folder.id && $0.id != parent }
                 .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
             for list in lists {
                 targets.append(UIAction(title: list.title, image: UIImage(systemName: "folder")) { [weak self] _ in
                     Library.shared.moveCollection(folder.id, into: list.id) { ok in
-                        self?.toast(ok ? "'\(folder.title)' 을(를) '\(list.title)' 폴더로 옮겼어요" : "옮기지 못했어요")
+                        if ok { self?.toast("'\(folder.title)' 을(를) '\(list.title)' 폴더로 옮겼어요") } else { self?.toastFailure("옮기지 못했어요") }
                     }
                 })
             }
@@ -1241,7 +1285,10 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
             Library.shared.deleteCollection(folder.id)
             return
         }
-        confirm(title: "'\(folder.title)' 을(를) 삭제할까요?", message: "폴더와 그 안의 앨범이 삭제돼요. 사진은 삭제되지 않아요.",
+        // 숨김 목록에 있는 앨범은 같이 지우지 않고 폴더 밖으로 뺌
+        let kept = Library.shared.protectedAlbums(in: folder.id).count
+        let note = kept > 0 ? "\n숨김 목록에 있는 앨범 \(kept)개는 지우지 않고 폴더 밖으로 빼요." : ""
+        confirm(title: "'\(folder.title)' 을(를) 삭제할까요?", message: "폴더와 그 안의 앨범이 삭제돼요. 사진은 삭제되지 않아요." + note,
                 action: "삭제") {
             Library.shared.deleteCollection(folder.id)
         }
@@ -1273,6 +1320,11 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
         true
     }
 
+    func collectionView(_ collectionView: UICollectionView, dragSessionDidEnd session: UIDragSession) {
+        if refusedBySort { toast("순서를 바꾸려면 ⋯ 에서 '사용자 설정 순으로 정렬'을 골라 주세요") }
+        refusedBySort = false
+    }
+
     func collectionView(_ collectionView: UICollectionView, dropSessionDidUpdate session: UIDropSession,
                         withDestinationIndexPath destinationIndexPath: IndexPath?) -> UICollectionViewDropProposal {
         guard let id = session.localDragSession?.items.first?.localObject as? String else {
@@ -1284,9 +1336,11 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
            let target = folder(at: path), target.isGroup, target.id != id,
            let frame = collectionView.layoutAttributesForItem(at: path)?.frame,
            frame.insetBy(dx: frame.width * 0.2, dy: frame.height * 0.2).contains(point) {
+            refusedBySort = false
             return UICollectionViewDropProposal(operation: .move, intent: .insertIntoDestinationIndexPath)
         }
         // 순서 바꾸기는 '사용자 설정 순'일 때, 같은 칸 안에서만
+        refusedBySort = Prefs.albumSort != 0 && destinationIndexPath.map { canArrange(section: $0.section) } == true
         guard Prefs.albumSort == 0, let destination = destinationIndexPath, canArrange(section: destination.section) else {
             return UICollectionViewDropProposal(operation: .forbidden)
         }
@@ -1302,7 +1356,7 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
                   target.isGroup, target.id != id else { return }
             let title = snapshot.nodes[id]?.title ?? ""
             Library.shared.moveCollection(id, into: target.id) { [weak self] ok in
-                self?.toast(ok ? "'\(title)' 을(를) '\(target.title)' 폴더로 옮겼어요" : "옮기지 못했어요")
+                if ok { self?.toast("'\(title)' 을(를) '\(target.title)' 폴더로 옮겼어요") } else { self?.toastFailure("옮기지 못했어요") }
             }
             return
         }
@@ -1349,9 +1403,11 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
             // 고르기: + 로 새 앨범만
             if let create = options.onPickCreate {
                 let preview = options.pickPreview
+                // 폴더 안에서 만들면 그 폴더에 생김
+                let container = self.container
                 let plus = UIBarButtonItem(image: UIImage(systemName: "plus"), primaryAction: UIAction { [weak self] _ in
                     // 순정: 표지 미리보기와 이름 칸이 있는 '새로운 앨범' 화면
-                    self?.navigationController?.pushViewController(NewAlbumViewController(preview: preview, done: create), animated: true)
+                    self?.navigationController?.pushViewController(NewAlbumViewController(preview: preview, done: { create($0, container) }), animated: true)
                 })
                 if #available(iOS 26.0, *) { plus.style = .prominent }
                 plus.tintColor = .systemBlue
@@ -1451,7 +1507,7 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
         promptText(title: "새로운 앨범", placeholder: "앨범 이름", confirm: "저장") { [weak self] name in
             guard let self else { return }
             Library.shared.createAlbum(title: name, in: self.container) { ok in
-                if !ok { self.toast("앨범을 만들지 못했어요") }
+                if !ok { self.toastFailure("앨범을 만들지 못했어요") }
             }
         }
     }
@@ -1461,7 +1517,7 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
         promptText(title: "새로운 폴더", placeholder: "폴더 이름", confirm: "저장") { [weak self] name in
             guard let self else { return }
             Library.shared.createFolder(title: name, in: self.container) { ok in
-                if !ok { self.toast("폴더를 만들지 못했어요") }
+                if !ok { self.toastFailure("폴더를 만들지 못했어요") }
             }
         }
     }
@@ -1555,4 +1611,13 @@ final class NewAlbumViewController: UIViewController, UITextFieldDelegate {
         guard !name.isEmpty else { return }
         done(name)
     }
+}
+
+// MARK: - 폴더 카드 색 (순정 화면에서 잰 값)
+
+extension UIColor {
+    /// 폴더 카드 바탕
+    static let folderCard = UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 44 / 255, green: 44 / 255, blue: 46 / 255, alpha: 1) : .white }
+    /// 폴더 카드 안의 빈 칸
+    static let folderTile = UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 68 / 255, green: 68 / 255, blue: 71 / 255, alpha: 1) : .systemGray6 }
 }

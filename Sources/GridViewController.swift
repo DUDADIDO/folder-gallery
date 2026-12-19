@@ -12,6 +12,38 @@ final class AssetCell: UICollectionViewCell {
     // 아래 넷은 처음 쓸 때 만듦. 끝까지 오므린 칸(31칸)은 화면에 셀이 2천 개쯤이라
     // 셀마다 레이어가 적을수록 스크롤이 부드러움 (거기선 하트·길이·체크를 안 그려서 아예 안 생김)
     private var dimView: UIView?
+    /// 손쉬운 사용(VoiceOver)이 읽을 사진. 이름은 물을 때만 만듦 (스크롤에 부담 없게)
+    var spokenAsset: PHAsset?
+
+    override var accessibilityLabel: String? {
+        get { spokenAsset.map(AssetCell.spoken) }
+        set {}
+    }
+
+    override var accessibilityTraits: UIAccessibilityTraits {
+        get { selecting && isSelected ? [.button, .image, .selected] : [.button, .image] }
+        set {}
+    }
+
+    private static let spokenDate: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "ko_KR")
+        formatter.dateStyle = .long
+        formatter.timeStyle = .short
+        return formatter
+    }()
+
+    /// 사진 한 장을 말로: 종류 · 날짜 · 즐겨찾기
+    static func spoken(_ asset: PHAsset) -> String {
+        var parts: [String] = []
+        if asset.mediaType == .video { parts.append("비디오 \(Int(asset.duration.rounded()))초") }
+        else if asset.mediaSubtypes.contains(.photoScreenshot) { parts.append("스크린샷") }
+        else if asset.mediaSubtypes.contains(.photoLive) { parts.append("Live Photo") }
+        else { parts.append("사진") }
+        if let date = asset.creationDate { parts.append(spokenDate.string(from: date)) }
+        if asset.isFavorite { parts.append("즐겨찾기") }
+        return parts.joined(separator: ", ")
+    }
     private var badgeView: UIImageView?
     private var durationView: UILabel?
     /// 즐겨찾기 표시 (순정처럼 왼쪽 아래 작은 흰 하트)
@@ -93,6 +125,7 @@ final class AssetCell: UICollectionViewCell {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        isAccessibilityElement = true
         thumbView.clipsToBounds = true
         thumbView.frame = contentView.bounds   // 처음 한 번만 (아직 변형이 없을 때)
         contentView.addSubview(thumbView)
@@ -256,15 +289,26 @@ final class HeroHeaderView: UICollectionReusableView {
     var assetID: String?
     var requestID: PHImageRequestID = PHInvalidImageRequestID
 
-    /// 표지 위 글자(이름·앨범 모양·장수)의 투명도. 확대 전환 동안 카드처럼 사진만 남길 때 씀
-    var overlayAlpha: CGFloat {
-        get { titleLabel.alpha }
-        set {
-            titleLabel.alpha = newValue
-            countLabel.alpha = newValue
-            glyph.alpha = newValue
-            playButton.alpha = newValue
+    /// 칸 크기를 바꾸는 동안 숨김 (순정: 벌리거나 오므리기 시작하면 표지가 바로 사라지고 바탕만 남음).
+    /// alpha 는 격자 배치가 다시 덮어쓰므로 레이어 투명도를 씀
+    var pinchHidden = false {
+        didSet {
+            guard pinchHidden != oldValue else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.opacity = pinchHidden ? 0 : 1
+            CATransaction.commit()
         }
+    }
+
+    override func apply(_ layoutAttributes: UICollectionViewLayoutAttributes) {
+        super.apply(layoutAttributes)
+        layer.opacity = pinchHidden ? 0 : 1
+    }
+
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        setNeedsLayout()
     }
 
     override init(frame: CGRect) {
@@ -272,18 +316,20 @@ final class HeroHeaderView: UICollectionReusableView {
         clipsToBounds = true
         // 확대 전환 동안만 둥글게 함 (평소에는 0). 앨범 카드와 같은 매끄러운 모서리
         layer.cornerCurve = .continuous
-        backgroundColor = .systemGray5
+        backgroundColor = .clear
+        imageView.backgroundColor = .systemGray5
         imageView.contentMode = .scaleAspectFill
         imageView.clipsToBounds = true
         addSubview(imageView)
-        shade.colors = [UIColor.clear.cgColor, UIColor.black.withAlphaComponent(0.6).cgColor]
+        // 순정: 아래 130pt 에만 아주 옅게
+        shade.colors = [UIColor.clear.cgColor, UIColor.black.withAlphaComponent(0.165).cgColor]
         layer.addSublayer(shade)
-        titleLabel.font = .systemFont(ofSize: 40, weight: .bold)
+        titleLabel.font = .systemFont(ofSize: 34, weight: .bold)
         titleLabel.textColor = .white
         addSubview(titleLabel)
         titleLabel.adjustsFontSizeToFitWidth = true
         titleLabel.minimumScaleFactor = 0.6
-        countLabel.font = .systemFont(ofSize: 17, weight: .semibold)
+        countLabel.font = .systemFont(ofSize: 15, weight: .semibold)
         countLabel.textColor = .white
         addSubview(countLabel)
         glyph.tintColor = .white
@@ -291,9 +337,12 @@ final class HeroHeaderView: UICollectionReusableView {
         glyph.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
         addSubview(glyph)
         var config = UIButton.Configuration.filled()
-        config.image = UIImage(systemName: "play.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .bold))
+        config.image = UIImage(systemName: "play.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .bold))
         config.baseForegroundColor = .white
-        config.baseBackgroundColor = UIColor.white.withAlphaComponent(0.3)
+        // 순정: 밝은 화면은 흰 동그라미, 어두운 화면은 검은 동그라미
+        config.baseBackgroundColor = UIColor {
+            $0.userInterfaceStyle == .dark ? UIColor(white: 0.1, alpha: 0.46) : UIColor(white: 1, alpha: 0.6)
+        }
         config.cornerStyle = .capsule
         playButton.configuration = config
         playButton.addAction(UIAction { [weak self] _ in self?.onPlay?() }, for: .primaryActionTriggered)
@@ -308,15 +357,90 @@ final class HeroHeaderView: UICollectionReusableView {
         super.layoutSubviews()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        imageView.frame = bounds
-        shade.frame = CGRect(x: 0, y: bounds.height * 0.5, width: bounds.width, height: bounds.height * 0.5)
+        let height = bounds.height - PhotoGridLayout.coverGap
+        imageView.frame = CGRect(x: 0, y: 0, width: bounds.width, height: height)
+        shade.frame = CGRect(x: 0, y: height - 130, width: bounds.width, height: 130)
         CATransaction.commit()
-        // 왼쪽 아래: 이름, 그 아래 작은 앨범 모양 + "10개의 항목"
-        // 순정 iOS 27: 왼쪽 16, 이름 40pt 굵게, 그 아래 앨범 모양 + "항목 N개", 오른쪽 아래 재생 버튼
-        glyph.frame = CGRect(x: 16, y: bounds.height - 38, width: 18, height: 18)
-        countLabel.frame = CGRect(x: 40, y: bounds.height - 41, width: bounds.width - 120, height: 24)
-        titleLabel.frame = CGRect(x: 16, y: bounds.height - 92, width: bounds.width - 100, height: 50)
-        playButton.frame = CGRect(x: bounds.width - 16 - 44, y: bounds.height - 18 - 44, width: 44, height: 44)
+        // 순정 iOS 27 화면에서 잰 값: 왼쪽 16, 이름 34pt 굵게, 그 아래 앨범 모양 + 장수 15pt, 오른쪽 아래 지름 41 재생 버튼.
+        // 가로 화면에서는 카메라 구멍을 피해 안전 영역만큼 들어옴
+        let left = safeAreaInsets.left + 16, right = safeAreaInsets.right + 16
+        glyph.frame = CGRect(x: left, y: height - 35.5, width: 16, height: 16)
+        countLabel.frame = CGRect(x: left + 20.5, y: height - 37.5, width: bounds.width - left - right - 80, height: 20)
+        titleLabel.frame = CGRect(x: left, y: height - 78, width: bounds.width - left - right - 60, height: 42)
+        playButton.frame = CGRect(x: bounds.width - right - 41, y: height - 15.5 - 41, width: 41, height: 41)
+    }
+}
+
+/// 격자. 앨범을 끌어 닫을 상황에서는 스크롤이 시작하지 않게 양보함
+final class GridCollectionView: UICollectionView {
+    var yieldsPan: ((UIPanGestureRecognizer) -> Bool)?
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === panGestureRecognizer, yieldsPan?(panGestureRecognizer) == true { return false }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
+    }
+}
+
+/// 앨범에서 표지가 위로 지나간 뒤 위쪽 막대 자리에 뜨는 작은 제목 (순정: 뒤로 버튼 옆에 이름과 장수, 고르는 중에는 가운데).
+/// 사진 위에서도 읽히게 위쪽을 어둡게 함
+final class CompactAlbumTitle: UIView {
+    let titleLabel = UILabel()
+    let countLabel = UILabel()
+    private let shade = CAGradientLayer()
+    private let shadeView = UIView()
+    private let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+    private let blurMask = CAGradientLayer()
+    private let blurMaskView = UIView()
+    /// 글자와 어두운 띠는 따로 나타남 (핀치를 시작하면 띠가 먼저, 사진이 막대 밑으로 들어오면 글자)
+    func show(shade: Bool, text: Bool) {
+        shadeView.alpha = shade ? 1 : 0
+        titleLabel.alpha = text ? 1 : 0
+        countLabel.alpha = text ? 1 : 0
+    }
+    var centered = false { didSet { if centered != oldValue { setNeedsLayout() } } }
+    /// 위쪽 막대 단추들의 세로 가운데, 글자가 쓸 수 있는 가로 범위 (이 뷰 좌표)
+    var barCenterY: CGFloat = 0 { didSet { if barCenterY != oldValue { setNeedsLayout() } } }
+    var textRange: ClosedRange<CGFloat> = 0...0 { didSet { if textRange != oldValue { setNeedsLayout() } } }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        shade.colors = [UIColor.black.withAlphaComponent(0.4).cgColor, UIColor.black.withAlphaComponent(0.25).cgColor, UIColor.clear.cgColor]
+        // 아래로 갈수록 옅어지는 흐림 (순정 막대 밑)
+        blurMask.colors = [UIColor.black.cgColor, UIColor.black.withAlphaComponent(0.8).cgColor, UIColor.clear.cgColor]
+        blurMask.locations = [0, 0.6, 1]
+        blurMaskView.layer.addSublayer(blurMask)
+        blur.mask = blurMaskView
+        shadeView.addSubview(blur)
+        shade.locations = [0, 0.6, 1]
+        shadeView.layer.addSublayer(shade)
+        addSubview(shadeView)
+        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        countLabel.font = .systemFont(ofSize: 12)
+        for label in [titleLabel, countLabel] {
+            label.textColor = .white
+            addSubview(label)
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shadeView.frame = bounds
+        shade.frame = shadeView.bounds
+        blur.frame = shadeView.bounds
+        blurMaskView.frame = shadeView.bounds
+        blurMask.frame = shadeView.bounds
+        CATransaction.commit()
+        let width = max(0, textRange.upperBound - textRange.lowerBound)
+        for label in [titleLabel, countLabel] { label.textAlignment = centered ? .center : .natural }
+        titleLabel.frame = CGRect(x: textRange.lowerBound, y: barCenterY - 18, width: width, height: 20)
+        countLabel.frame = CGRect(x: textRange.lowerBound, y: barCenterY + 2, width: width, height: 16)
     }
 }
 
@@ -375,11 +499,15 @@ final class PhotoGridLayout: UICollectionViewLayout {
 
     static func isCompact(_ columns: Int) -> Bool { columns >= compactColumns }
     /// 앨범 표지 높이 ÷ 화면 너비 (순정 iOS 27 앨범 화면: iPhone 14 Pro 393pt 너비에 약 480pt)
-    static let phoneCoverRatio: CGFloat = 1.22
+    /// 사진 480pt + 첫 줄과의 틈 2pt
+    static let phoneCoverRatio: CGFloat = 1.2265
+    static let coverGap: CGFloat = 2
     /// 표지 높이 ÷ 너비. 아이패드처럼 넓으면 화면을 다 덮지 않게 낮게
     static func coverRatio(width: CGFloat) -> CGFloat {
+        // 아이폰 가로: 순정은 852pt 너비에 273pt + 틈 2pt
+        if width > 600, UIDevice.current.userInterfaceIdiom == .phone { return 0.3228 }
         // 아이패드 가로(넓음)에서는 높이를 세로일 때쯤(약 520pt)으로 묶음. 안 묶으면 화면을 거의 다 덮음
-        width > 600 ? min(0.62, 520 / width) : phoneCoverRatio
+        return width > 600 ? min(0.62, 520 / width) : phoneCoverRatio
     }
     /// 칸 크기를 바꾸는 중인 상태: columns 배치의 사진 줄(높이·사이)을 scale 배로. 머리글 높이는 그대로
     struct Zoom {
@@ -1022,6 +1150,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private var sections: DaySections = []
     /// 보관함·미분류 위의 제목 (순정 iOS 27 처럼 사진 위에 어두운 그라데이션 + 흰 큰 제목 + 날짜·개수)
     private let titleOverlay = LibraryTitleOverlay()
+    /// 앨범: 표지가 지나간 뒤 뜨는 작은 제목
+    private lazy var compactTitle = CompactAlbumTitle()
+    private var compactTitleShown = (shade: false, text: false)
     /// 보관함 아래 [년 | 월 | 전체] (끝까지 오므렸거나 년·월 보기일 때)
     private let modeBar = LibraryModeBar()
     private var moments: MomentsViewController?
@@ -1092,6 +1223,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // (사진 정리 앱) 보관함형 격자도 정해 둔 칸 수까지만 (예: 1·3·5·15)
         if let limit = GridViewController.rootLevelLimit {
             computedLevels = computedLevels.filter { $0 <= limit }
+            // 가로 아이폰은 촘촘한 칸이 33칸부터라 다 걸러짐: 정해 둔 칸 수를 그대로 둠
+            if PhotoGridLayout.isCompact(limit), computedLevels.last != limit { computedLevels.append(limit) }
         }
         guard computedLevels != levels else { return }
         levels = computedLevels
@@ -1106,9 +1239,19 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         updateThumbSize()
         collectionView?.reloadData()
     }
-    private var columns = 5
+    private var columns = 5 {
+        didSet {
+            // 순정 앨범: 촘촘한 줄에서는 '선택' 단추가 없음
+            if !isRoot, PhotoGridLayout.isCompact(columns) != PhotoGridLayout.isCompact(oldValue) { updateChrome() }
+            // 촘촘한 줄에는 길이·하트 표시가 없음 (바꾸기 직전 것이 남아 떠 있지 않게)
+            if PhotoGridLayout.isCompact(columns) { badgeLayer?.isHidden = true }
+        }
+    }
+    /// 가로로 돌리면서 3칸을 5칸으로 바꿨는지 (세로로 돌아오면 되돌림)
+    private var widenedForLandscape = false
     private var pinchRecognizer: UIPinchGestureRecognizer?
     private var dragSelectRecognizer: UIPanGestureRecognizer?
+    private var dragTouchDown: CGPoint = .zero
     /// 끌어 고르기: 시작 차례, 고르는지(아니면 빼는지), 시작 전 고른 것, 지금 칠한 범위
     private var dragSelect: (start: Int, selecting: Bool, before: Set<Int>, range: ClosedRange<Int>)?
     private var dragScrollLink: CADisplayLink?
@@ -1339,18 +1482,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private var reloadPending = false
     /// 선택 모드가 '밀어서 뒤로'를 막을 때 쓰는 이름표 (앨범 화면 자체가 막는 것과 따로)
     private let selectionSwipeToken = NSObject()
-    /// 화면 바탕. 확대 전환 동안 사라지게 하려고 화면·격자 자체의 바탕색 대신 따로 둠 (화면 자체는 건드리지 않음)
+    /// 화면 바탕 (격자 자체의 바탕색 대신 따로 둠)
     private let backdrop = UIView()
-    /// 확대 전환 동안 표지만 남긴 상태인지 (사진 칸·바탕·표지 글자를 숨기고 표지 모서리를 카드처럼 둥글게)
-    private var zoomCollapsed = false
 
     /// 이 화면이 보여 주는 앨범 ID ("all" = 보관함)
     var folderID: String { folder.id }
-    /// 앨범 카드에서 확대 전환으로 열린 앨범 화면인지 (여는 쪽에서 정함)
-    var opensWithZoom = false
-    /// 앨범 카드의 모서리 반지름 ÷ 카드 한 변 (여는 쪽이 실제 카드에서 재서 넣음).
-    /// 확대 전환 동안 표지 모서리를 표지 한 변 × 이 값으로 해서, 카드 크기로 줄었을 때 카드와 같은 모서리가 되게
-    var zoomCornerRatio: CGFloat = 0
 
     private lazy var shareItem = UIBarButtonItem(image: UIImage(systemName: "square.and.arrow.up"), style: .plain, target: self, action: #selector(shareSelected))
     /// 순정 iOS 27 선택 막대 가운데: "선택된 항목 표시(N개)" — 누르면 고른 것만 보기 / 다시 누르면 전체
@@ -1424,7 +1560,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             guard asset.pixelWidth > 0, asset.pixelHeight > 0 else { return 1 }
             return CGFloat(asset.pixelWidth) / CGFloat(asset.pixelHeight)
         }
-        collectionView = UICollectionView(frame: view.bounds, collectionViewLayout: gridLayout)
+        let grid = GridCollectionView(frame: view.bounds, collectionViewLayout: gridLayout)
+        // 앨범을 끌어 닫을 상황이면 스크롤은 시작하지 않음 (확대 전환이 손가락을 따라가며 닫음)
+        grid.yieldsPan = { [weak self] pan in self?.panShouldClose(pan) ?? false }
+        collectionView = grid
         collectionView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         collectionView.backgroundColor = .clear
         collectionView.dataSource = self
@@ -1481,13 +1620,13 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 view.addSubview(modeBar)
             }
             view.addSubview(titleOverlay)
-            // 위쪽은 우리 그라데이션이 맡음 (시스템 가장자리 효과가 겹치면 막대 아래로 딱딱한 선이 생김)
-            if #available(iOS 26.0, *) {
-                collectionView.topEdgeEffect.isHidden = true
-            }
+        }
+        // 위쪽은 우리 그라데이션이 맡음 (시스템 가장자리 효과가 겹치면 막대 아래로 딱딱한 선이나 하얀 띠가 생김)
+        if #available(iOS 26.0, *) {
+            collectionView.topEdgeEffect.isHidden = true
         }
 
-        emptyLabel.text = "사진이 없어요"
+        emptyLabel.text = libraryFilter == .all ? "사진이 없어요" : "조건에 맞는 사진이 없어요"
         emptyLabel.textColor = .secondaryLabel
         emptyLabel.textAlignment = .center
         emptyLabel.numberOfLines = 0
@@ -1523,10 +1662,53 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         updateChrome()
     }
 
+    /// 표지의 큰 이름이 위쪽 막대 밑으로 들어가면 작은 제목을 띄움
+    private func updateCompactTitle(animated: Bool) {
+        guard !isRoot, isViewLoaded, collectionView != nil, let cover = gridLayout.coverHeight else { return }
+        let barBottom = view.safeAreaInsets.top
+        guard barBottom > 0 else { return }
+        if compactTitle.superview !== view {
+            compactTitle.show(shade: false, text: false)
+            view.insertSubview(compactTitle, aboveSubview: collectionView)
+        }
+        compactTitle.titleLabel.text = folder.title
+        compactTitle.countLabel.text = "\(list.count.formatted())개의 항목"
+        compactTitle.centered = selecting
+        compactTitle.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: barBottom + 28)
+        if let bar = navigationController?.navigationBar {
+            compactTitle.barCenterY = view.convert(bar.bounds, from: bar).midY
+        }
+        // 왼쪽: 뒤로 버튼 옆 (순정 72pt). 오른쪽: 단추 셋 앞까지. 고르는 중에는 '전체 선택'과 단추 둘 사이 가운데
+        let left = view.safeAreaInsets.left, right = view.bounds.width - view.safeAreaInsets.right
+        compactTitle.textRange = selecting ? (left + 120)...max(left + 120, right - 120) : besideBackButton...max(besideBackButton, right - 195)
+        // 핀치 중에는 띠는 바로, 글자는 사진이 막대 밑에 닿으면 (그리고 있는 배치의 자리로 봄)
+        let zooming = stockZoom != nil
+        var offset = collectionView.contentOffset.y
+        if zooming, let main = metalLayers.last(where: { $0.alpha >= 0.5 }) { offset = main.offset }
+        let text = !list.isEmpty && offset + barBottom > cover - 45
+        let shown = (shade: text || zooming || (!list.isEmpty && offset > 60), text: text)
+        guard shown != compactTitleShown else { return }
+        // 띠는 핀치를 시작하면 표지가 사라지는 것과 같이 바로
+        let now = !animated || (zooming && shown.shade != compactTitleShown.shade)
+        compactTitleShown = shown
+        let change = { self.compactTitle.show(shade: shown.shade, text: shown.text) }
+        if now { change() } else {
+            UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction], animations: change)
+        }
+    }
+
+    /// 앨범·미분류 화면의 위쪽 단추는 늘 사진 위에 있으므로 어두운 유리에 흰 그림 (순정처럼)
+    private func styleBarOverCover(_ on: Bool) {
+        guard !isRoot || hasBackButton, #available(iOS 26.0, *) else { return }
+        let overPhotos = isRoot ? !list.isEmpty : gridLayout.coverHeight != nil
+        navigationController?.navigationBar.overrideUserInterfaceStyle = on && overPhotos ? .dark : .unspecified
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         updateLevelsIfNeeded()
         updateThumbSize()
+        if !isRoot { updateCompactTitle(animated: false) }
         if isRoot {
             layoutTitleOverlay()
             alignShortContentToBottom()
@@ -1584,7 +1766,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private var boundaryChips: [Int: UILabel] = [:]
 
     private func updateBoundaryChips() {
-        guard folder.id == "all", collectionView != nil else { return }
+        guard isRoot, collectionView != nil else { return }
         let dense = PhotoGridLayout.isCompact(columns) && moments == nil && !list.isEmpty
         guard dense else {
             boundaryChips.values.forEach { $0.removeFromSuperview() }
@@ -1639,21 +1821,22 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         //  · 해가 바뀌는 자리마다 칩을 두되, 앞 칩에서 80pt(31칸의 7줄쯤) 넘게 떨어져야 보임
         //    → 한두 장짜리 해가 이어지면 그 첫 해 하나만. 보관함 첫 해에는 칩이 없음
         //  · 해가 줄 가운데서 바뀌면 칩은 그다음 줄 왼쪽에
-        //  · 화면 위로 지나간 마지막 칩은 제목 밑에 붙어 있다가, 다음 칩이 오면 밀려 올라감
+        //  · 화면 위로 지나간 마지막 칩은 제목 밑에 붙어 있다가, 다음 칩이 오면 흐려져 사라짐
         let width = collectionView.bounds.width
         if shownChipsKey.version != list.version || shownChipsKey.columns != columns || shownChipsKey.width != width {
             if zooming == nil { shownChipsKey = (list.version, columns, width) }
             shownChips.removeAll()
             // 해 칩 ↔ 달 칩이 바뀔 때만 새로 만듦
-            if chipsByMonth != (drawn < densestColumns) {
-                chipsByMonth = drawn < densestColumns
+            let monthly = drawn <= PhotoGridLayout.compactColumns
+            if chipsByMonth != monthly {
+                chipsByMonth = monthly
                 boundaryChips.values.forEach { $0.removeFromSuperview() }
                 boundaryChips.removeAll()
             }
             var lastY: CGFloat = 0
             // 31칸은 해마다, 15칸은 달마다
             let columns = drawn
-            let byMonth = columns < densestColumns
+            let byMonth = monthly
             let starts: [(flat: Int, year: Int, month: Int)] = byMonth ? monthStarts
                 : yearStarts.map { (flat: $0.flat, year: $0.year, month: 0) }
             for start in starts where start.flat > 0 {
@@ -1680,11 +1863,14 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         var keep = Set<Int>()
         let height: CGFloat = 28   // 순정 PXZoomableInlineHeaderView 높이
         for (index, entry) in shownChips.enumerated() {
+            // 지나간 칩은 안 보임 (제목 뒤에 겹쳐 남지 않게)
+            if let sticky, index < sticky { continue }
             var y = entry.y
+            var alpha: CGFloat = 1
             if index == sticky {
                 y = pinY
-                // 다음 칩이 오면 밀려 올라감
-                if index + 1 < shownChips.count { y = min(y, shownChips[index + 1].y - height) }
+                // 순정 iOS 27.3: 밀려 올라가지 않고, 다음 칩이 다가오면 제자리에서 흐려져 사라짐
+                if index + 1 < shownChips.count { alpha = min(1, max(0, (shownChips[index + 1].y - pinY - height) / 12)) }
             }
             guard y + height > visible.minY - 40, y < visible.maxY + 40 else { continue }
             keep.insert(entry.flat)
@@ -1702,7 +1888,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 // 순정 날짜 글: 해 "yyyy", 달 "MMM"(홀로 쓰는 꼴) 템플릿, 해와 달 사이 4pt
                 let year = GridViewController.chipYear(entry.year)
                 if entry.month > 0 {
-                    let text = NSMutableAttributedString(string: year, attributes: [.font: font, .foregroundColor: UIColor.label])
+                    // 순정 iOS 27.3: 해는 옅게, 달만 진하게
+                    let text = NSMutableAttributedString(string: year, attributes: [.font: font, .foregroundColor: UIColor.secondaryLabel])
                     // 4pt 는 해의 마지막 글자 뒤에만
                     let last = (year as NSString).rangeOfComposedCharacterSequence(at: max(0, (year as NSString).length - 1))
                     text.addAttribute(.kern, value: 4, range: last)
@@ -1720,7 +1907,12 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             }()
             let frame = CGRect(x: collectionView.safeAreaInsets.left + 15, y: y, width: chip.bounds.width, height: height)
             if chip.frame != frame { chip.frame = frame }
-            if chip.alpha < 1 { UIView.animate(withDuration: 0.2) { chip.alpha = 1 } }
+            if index == sticky, alpha < 1 {
+                chip.layer.removeAnimation(forKey: "opacity")
+                chip.alpha = alpha
+            } else if chip.alpha < 1 {
+                UIView.animate(withDuration: 0.2) { chip.alpha = 1 }
+            }
         }
         for (flat, chip) in boundaryChips where !keep.contains(flat) {
             chip.removeFromSuperview()
@@ -2635,18 +2827,14 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         // 칸 바꾸기가 끝나 가는 중에 스크롤하면 고정된 표지 그림을 치움 (진짜 표지만 스크롤을 따라감)
-        if scrollView === collectionView, heroShot != nil, pinch == nil || !isPinching { endHeroDuringZoom() }
         // (사진 정리 앱) 열리고 아직 스크롤 안 했거나 위쪽 막대에서 시작한 아래로 끌기: 스크롤 대신 앨범 닫기.
         // 확대 전환의 끌어 닫기는 맨 위일 때만 받아서, 맨 아래에서 열린 긴 앨범은 여기서 직접 닫음
         if scrollView === collectionView, GridViewController.pullCloseFromTopBar, !isRoot, !selecting, !isPinching,
            let nav = navigationController, nav.viewControllers.count > 1, nav.topViewController === self {
             let pan = scrollView.panGestureRecognizer
-            let velocity = pan.velocity(in: view)
-            let location = pan.location(in: view)
-            let atTop = scrollView.contentOffset.y <= -scrollView.adjustedContentInset.top + 1
-            // 맨 위에서 끌면 원래 확대 전환이 닫아야 하는데, 가끔 격자의 늘어나는 스크롤이 먼저 잡아서 안 닫힘 → 그때도 닫기
-            if ZoomGesture.isDownward(velocity), nav.transitionCoordinator == nil,
-               atTop || !userScrolledSinceOpen || location.y <= topBarZone + 40 {
+            // 확대 전환이 끌기를 받았으면 panShouldClose 가 스크롤을 막아 여기까지 오지 않음.
+            // 갑자기 빠르게 끌면 확대 전환이 못 받으므로(iOS 17 은 늘) 그때는 바로 닫음
+            if nav.transitionCoordinator == nil, isPullToClose(pan) {
                 pan.isEnabled = false
                 pan.isEnabled = true
                 nav.popViewController(animated: true)
@@ -2667,18 +2855,61 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         updateModeBar()
     }
 
+    /// 아래로 끌어 앨범을 닫는 끌기인지 (맨 위이거나, 열고 아직 스크롤하지 않았거나, 위쪽 막대에서 시작)
+    private func isPullToClose(_ pan: UIPanGestureRecognizer) -> Bool {
+        guard ZoomGesture.isDownward(pan.velocity(in: view)) else { return false }
+        let atTop = collectionView.contentOffset.y <= -collectionView.adjustedContentInset.top + 1
+        return atTop || !userScrolledSinceOpen || pan.location(in: view).y <= topBarZone + 40
+    }
+
+    /// 확대 전환이 끌어 닫기를 받아들인 때
+    private var zoomDismissAcceptedAt: CFTimeInterval = 0
+
+    /// 스크롤 대신 확대 전환의 끌어 닫기에 맡길지 (확대 전환이 이 끌기를 받았을 때만)
+    private func panShouldClose(_ pan: UIPanGestureRecognizer) -> Bool {
+        guard CACurrentMediaTime() - zoomDismissAcceptedAt < 0.5, GridViewController.pullCloseFromTopBar, !isRoot, !selecting, !isPinching,
+              let nav = navigationController, nav.viewControllers.count > 1, nav.topViewController === self else { return false }
+        return isPullToClose(pan)
+    }
+
     private func setColumnsDirectly(_ value: Int) {
         guard levels.contains(value), value != columns else { return }
         finishPinchNow()
         columns = value
+        // 보던 자리에 머묾: 최신 끝이면 끝에, 아니면 화면 맨 위 사진이 그대로
+        let wasAtLatest = isRoot && isAtLatest
+        let top = topVisibleItem()
         gridLayout.columns = value
-        Prefs.gridColumns = value
+        if isRoot { Prefs.gridColumns = value } else { Prefs.albumGridColumns = value }
         updateThumbSize()
-        collectionView.reloadData()
+        reloadKeepingSelection()
         collectionView.layoutIfNeeded()
         alignShortContentToBottom()
-        scrollToLatest()
+        if wasAtLatest { scrollToLatest() } else { scroll(toTop: top) }
         updateYearChip()
+    }
+
+    /// 들어 있는 사진은 그대로고 모양만 바뀔 때 다시 그림 (reloadData 는 고른 것을 잊어버려서 다시 고름)
+    private func reloadKeepingSelection() {
+        let picked = collectionView.indexPathsForSelectedItems ?? []
+        collectionView.reloadData()
+        for path in picked { collectionView.selectItem(at: path, animated: false, scrollPosition: []) }
+    }
+
+    /// 화면 맨 위에 다 보이는 첫 사진
+    private func topVisibleItem() -> IndexPath? {
+        let top = collectionView.contentOffset.y + collectionView.adjustedContentInset.top - 1
+        return collectionView.indexPathsForVisibleItems
+            .compactMap { path in gridLayout.layoutAttributesForItem(at: path).map { (path, $0.frame.minY) } }
+            .filter { $0.1 >= top }
+            .min { ($0.1, $0.0) < ($1.1, $1.0) }?.0
+    }
+
+    private func scroll(toTop path: IndexPath?) {
+        guard let path, let frame = gridLayout.layoutAttributesForItem(at: path)?.frame else { return }
+        let inset = collectionView.adjustedContentInset
+        let maxOffset = max(-inset.top, collectionView.contentSize.height + inset.bottom - collectionView.bounds.height)
+        collectionView.contentOffset.y = min(max(-inset.top, frame.minY - inset.top), maxOffset)
     }
 
     /// 사진이 한 화면보다 적으면 순정처럼 최신이 있는 아래쪽에 붙임 (제목 밑에 가리지 않게)
@@ -2693,6 +2924,17 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         }
     }
 
+    private var hasBackButton: Bool {
+        guard let first = navigationController?.viewControllers.first else { return false }
+        return first !== self && first !== parent
+    }
+
+    /// 뒤로 단추(44) 바로 옆, 12 띄운 자리. 가로 아이폰은 단추가 안전 영역보다 21.5 바깥에 있음
+    private var besideBackButton: CGFloat {
+        let left = view.safeAreaInsets.left
+        return (traitCollection.verticalSizeClass == .compact && left > 22 ? left - 21.5 : left + 16) + 44 + 12
+    }
+
     private func layoutTitleOverlay() {
         let barFrame = navigationController.map { view.convert($0.navigationBar.frame, from: $0.view) }
             ?? CGRect(x: 0, y: view.safeAreaInsets.top, width: view.bounds.width, height: 54)
@@ -2705,7 +2947,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
            let tabs = tabBarController, tabs.mode == .tabSidebar, tabs.isTabBarHidden, tabs.sidebar.isHidden {
             buttonRoom = 56
         }
-        titleOverlay.leading = view.safeAreaInsets.left + 20 + buttonRoom
+        // 다른 화면에서 밀고 들어왔으면(사진 정리 앱의 미분류) 뒤로 단추가 있으므로 그 옆에서 시작
+        titleOverlay.leading = hasBackButton && !selecting ? besideBackButton : view.safeAreaInsets.left + 16 + buttonRoom
         updateTitleOverlay()
     }
 
@@ -2718,6 +2961,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         if titleOverlay.dark != dark {
             titleOverlay.dark = dark
             setNeedsStatusBarAppearanceUpdate()
+            if navigationController?.topViewController === self { styleBarOverCover(true) }
         }
     }
 
@@ -2726,7 +2970,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         guard !list.isEmpty else { return nil }
         // 순정: 촘촘한 칸(15·31칸)에서는 제목 밑 글자가 없고 연도 칩만
         // (칸 크기를 바꾸는 중에는 지금 그리는 배치 기준 — 순정: 틈 있는 배치로 바뀔 때 글자가 나타남)
-        if folder.id == "all", PhotoGridLayout.isCompact(gridLayout.zoom?.columns ?? columns), moments == nil { return nil }
+        if isRoot, PhotoGridLayout.isCompact(gridLayout.zoom?.columns ?? columns), moments == nil { return nil }
         let latestAtBottom = !newestFirst
         let offset = collectionView.contentOffset.y
         let inset = collectionView.adjustedContentInset
@@ -2803,7 +3047,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        if scrollView === collectionView { stockPreheat() }
+        if scrollView === collectionView {
+            stockPreheat()
+            if !isRoot, !isPinching { updateCompactTitle(animated: true) }
+        }
         guard isRoot, scrollView === collectionView else { return }
         updateScrollRegime()
         trackScrollForAccessory()
@@ -2936,11 +3183,13 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        // 가로로 든 채 열거나, 사진을 보는 동안 돌렸을 때
+        if let size = navigationController?.view.bounds.size, size.width > 0 { matchColumnsToOrientation(size) }
         navigationController?.setNavigationBarHidden(false, animated: animated)
         navigationController?.setToolbarHidden(!selecting, animated: animated)
         holdReloadsDuringTransition()
         blockSwipeAnywhereIfAlbum()
-        expandCoverAlongsideOpening(animated: animated)
+        styleBarOverCover(true)
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -2952,12 +3201,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.warmMetal() }
         // 전환을 취소하고 돌아왔을 때도 다시 막음
         blockSwipeAnywhereIfAlbum()
-        // 열림이 끝났거나 닫기를 취소하고 돌아옴: 숨긴 것이 남지 않게
-        if zoomCollapsed { setZoomCollapsed(false) }
         // 선택 중이 아니면 아래 막대는 숨기고 탭 막대는 보이게 (어긋난 채로 남지 않게. 맞으면 건드리지 않음)
         if !selecting { navigationController?.ensureBrowsingBars(of: self) }
         installNativeModeBar()
         updateModeBar()
+        startCoverSlides()
     }
 
     // MARK: 아이폰 [년 | 월 | 전체] — 순정처럼 시스템 탭 막대 최소화 + 아래 액세서리
@@ -3182,6 +3430,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        stopCoverSlides()
+        styleBarOverCover(false)
         // 칸 수를 바꾸던 중이면 가까운 칸 수로 바로 마침
         finishPinchNow()
         leaveStrips()
@@ -3195,99 +3445,19 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         navigationController?.setBackSwipe(blocked: nil, by: self)
         // 선택 모드인 채로 닫히면(앨범이 지워짐 등) 뒤 화면에 막힌 채로 남지 않게
         if isMovingFromParent { navigationController?.setBackSwipe(blocked: nil, by: selectionSwipeToken) }
-        collapseToCoverAlongsideClosing()
     }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         if selecting { setSelecting(false) }
-        // 화면에서 내려간 뒤에 되돌려 둠 (다시 보일 때 숨긴 채로 남지 않게)
-        if zoomCollapsed { setZoomCollapsed(false) }
     }
 
-    // MARK: - 확대 전환 동안 표지만 (카드가 커지고 줄어드는 것처럼)
-
-    /// 확대 전환은 이 화면 전체를 카드 크기로 줄이고 키움. 표지 밖(흰 바탕·사진 칸)이 카드 아래로 늘어져 보이다가
-    /// 마지막에 진짜 카드로 바뀌며 덜컥이지 않게, 전환 동안은 표지만 남기고 표지 모서리를 카드 비율대로 둥글게 함.
-    /// 표지가 맨 위 제자리에 있을 때만 (위로 넘겨 둔 격자는 표지가 화면 밖이라 숨기면 아무것도 안 남음)
-    private var coverIsInZoomRect: Bool {
-        guard opensWithZoom, !isRoot, isViewLoaded, collectionView != nil, !sections.isEmpty else { return false }
-        return collectionView.contentOffset.y <= -collectionView.adjustedContentInset.top + 1
-    }
-
-    /// 열릴 때: 표지만 있는 상태에서 시작해 전환과 함께 나머지가 나타나고 모서리가 펴짐
-    private func expandCoverAlongsideOpening(animated: Bool) {
-        guard animated, isMovingToParent, let coordinator = transitionCoordinator, coverIsInZoomRect else { return }
-        UIView.performWithoutAnimation {
-            setZoomCollapsed(true)
-            // 처음 보일 칸들을 지금 만들어 둠 (전환 도중에 만들어지는 칸이 바로 다 보이며 튀어나오지 않게)
-            view.layoutIfNeeded()
+    /// 칸 크기를 바꾸는 동안 표지를 숨기고, 끝나면 다시 보임
+    private func setCoverHidden(_ hidden: Bool) {
+        guard !isRoot, collectionView != nil else { return }
+        for case let hero as HeroHeaderView in collectionView.visibleSupplementaryViews(ofKind: UICollectionView.elementKindSectionHeader) {
+            hero.pinchHidden = hidden
         }
-        let queued = coordinator.animate(alongsideTransition: { _ in
-            self.setZoomCollapsed(false)
-        }, completion: { _ in
-            self.setZoomCollapsed(false)
-        })
-        if !queued {
-            UIView.performWithoutAnimation { setZoomCollapsed(false) }
-        }
-    }
-
-    /// 닫힐 때: 전환과 함께 표지만 남기고 모서리가 카드처럼 둥글어짐. 닫기를 취소하면 되돌림
-    private func collapseToCoverAlongsideClosing() {
-        guard isMovingFromParent, let coordinator = transitionCoordinator,
-              opensWithZoom, !isRoot, isViewLoaded, collectionView != nil, !sections.isEmpty else { return }
-        // 아래로 넘겨 둔 채로 닫으면 표지가 화면 밖이라, 먼저 맨 위로 돌려놓고(표지가 제자리에 오게) 줄임.
-        // 닫기를 취소하면 보던 자리로 되돌림
-        let top = CGPoint(x: collectionView.contentOffset.x, y: -collectionView.adjustedContentInset.top)
-        let saved = collectionView.contentOffset
-        let scrolled = saved.y > top.y + 1
-        coordinator.animate(alongsideTransition: { _ in
-            if scrolled {
-                UIView.performWithoutAnimation {
-                    self.collectionView.setContentOffset(top, animated: false)
-                    self.collectionView.layoutIfNeeded()
-                }
-            }
-            self.setZoomCollapsed(true)
-        }, completion: { context in
-            if context.isCancelled {
-                UIView.performWithoutAnimation {
-                    self.setZoomCollapsed(false)
-                    if scrolled { self.collectionView.setContentOffset(saved, animated: false) }
-                }
-            }
-        })
-    }
-
-    private func setZoomCollapsed(_ on: Bool) {
-        zoomCollapsed = on
-        guard isViewLoaded, collectionView != nil else { return }
-        let alpha: CGFloat = on ? 0 : 1
-        backdrop.alpha = alpha
-        emptyLabel.alpha = alpha
-        for cell in collectionView.visibleCells {
-            applyZoomCollapse(to: cell)
-        }
-        let kind = UICollectionView.elementKindSectionHeader
-        for path in collectionView.indexPathsForVisibleSupplementaryElements(ofKind: kind) {
-            if let hero = collectionView.supplementaryView(forElementKind: kind, at: path) as? HeroHeaderView {
-                applyZoomCollapse(to: hero)
-            }
-        }
-    }
-
-    /// 칸 자체의 alpha 는 격자 배치가 다시 덮어쓰므로 contentView 를 씀 (새로 만들어지거나 다시 쓰이는 칸도 지금 상태로)
-    private func applyZoomCollapse(to cell: UICollectionViewCell) {
-        let alpha: CGFloat = zoomCollapsed ? 0 : 1
-        if cell.contentView.alpha != alpha { cell.contentView.alpha = alpha }
-    }
-
-    private func applyZoomCollapse(to hero: HeroHeaderView) {
-        hero.overlayAlpha = zoomCollapsed ? 0 : 1
-        let side = hero.bounds.width > 0 ? hero.bounds.width : zoomCoverRect().width
-        let radius = zoomCollapsed ? side * zoomCornerRatio : 0
-        if hero.layer.cornerRadius != radius { hero.layer.cornerRadius = radius }
     }
 
     /// 예전엔 앨범 화면에서 '어디서나 밀어서 뒤로'를 껐지만, 순정 iOS 27 은 앨범 한가운데를 옆으로 쓸어도 뒤로 감.
@@ -3324,6 +3494,12 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     var topBarZone: CGFloat { view.safeAreaInsets.top + 60 }
 
     func allowsZoomDismiss(location: CGPoint, velocity: CGPoint) -> Bool {
+        let allowed = canZoomDismiss(location: location, velocity: velocity)
+        if allowed { zoomDismissAcceptedAt = CACurrentMediaTime() }
+        return allowed
+    }
+
+    private func canZoomDismiss(location: CGPoint, velocity: CGPoint) -> Bool {
         if selecting || isPinching { return false }
         // 순정 iOS 27: 앨범 어디서든 오른쪽으로 쓸면 닫힘 (가장자리만이 아님)
         if velocity.x > 0 && velocity.x > abs(velocity.y) { return true }
@@ -3332,7 +3508,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         if GridViewController.pullCloseFromTopBar {
             // 열리는 중이거나 열린 뒤 아직 스크롤하지 않았으면 어디를 잡아 내려도 닫기 (열리자마자 끌어내리기)
             if transitioning || !userScrolledSinceOpen { return true }
-            if location.y <= topBarZone { return true }
+            if location.y <= topBarZone + 40 { return true }
         }
         let top = -collectionView.adjustedContentInset.top
         return collectionView.contentOffset.y <= top + 1
@@ -3367,14 +3543,23 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         return gestureRecognizer === pinchRecognizer && otherGestureRecognizer === collectionView?.panGestureRecognizer
     }
 
+    /// 끌어 고르기: 손가락이 처음 닿은 자리 (끌기가 잡힐 때는 이미 옆 칸으로 넘어가 있을 수 있음)
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if gestureRecognizer === dragSelectRecognizer { dragTouchDown = touch.location(in: collectionView) }
+        return true
+    }
+
     @objc private func dragSelected(_ gesture: UIPanGestureRecognizer) {
         switch gesture.state {
         case .began:
-            guard let path = collectionView.indexPathForItem(at: gesture.location(in: collectionView)) else { return }
+            guard let path = collectionView.indexPathForItem(at: dragTouchDown)
+                ?? collectionView.indexPathForItem(at: gesture.location(in: collectionView)) else { return }
             let start = flatIndex(path)
+            guard start < list.count else { return }
             let before = Set((collectionView.indexPathsForSelectedItems ?? []).map(flatIndex))
             dragSelect = (start, !before.contains(start), before, start...start)
             applyDragSelect(to: start)
+            updateDragSelect(gesture)
         case .changed:
             updateDragSelect(gesture)
             // 순정 자동 스크롤: 안전 영역 안쪽 80pt 띠, 깊이에 비례해 초당 최대 680pt (화면 주사율과 무관)
@@ -3462,6 +3647,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         #endif
         finishPinchNow()
         guard let base = levels.firstIndex(of: columns), !sections.isEmpty else { return }
+        // 핀치로 자리가 바뀌므로 '연 뒤 아직 안 움직임'이 아님 (중간에서 아래로 쓸 때 앨범이 닫히지 않게)
+        userScrolledSinceOpen = true
         collectionView.layoutIfNeeded()
         let point = gesture.location(in: collectionView)
         guard let anchor = nearestItem(to: point), let frame = gridLayout.layoutAttributesForItem(at: anchor)?.frame else { return }
@@ -3992,7 +4179,6 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         hitchStop()
         #endif
         // 표지 그림은 핀치가 어떻게 끝나든 바로 치움 (남으면 진짜 표지와 두 겹으로 보임)
-        endHeroDuringZoom()
         // 녹는 중인 전 화면은 끝까지 녹게 둠 (순정: 손을 뗀 뒤에도 이어서 사라짐)
         guard let state = pinch else { return }
         pinch = nil
@@ -4044,6 +4230,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         DispatchQueue.main.async { [weak self] in self?.warmMetal() }
         // 칸 수가 그대로여도 (취소) 미뤄 둔 막대 상태를 맞춤
         updateModeBar()
+        setCoverHidden(false)
+        updateCompactTitle(animated: true)
         if reloadPending && !transitioning {
             reloadPending = false
             reloadFromLibrary(force: false)
@@ -4068,6 +4256,26 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         commitPinch(toTarget: toTarget)
     }
 
+    /// 순정 아이폰: 세로 3칸은 가로에서 5칸으로, 다시 세로로 돌리면 3칸으로. 가로에서 손으로 바꾼 칸 수는 그대로
+    private func matchColumnsToOrientation(_ size: CGSize) {
+        guard traitCollection.userInterfaceIdiom == .phone, levels.contains(3), levels.contains(5) else { return }
+        let landscape = size.width > size.height
+        let target: Int
+        if landscape, columns == 3 {
+            target = 5
+        } else if !landscape, widenedForLandscape, columns == 5 {
+            target = 3
+        } else {
+            if !landscape { widenedForLandscape = false }
+            return
+        }
+        widenedForLandscape = landscape
+        columns = target
+        gridLayout.columns = target
+        updateThumbSize()
+        reloadKeepingSelection()
+    }
+
     /// 돌릴 때: 최신 끝에 있었으면 끝에 그대로, 아니면 화면 맨 위 사진이 그대로 맨 위에 (순정)
     override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
         super.viewWillTransition(to: size, with: coordinator)
@@ -4080,10 +4288,14 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             .compactMap { path in gridLayout.layoutAttributesForItem(at: path).map { (path, $0.frame.minY) } }
             .filter { $0.1 >= collectionView.contentOffset.y + collectionView.adjustedContentInset.top - 1 }
             .min { $0.1 < $1.1 }?.0
+        let wasAtTop = !isRoot && collectionView.contentOffset.y <= -collectionView.adjustedContentInset.top + 1
         coordinator.animate(alongsideTransition: { [weak self] _ in
             guard let self else { return }
+            self.matchColumnsToOrientation(size)
             self.collectionView.layoutIfNeeded()
-            if wasAtLatest {
+            if wasAtTop {
+                self.collectionView.contentOffset.y = -self.collectionView.adjustedContentInset.top
+            } else if wasAtLatest {
                 self.scrollToLatest()
             } else if let topItem, let frame = self.gridLayout.layoutAttributesForItem(at: topItem)?.frame {
                 let inset = self.collectionView.adjustedContentInset
@@ -4160,6 +4372,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // 최신 쪽 끝을 보고 있었으면 새 사진이 들어와도 끝에 머묾 (순정처럼)
         let stayAtLatest = isRoot && !needsScrollToLatest && isAtLatest
         list = new
+        slideCover = nil
         if folder.id == "all", isRoot { ThumbStore.shared.build(Library.shared.list(for: "all", newestFirst: false)) }
         buildSections()
         gridLayout.alignsToEnd = isRoot && !newestFirst
@@ -4173,7 +4386,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             emptyLabel.text = "사진 접근 권한이 필요해요.\n앨범 탭에서 설정을 열 수 있어요."
             collectionView.backgroundView = emptyLabel
         } else {
-            emptyLabel.text = "사진이 없어요"
+            emptyLabel.text = libraryFilter == .all ? "사진이 없어요" : "조건에 맞는 사진이 없어요"
             collectionView.backgroundView = (list.isEmpty && !provisional) ? emptyLabel : nil
         }
 
@@ -4251,15 +4464,22 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     /// 순정 iOS 27 정렬: 내 앨범은 '사용자 설정 순서'(앨범에 넣은 순서)가 기본, 나머지는 오래된 항목 순
     private var sortMode: GridSort {
         if let raw = Prefs.gridSorts[folder.id], let mode = GridSort(rawValue: raw),
-           mode != .custom || folder.albumID != nil { return mode }
+           mode != .custom || hasCustomOrder { return mode }
         if Prefs.newestFirstAlbums.contains(folder.id) { return .newest }
-        return !isRoot && folder.albumID != nil ? .custom : .oldest
+        return !isRoot && hasCustomOrder ? .custom : .oldest
+    }
+
+    /// 넣은 순서가 있는 앨범인지 (내 앨범, 숨김 목록 앨범)
+    private var hasCustomOrder: Bool {
+        folder.albumID != nil || Library.shared.extraOrder[folder.id] != nil
     }
 
     /// 사용자 설정 순서·필터를 반영한 목록
     private func arranged(_ base: AssetList) -> AssetList {
         var result = base
-        if sortMode == .custom, let id = folder.albumID, let album = Library.shared.album(id: id) {
+        if sortMode == .custom, let order = Library.shared.extraOrder[folder.id] {
+            result = AssetList.make(order)
+        } else if sortMode == .custom, let id = folder.albumID, let album = Library.shared.album(id: id) {
             // 사진 앱 앨범의 순서 그대로 (정렬 없이 읽으면 앨범 순서)
             let fetched = PHAsset.fetchAssets(in: album, options: nil)
             var array: [PHAsset] = []
@@ -4302,7 +4522,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     func zoomCoverRect() -> CGRect {
         var size = isViewLoaded ? view.bounds.size : .zero
         if size.width <= 0 { size = navigationController?.view.bounds.size ?? .zero }
-        let cover = (size.width * PhotoGridLayout.coverRatio(width: size.width)).rounded()
+        let cover = (size.width * PhotoGridLayout.coverRatio(width: size.width)).rounded() - PhotoGridLayout.coverGap
         let height = min(cover, size.height > 0 ? size.height : cover)
         return CGRect(x: 0, y: 0, width: size.width, height: height)
     }
@@ -4411,10 +4631,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let id = asset.localIdentifier
         if cell.assetID != id { cell.imageView.image = nil }
         cell.assetID = id
+        cell.spokenAsset = asset
         // 셀로 넘어가는 중: 그림이 오기 전엔 투명 (회색 칸 대신 밑의 Metal 그림)
         cell.imageView.backgroundColor = (handoffCells || (Prefs.aspectGrid && columns > 1)) ? .clear : .secondarySystemBackground
         cell.selecting = selecting
-        applyZoomCollapse(to: cell)
         // 끝까지 오므린 보관함(25칸)은 칸이 1000개 넘게 보여서 하트·길이는 그리지 않음 (순정도 안 보임)
         let dense = isDense
         cell.setDuration(!dense && asset.mediaType == .video ? asset.duration : nil)
@@ -4572,7 +4792,6 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             let hero = collectionView.dequeueReusableSupplementaryView(ofKind: kind, withReuseIdentifier: HeroHeaderView.reuse,
                                                                        for: indexPath) as! HeroHeaderView
             configureHero(hero)
-            applyZoomCollapse(to: hero)
             return hero
         }
         let header = collectionView.dequeueReusableSupplementaryView(ofKind: kind, withReuseIdentifier: DayHeaderView.reuse,
@@ -4700,39 +4919,6 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     #endif
 
     /// 핀치 중 Metal 로 겹쳐 그릴 배치들 (아래부터). 비어 있으면 지금 배치 하나
-    // 앨범 핀치 (순정: 머리글도 같은 줌 배치 안에서 사진과 함께 움직임): Metal 은 사진만 그리므로
-    // 머리글 그림을 찍어 층들의 위치(투명도 가중 평균)에 맞춰 얹음
-    private var heroShot: UIView?
-    private weak var heroReal: UIView?
-
-    private func placeHeroDuringZoom() {
-        guard !isRoot, let first = metalLayers.first else { return }
-        if heroShot == nil {
-            guard let hero = collectionView.visibleSupplementaryViews(ofKind: UICollectionView.elementKindSectionHeader)
-                    .first(where: { $0 is HeroHeaderView }), let shot = frozenImage(of: hero) else { return }
-            shot.frame = CGRect(origin: .zero, size: hero.bounds.size)
-            shot.isUserInteractionEnabled = false
-            view.insertSubview(shot, aboveSubview: collectionView)
-            hero.alpha = 0
-            heroShot = shot
-            heroReal = hero
-        }
-        var total: CGFloat = 0, weighted: CGFloat = 0
-        for entry in metalLayers {
-            total += CGFloat(entry.alpha)
-            weighted += CGFloat(entry.alpha) * entry.offset
-        }
-        let offset = total > 0 ? weighted / total : first.offset
-        heroShot?.frame.origin = CGPoint(x: 0, y: collectionView.frame.minY - offset)
-    }
-
-    private func endHeroDuringZoom() {
-        heroReal?.alpha = 1
-        heroReal = nil
-        heroShot?.removeFromSuperview()
-        heroShot = nil
-    }
-
     private var metalLayers: [(zoom: PhotoGridLayout.Zoom, offset: CGFloat, alpha: Float, blur: Float)] = [] {
         didSet { if metalExtras.count != metalLayers.count { metalExtras = [] } }
     }
@@ -4879,7 +5065,6 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                     add(section, item, f, entry.alpha, layer, entry.blur, fit: extra.fit, radius: corner)
                 }
             }
-            placeHeroDuringZoom()
             // 위에 얹는 레이어는 사진 사이 틈과 빈 칸을 바탕색으로 채움 (순정: 레이어가 사진+흰 틈 한 장으로 겹쳐 바뀜.
             // 틈으로 밑 레이어가 비치지 않게. 사진 칸 밑에는 깔지 않음 — 깔면 사진이 바래 보임)
             for (layer, entry) in metalLayers.enumerated() where layer > 0 {
@@ -5325,7 +5510,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         hero.playButton.isHidden = list.isEmpty || selecting
         hero.onPlay = { [weak self] in self?.startSlideshow() }
         // 사진 앱 앨범은 그 앨범의 대표 사진, 아니면 가장 최근 사진 (앨범 카드와 같은 사진)
-        guard let cover = snapshot.cover(folder.id) ?? list.last else { return }
+        guard let cover = slideCover ?? snapshot.cover(folder.id) ?? list.last else { return }
         let id = cover.localIdentifier
         guard hero.assetID != id else { return }
         if hero.requestID != PHInvalidImageRequestID {
@@ -5341,6 +5526,52 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                                                                options: options) { [weak hero] image, _ in
             guard let hero, hero.assetID == id, let image else { return }
             hero.imageView.image = image
+        }
+    }
+
+    // MARK: 표지 사진 바뀌기 (순정 iOS 27: 앨범을 열어 두면 표지가 3.1초마다 앨범 속 다른 사진으로 0.4초에 걸쳐 바뀜)
+
+    private var slideCover: PHAsset?
+    private var slideTimer: Timer?
+
+    private func startCoverSlides() {
+        stopCoverSlides()
+        guard !isRoot, !UIAccessibility.isReduceMotionEnabled else { return }
+        let timer = Timer(timeInterval: 3.1, repeats: true) { [weak self] _ in self?.showNextCover() }
+        timer.tolerance = 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        slideTimer = timer
+    }
+
+    private func stopCoverSlides() {
+        slideTimer?.invalidate()
+        slideTimer = nil
+    }
+
+    private func showNextCover() {
+        let kind = UICollectionView.elementKindSectionHeader
+        // 표지가 보이고, 손을 대지 않고, 고르거나 칸 크기를 바꾸는 중이 아닐 때만
+        guard list.count > 1, !selecting, !isPinching, !collectionView.isDragging, !collectionView.isDecelerating,
+              UIApplication.shared.applicationState == .active, presentedViewController == nil,
+              let hero = collectionView.supplementaryView(forElementKind: kind, at: IndexPath(item: 0, section: 0)) as? HeroHeaderView,
+              collectionView.convert(hero.frame, to: view).maxY > view.safeAreaInsets.top + 60 else { return }
+        // 영상은 빼고 아무 사진이나 (몇 번 골라 보고 없으면 다음 차례에)
+        guard let next = (0..<8).lazy.map({ _ in self.list[Int.random(in: 0..<self.list.count)] })
+            .first(where: { $0.mediaType == .image && $0.localIdentifier != hero.assetID }) else { return }
+        let scale = traitCollection.displayScale
+        let size = CGSize(width: hero.bounds.width * scale, height: hero.bounds.height * scale)
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .highQualityFormat
+        options.isNetworkAccessAllowed = false
+        let version = list.version
+        PHImageManager.default().requestImage(for: next, targetSize: size, contentMode: .aspectFill,
+                                              options: options) { [weak self, weak hero] image, _ in
+            guard let self, let hero, let image, self.slideTimer != nil, self.list.version == version else { return }
+            self.slideCover = next
+            hero.assetID = next.localIdentifier
+            UIView.transition(with: hero.imageView, duration: 0.4, options: [.transitionCrossDissolve, .allowUserInteraction]) {
+                hero.imageView.image = image
+            }
         }
     }
 
@@ -5462,13 +5693,13 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     /// 미리 만들어 둔 셀은 visibleCells 에 없어서, 화면에 나올 때 선택 모드를 다시 맞춤
     func collectionView(_ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell, forItemAt indexPath: IndexPath) {
         (cell as? AssetCell)?.selecting = selecting
-        // 확대 전환 동안 새로 나오는 칸이 다 보이며 튀어나오지 않게, 끝난 뒤에는 숨긴 채로 남지 않게
-        applyZoomCollapse(to: cell)
     }
 
     func collectionView(_ collectionView: UICollectionView, willDisplaySupplementaryView view: UICollectionReusableView,
                         forElementKind elementKind: String, at indexPath: IndexPath) {
-        if let hero = view as? HeroHeaderView { applyZoomCollapse(to: hero) }
+        if let hero = view as? HeroHeaderView {
+            hero.pinchHidden = stockZoom != nil
+        }
     }
 
     func collectionView(_ collectionView: UICollectionView, didDeselectItemAt indexPath: IndexPath) {
@@ -5522,11 +5753,15 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     /// 사진 메뉴 (길게 누르기 · 선택 중 ⋯ 공용). single 이면 공유·정보 조정·삭제까지 (순정 길게 누르기 메뉴)
     private func makeAssetMenu(_ assets: [PHAsset], single: Bool) -> UIMenu {
-        let top = UIMenu(options: .displayInline, preferredElementSize: .medium, children: [
+        var topActions = [
             UIAction(title: "복사", image: UIImage(systemName: "doc.on.doc.fill")) { [weak self] _ in self?.copyAssets(assets) },
             UIAction(title: "복제", image: UIImage(systemName: "plus.square.fill.on.square.fill")) { [weak self] _ in self?.duplicateAssets(assets) },
-            UIAction(title: "가리기", image: UIImage(systemName: "eye.slash.fill")) { [weak self] _ in self?.hideAssets(assets) },
-        ])
+        ]
+        // 이미 가린 사진에는 뜻이 없어서 뺌
+        if !assets.allSatisfy(\.isHidden) {
+            topActions.append(UIAction(title: "가리기", image: UIImage(systemName: "eye.slash.fill")) { [weak self] _ in self?.hideAssets(assets) })
+        }
+        let top = UIMenu(options: .displayInline, preferredElementSize: .medium, children: topActions)
         let allFavorite = !assets.isEmpty && assets.allSatisfy(\.isFavorite)
         var middle: [UIMenuElement] = []
         if single {
@@ -5546,6 +5781,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         if folder.isUser {
             addActions.append(UIAction(title: "앨범에서 제거", image: UIImage(systemName: "minus.circle")) { [weak self] _ in
                 self?.removeFromAlbum(assets)
+            })
+        } else if folder.isVirtual, Mover.virtualRemove != nil {
+            addActions.append(UIAction(title: "앨범에서 제거", image: UIImage(systemName: "minus.circle")) { [weak self] _ in
+                guard let self else { return }
+                Mover.removeFromVirtual(self.folder, assets, host: self) { [weak self] ok in if ok { self?.setSelecting(false) } }
             })
         }
         var lower: [UIMenuElement] = [UIMenu(title: "추가 대상", image: UIImage(systemName: "photo.on.rectangle.angled"), children: addActions)]
@@ -5579,7 +5819,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let sheet = DateAdjustViewController(date: asset.creationDate ?? Date())
         sheet.onSave = { [weak self] date in
             Library.shared.setCreationDate(asset, date) { ok in
-                if !ok { self?.toast("날짜를 바꾸지 못했어요") }
+                if !ok { self?.toastFailure("날짜를 바꾸지 못했어요") }
             }
         }
         presentSheet(sheet)
@@ -5589,7 +5829,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let sheet = LocationSearchViewController()
         sheet.onPick = { [weak self] location in
             Library.shared.setLocation(asset, location) { ok in
-                if !ok { self?.toast("위치를 넣지 못했어요") }
+                if !ok { self?.toastFailure("위치를 넣지 못했어요") }
             }
         }
         presentSheet(sheet)
@@ -5608,6 +5848,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         if on { leaveStrips() }
         guard selecting != on else { return }
         finishPinchNow()
+        let listUntouched = listBeforeShowingSelected == nil
         if !on {
             for path in collectionView.indexPathsForSelectedItems ?? [] {
                 collectionView.deselectItem(at: path, animated: false)
@@ -5618,19 +5859,35 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 reloadFromLibrary(force: true)
             }
         }
+        let before = layoutCounts   // '+' 칸이 있고 없음은 selecting 을 따르므로 바꾸기 전에 셈
         selecting = on
         if !isRoot, folder.albumID != nil {
-            // '+' 칸이 생기거나 사라짐 (고른 사진은 다시 고름)
-            let keep = on ? [] : selectedAssets().map(\.localIdentifier)
+            // '+' 칸이 생기거나 사라짐. 그 칸 하나만 넣고 뺌. 전체를 다시 읽으면 사진이 모두 하얗게 깜빡임
             buildSections()
-            gridLayout.setSections(layoutCounts)
-        buildAspectTable()
-        refillAfterCountChange()
-        // 목록이 바뀌면 '사진이 적으면 아래로 붙이기'도 다시 (켜자마자 빈 목록일 때 넣은 여백이 남지 않게)
-        alignShortContentToBottom()
-            collectionView.reloadData()
-            for flat in list.indexes(ofIDs: keep) {
-                if let path = indexPath(forFlat: flat) { collectionView.selectItem(at: path, animated: false, scrollPosition: []) }
+            let after = layoutCounts
+            if listUntouched, before.count == after.count, let last = after.indices.last, before[last] != after[last],
+               before.dropLast() == after.dropLast(), abs(before[last] - after[last]) == 1 {
+                let path = IndexPath(item: max(before[last], after[last]) - 1, section: last)
+                UIView.performWithoutAnimation {
+                    collectionView.performBatchUpdates {
+                        gridLayout.setSections(after)
+                        if after[last] > before[last] { collectionView.insertItems(at: [path]) } else { collectionView.deleteItems(at: [path]) }
+                    }
+                }
+                buildAspectTable()
+                refillAfterCountChange()
+                alignShortContentToBottom()
+            } else {
+                let keep = on ? [] : selectedAssets().map(\.localIdentifier)
+                gridLayout.setSections(after)
+                buildAspectTable()
+                refillAfterCountChange()
+                // 목록이 바뀌면 '사진이 적으면 아래로 붙이기'도 다시 (켜자마자 빈 목록일 때 넣은 여백이 남지 않게)
+                alignShortContentToBottom()
+                collectionView.reloadData()
+                for flat in list.indexes(ofIDs: keep) {
+                    if let path = indexPath(forFlat: flat) { collectionView.selectItem(at: path, animated: false, scrollPosition: []) }
+                }
             }
         }
         collectionView.isEditing = on
@@ -5786,18 +6043,24 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 // 순정 앨범 화면처럼: [정렬 ⋯] [선택]
                 // 순정 iOS 27 앨범 화면: 왼쪽부터 [⋯] [정렬] [선택], 각각 따로 떨어진 원
                 let filterIcon = libraryFilter == .all ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill"
-                var items: [UIBarButtonItem] = [select, UIBarButtonItem.fixedSpace(8),
-                                                UIBarButtonItem(image: UIImage(systemName: filterIcon), menu: makeLibraryMenu())]
+                var items = [UIBarButtonItem(image: UIImage(systemName: filterIcon), menu: makeLibraryMenu())]
+                if !PhotoGridLayout.isCompact(columns) {
+                    items.insert(contentsOf: [select, UIBarButtonItem.fixedSpace(8)], at: 0)
+                }
                 if folder.isUser {
                     items.append(UIBarButtonItem.fixedSpace(8))
-                    items.append(UIBarButtonItem(image: UIImage(systemName: "ellipsis"), menu: makeAlbumMenu()))
+                    let more = UIBarButtonItem(image: UIImage(systemName: "ellipsis"), menu: makeAlbumMenu())
+                    // 보기 화면의 '⋯'(밝은 유리)에서 이어져 변하면 밝은 채로 남으므로 다른 단추로 둠
+                    if #available(iOS 26.0, *) { more.identifier = "album.more" }
+                    items.append(more)
                 }
                 navigationItem.rightBarButtonItems = items
             }
         }
         refreshVisibleHeaders()
         refreshHero()
-        updateTitleOverlay()
+        if isRoot { layoutTitleOverlay() }
+        if !isRoot { updateCompactTitle(animated: true) }
         setNeedsStatusBarAppearanceUpdate()
     }
 
@@ -5830,7 +6093,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             UIAction(title: "종횡비 격자", image: UIImage(systemName: "aspectratio"),
                      state: Prefs.aspectGrid ? .on : .off) { [weak self] _ in
                 Prefs.aspectGrid.toggle()
-                self?.collectionView.reloadData()
+                self?.reloadKeepingSelection()
                 self?.updateChrome()
             },
         ]
@@ -5875,7 +6138,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             UIAction(title: "최신 항목 순", image: UIImage(systemName: "clock"),
                      state: mode == .newest ? .on : .off) { [weak self] _ in self?.setSort(.newest) },
         ]
-        if !isRoot, folder.albumID != nil {
+        if !isRoot, hasCustomOrder {
             actions.append(UIAction(title: "사용자 설정 순서", image: UIImage(systemName: "person"),
                                     state: mode == .custom ? .on : .off) { [weak self] _ in self?.setSort(.custom) })
         }
@@ -6013,29 +6276,30 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     private func copyAssets(_ assets: [PHAsset]) {
-        guard !assets.isEmpty else { return }
-        var items: [[String: Any]] = []
-        let group = DispatchGroup()
-        let options = PHImageRequestOptions()
-        options.isNetworkAccessAllowed = true
-        options.version = .current
-        for asset in assets where asset.mediaType == .image {
-            group.enter()
-            PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, uti, _, _ in
-                if let data { items.append([uti ?? "public.jpeg": data]) }
-                group.leave()
-            }
-        }
-        group.notify(queue: .main) {
-            UIPasteboard.general.items = items
-        }
+        Sharer.copy(assets, from: self)
     }
 
     private func duplicateAssets(_ assets: [PHAsset]) {
+        guard !assets.isEmpty else { return }
         setSelecting(false)
+        if assets.count > 1 { toast("\(assets.count)개를 복제하고 있어요") }
+        let folder = self.folder
+        let group = DispatchGroup()
+        var made: [String] = []
         for asset in assets {
-            Library.shared.duplicate(asset) { [weak self] ok in
-                if !ok { self?.toast("복제하지 못한 항목이 있어요") }
+            group.enter()
+            Library.shared.duplicate(asset) { id in
+                if let id { made.append(id) }
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) { [weak self] in
+            // 숨김 목록 앨범에서 복제한 것은 같은 앨범에 (밖으로 새지 않게)
+            if folder.isVirtual, !made.isEmpty { Mover.virtualInsert?(folder, made) }
+            if made.count == assets.count {
+                self?.toast("\(made.count)개를 복제했어요")
+            } else {
+                self?.toastFailure(made.isEmpty ? "복제하지 못했어요" : "\(assets.count)개 중 \(made.count)개만 복제했어요")
             }
         }
     }
@@ -6044,20 +6308,20 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         guard !assets.isEmpty else { return }
         confirmHide(assets) { [weak self] in
             Library.shared.setHidden(assets, true) { ok in
-                if ok { self?.setSelecting(false) }
+                if ok { self?.setSelecting(false) } else { self?.toastFailure("가리지 못했어요") }
             }
         }
     }
 
     private func favoriteAssets(_ assets: [PHAsset], _ on: Bool) {
-        for asset in assets {
-            Library.shared.setFavorite(asset, on)
+        Library.shared.setFavorite(assets, on) { [weak self] ok in
+            if !ok { self?.toastFailure("즐겨찾기를 바꾸지 못했어요") }
         }
         setSelecting(false)
     }
 
     private func send(_ assets: [PHAsset], copy: Bool) {
-        Mover.present(from: self, assets: assets, sourceAlbumID: folder.albumID, copy: copy) { [weak self] ok in
+        Mover.present(from: self, assets: assets, sourceAlbumID: folder.albumID, source: folder, copy: copy) { [weak self] ok in
             if ok { self?.setSelecting(false) }
         }
     }
@@ -6068,6 +6332,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             if ok {
                 self?.setSelecting(false)
                 self?.toast("\(list.count)장을 앨범에서 뺐어요. 사진은 그대로 있어요")
+            } else {
+                self?.toastFailure("앨범에서 빼지 못했어요")
             }
         }
     }
@@ -6080,7 +6346,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         guard !list.isEmpty else { return }
         let delete = { [weak self] in
             Library.shared.delete(list) { ok in
-                if ok { self?.setSelecting(false) }
+                if ok { self?.setSelecting(false) } else { self?.toastFailure("삭제하지 못했어요") }
             }
         }
         // 순정: 내 앨범 안에서는 앨범에서 제거할지 보관함에서 삭제할지 먼저 물음
@@ -6324,9 +6590,15 @@ extension GridViewController: PHPickerViewControllerDelegate {
         let fetched = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
         var assets: [PHAsset] = []
         fetched.enumerateObjects { asset, _, _ in assets.append(asset) }
-        guard !assets.isEmpty else { return }
+        // '일부 사진만' 허용이면 고른 사진 중 우리 앱이 못 보는 것이 있음
+        let missing = Set(ids).count - assets.count
+        guard !assets.isEmpty else {
+            toast("고른 사진에 접근할 수 없어요. 설정에서 '전체 접근'을 허용해 주세요")
+            return
+        }
         Library.shared.move(assets, to: album, from: nil) { [weak self] ok in
-            self?.toast(ok ? "\(assets.count)개 항목을 추가했어요" : "추가하지 못했어요")
+            guard ok else { self?.toastFailure("추가하지 못했어요"); return }
+            self?.toast(missing > 0 ? "\(assets.count)개를 추가했어요. \(missing)개는 접근 권한이 없어 빠졌어요" : "\(assets.count)개 항목을 추가했어요")
         }
     }
 }
@@ -6865,6 +7137,7 @@ extension GridViewController {
         guard let start = stockLevels.firstIndex(of: base) else { return }
         let now = CACurrentMediaTime()
         stockZoom = StockZoom(columns: stockLevels.map { levels[$0] }, start: start, baseline: max(0.01, gesture.scale), now: now)
+        setCoverHidden(true)
         stockTileCache = [:]
         stockAnchorPoint = CGPoint(x: frame.width > 0 ? (point.x - frame.minX) / frame.width : 0.5,
                                    y: frame.height > 0 ? (point.y - frame.minY) / frame.height : 0.5)
@@ -7111,6 +7384,7 @@ extension GridViewController {
         let metalBegin = CACurrentMediaTime()
         #endif
         refreshMetal()
+        if !isRoot { updateCompactTitle(animated: true) }
         #if DEBUG
         stockCost.metal += CACurrentMediaTime() - metalBegin
         #endif

@@ -14,7 +14,11 @@ final class SorterViewController: UIViewController {
     private let queue: [PHAsset]
     private var index = 0
     private var history: [Step] = []
-    private var trash: [PHAsset] = []
+    /// 휴지통에 담은 사진. 비우기 전에 나가거나 앱이 닫혀도 남게 기억해 둠
+    private var trash: [PHAsset] = [] {
+        didSet { UserDefaults.standard.set(trash.map(\.localIdentifier), forKey: SorterViewController.trashKey) }
+    }
+    private static let trashKey = "sorterTrash"
 
     private let imageView = UIImageView()
     private let videoBadge = UILabel()
@@ -29,7 +33,10 @@ final class SorterViewController: UIViewController {
     private var loadToken = 0
 
     init(assets: [PHAsset]) {
-        self.queue = assets
+        let kept = Set(UserDefaults.standard.stringArray(forKey: SorterViewController.trashKey) ?? [])
+        // 지난번에 휴지통에 담아 둔 사진은 다시 묻지 않고 휴지통에 그대로
+        self.queue = assets.filter { !kept.contains($0.localIdentifier) }
+        self.trash = assets.filter { kept.contains($0.localIdentifier) }
         super.init(nibName: nil, bundle: nil)
         hidesBottomBarWhenPushed = true
     }

@@ -45,6 +45,8 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
     var onSingleTap: (() -> Void)?
     /// 확대가 시작될 때 (순정: 확대하면 막대가 숨고 바탕이 검게)
     var onZoomIn: (() -> Void)?
+    /// 확대했다가 원래 크기로 돌아옴 (순정: 확대하며 숨긴 화면 버튼이 다시 나타남)
+    var onZoomOut: (() -> Void)?
     /// 정보 카드 안의 버튼·줄을 눌렀을 때
     var onInfoAction: ((InfoAction) -> Void)?
     /// 정보를 연 채 맨 위에서 아래로 당겼을 때 (정보 닫기)
@@ -68,8 +70,11 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
 
     private let pageScroll = UIScrollView()   // 정보 모드에서 사진 + 정보를 한 장으로 세로 스크롤
     private let mediaClip = UIView()          // 사진이 보이는 영역 (정보 모드에서 위쪽으로 줄어듦)
-    private let zoomScroll = UIScrollView()   // 두 손가락 확대
+    private let zoomScroll = ZoomScrollView()   // 두 손가락 확대
     private let mediaView = UIView()          // 확대되는 것. 사진·Live·영상이 다 이 안에
+    /// 이번 핀치에서 커졌다고 알렸는지, 원래 크기에서 시작해 작아지면 모서리를 둥글게 할지
+    private var zoomInReported = false
+    private var roundsWhenSmall = false
     private let imageView = UIImageView()
     private var livePhotoView: PHLivePhotoView?
     private var playerView: PlayerView?
@@ -113,8 +118,6 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
 
     /// 확대해서 보는 중인지 (이때는 아래로 쓸어 닫기·정보 열기를 안 함)
     var isZoomed: Bool { zoomScroll.zoomScale > 1.01 }
-    /// 핀치로 닫는 동안 사진 확대 핀치를 끔
-    func setZoomPinchEnabled(_ on: Bool) { zoomScroll.pinchGestureRecognizer?.isEnabled = on && infoProgress <= 0 }
     var isVideo: Bool { asset.mediaType == .video }
     var isLivePhoto: Bool { asset.mediaType == .image && asset.mediaSubtypes.contains(.photoLive) }
     var isPlaying: Bool { (player?.rate ?? 0) != 0 }
@@ -165,7 +168,7 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
 
         zoomScroll.delegate = self
         zoomScroll.minimumZoomScale = 1
-        zoomScroll.maximumZoomScale = isVideo ? 1 : 5
+        zoomScroll.maximumZoomScale = 5
         zoomScroll.showsVerticalScrollIndicator = false
         zoomScroll.showsHorizontalScrollIndicator = false
         zoomScroll.contentInsetAdjustmentBehavior = .never
@@ -453,7 +456,12 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
                                                           options: options) { [weak self] image, info in
             guard let self else { return }
             guard let image else { self.cloudFailure(info); return }
-            if (info?[PHImageResultIsDegradedKey] as? Bool) != true { DispatchQueue.main.async { self.showCloud(nil) } }
+            if (info?[PHImageResultIsDegradedKey] as? Bool) != true, !self.videoFailed {
+                DispatchQueue.main.async {
+                    self.loadFailed = false
+                    self.showCloud(nil)
+                }
+            }
             self.showSharper(image)
         }
     }
@@ -482,14 +490,34 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         }
     }
 
-    /// 요청 결과의 오류를 글자로 (받기 실패 원인을 폰에서 바로 보이게)
+    /// 요청 결과의 오류를 글자로 (받기 실패 원인을 폰에서 바로 보이게). 누르면 다시 받음
     private func cloudFailure(_ info: [AnyHashable: Any]?) {
-        guard let info, (info[PHImageCancelledKey] as? Bool) != true else { return }
-        if let error = info[PHImageErrorKey] as? NSError {
-            DispatchQueue.main.async { [weak self] in
-                self?.loadingBadge.hide()
-                self?.showCloud("iCloud에서 받지 못했어요 (\(error.domain) \(error.code))\n\(error.localizedDescription)")
-            }
+        guard (info?[PHImageCancelledKey] as? Bool) != true else { return }
+        let reason: String
+        if let error = info?[PHImageErrorKey] as? NSError {
+            reason = "iCloud에서 받지 못했어요 (\(error.domain) \(error.code))\n\(error.localizedDescription)"
+        } else {
+            reason = isVideo ? "비디오를 불러오지 못했어요" : "사진을 불러오지 못했어요"
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.loadFailed = true
+            self.loadingBadge.hide()
+            self.showCloud(reason + "\n\n눌러서 다시 시도")
+        }
+    }
+
+    private var loadFailed = false
+
+    private func retryLoading() {
+        loadFailed = false
+        cloudLabel.text = nil
+        cloudLabel.isHidden = true
+        loadedSize = .zero
+        loadImageIfNeeded()
+        if isVideo, player == nil {
+            videoFailed = false
+            loadVideoIfNeeded()
         }
     }
 
@@ -687,11 +715,24 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
 
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
         loadFullResolutionIfNeeded()
+        // 오므려서 원래 크기(또는 더 작게)로 놓았을 때
+        if scrollView === zoomScroll, scale <= 1.01 { onZoomOut?() }
     }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         guard scrollView === zoomScroll, infoProgress <= 0 else { return }
         centerZoomContent(resetOffset: false)
+        // 순정: 벌려서 커질 때만 버튼이 숨고 검은 바탕. 원래 크기에서 오므리면 바탕은 그대로, 모서리만 살짝 둥글게
+        let scale = scrollView.zoomScale
+        if scrollView.isZooming, !zoomInReported, scale > 1.001 {
+            zoomInReported = true
+            onZoomIn?()
+        }
+        let radius = roundsWhenSmall && scale < 0.999 ? min(6, (1 - scale) * 60) / scale : 0
+        if mediaView.layer.cornerRadius != radius {
+            mediaView.layer.cornerRadius = radius
+            mediaView.clipsToBounds = radius > 0
+        }
     }
 
     /// 사진이 화면보다 작은 쪽은 여백으로 가운데에 (확대해도 사진 밖으로 끌려가지 않음)
@@ -705,14 +746,15 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
 
     /// 순정: 최대 확대 = 사진 원본 화소가 화면 화소와 1:1 이 되는 배율의 6배 (12MP 면 약 20배)
     private func updateMaximumZoom(fit: CGSize) {
-        guard !isVideo, fit.width > 0 else { return }
+        guard fit.width > 0 else { return }
         let native = CGFloat(max(1, asset.pixelWidth)) / (fit.width * traitCollection.displayScale)
         zoomScroll.maximumZoomScale = max(2.5, native * 6)
     }
 
     func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
         guard scrollView === zoomScroll else { return }
-        onZoomIn?()
+        zoomInReported = false
+        roundsWhenSmall = !isZoomed
     }
 
     /// 정보를 연 채 맨 위에서 아래로 당기면 정보를 닫음
@@ -729,9 +771,10 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
     }
 
     @objc private func doubleTapped(_ gesture: UITapGestureRecognizer) {
-        guard !isVideo, infoProgress <= 0 else { return }
+        guard infoProgress <= 0 else { return }
         if isZoomed {
             zoomScroll.setZoomScale(1, animated: true)
+            onZoomOut?()
         } else {
             let point = gesture.location(in: mediaView)
             // 순정: 화면을 꽉 채우는 배율이 1.01 이하(이미 꽉 참)면 2.5배, 2 미만이면 2배, 아니면 꽉 채우는 배율.
@@ -758,14 +801,26 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
     }
 
     @objc private func singleTapped() {
+        if loadFailed { retryLoading(); return }
         onSingleTap?()
     }
 }
 
-/// 다른 제스처(사진 확대 핀치 등)와 같이 잡히게 하는 문지기
-final class SimultaneousGate: NSObject, UIGestureRecognizerDelegate {
-    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
-                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool { true }
+/// 사진 확대 스크롤. 확대한 사진이 이미 옆 끝에 닿아 있을 때 같은 쪽으로 더 밀면 시작하지 않아서
+/// 바깥의 사진 넘기기가 받음 (순정: 옆 사진이 따라 나옴)
+final class ZoomScrollView: UIScrollView {
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === panGestureRecognizer, panGestureRecognizer.numberOfTouches < 2 {
+            let velocity = panGestureRecognizer.velocity(in: self)
+            if abs(velocity.x) > abs(velocity.y) {
+                let left = -adjustedContentInset.left
+                let right = max(left, contentSize.width + adjustedContentInset.right - bounds.width)
+                if velocity.x < 0, contentOffset.x >= right - 1 { return false }
+                if velocity.x > 0, contentOffset.x <= left + 1 { return false }
+            }
+        }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
+    }
 }
 
 /// 세로로 쓸 때만 시작하는 제스처 문지기 (좌우 넘기기·확대와 안 부딪히게)
@@ -792,16 +847,15 @@ final class VerticalPanGate: NSObject, UIGestureRecognizerDelegate {
 /// focus(소수)를 따라 넓어지는 칸이 부드럽게 옮겨 감. 스크롤 위치 = lead + focus × step (곧은 관계)
 final class StripLayout: UICollectionViewLayout {
     var count = 0
-    var aspect: (Int) -> CGFloat = { _ in 1 }
     var focus: CGFloat = 0
 
-    // 순정 OneUpChromeSpec: 높이 32, 슬릿 비율 0.666 (21.3), 사이 3 · 묶음 사이 4, 펼친 칸 비율 최대 2
-    let itemHeight: CGFloat = 32
-    let baseWidth: CGFloat = 32 * 0.666
+    // 순정 iOS 27 화면에서 잰 값: 높이 30, 너비 20, 사이 3, 펼친 칸은 정사각형이고 양옆으로 10 더 띄움
+    let itemHeight: CGFloat = 30
+    let baseWidth: CGFloat = 20
     let gap: CGFloat = 3
-    let focusGap: CGFloat = 4
+    let focusGap: CGFloat = 10
     var step: CGFloat { baseWidth + gap }
-    var maxWide: CGFloat { itemHeight * 2 }
+    var maxWide: CGFloat { itemHeight }
     /// 맨 앞 칸 앞의 여유 (넓어진 칸이 앞으로 밀려도 0 아래로 안 가게)
     var lead: CGFloat { (maxWide + focusGap * 2) * 2 }
 
@@ -812,7 +866,7 @@ final class StripLayout: UICollectionViewLayout {
 
     private func wide(_ index: Int) -> CGFloat {
         guard index >= 0, index < count else { return baseWidth }
-        return min(max(baseWidth, aspect(index) * itemHeight), maxWide)
+        return maxWide
     }
 
     override var collectionViewContentSize: CGSize {
@@ -932,6 +986,8 @@ final class ScrubberView: UIView, UICollectionViewDataSource, UICollectionViewDe
 
     private let layout: StripLayout
     private let collectionView: UICollectionView
+    /// 양끝이 흐려지며 사라지게 (순정)
+    private let edgeFade = CAGradientLayer()
     private var focus: CGFloat = 0
     private var lastPicked = -1
 
@@ -940,12 +996,6 @@ final class ScrubberView: UIView, UICollectionViewDataSource, UICollectionViewDe
         layout = stripLayout
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: stripLayout)
         super.init(frame: frame)
-        stripLayout.aspect = { [weak self] index in
-            guard let self, index >= 0, index < self.storage.count else { return 1 }
-            let asset = self.storage[index]
-            guard asset.pixelWidth > 0, asset.pixelHeight > 0 else { return 1 }
-            return CGFloat(asset.pixelWidth) / CGFloat(asset.pixelHeight)
-        }
         collectionView.backgroundColor = .clear
         collectionView.showsHorizontalScrollIndicator = false
         collectionView.contentInsetAdjustmentBehavior = .never
@@ -956,6 +1006,10 @@ final class ScrubberView: UIView, UICollectionViewDataSource, UICollectionViewDe
         collectionView.delegate = self
         collectionView.register(ThumbCell.self, forCellWithReuseIdentifier: "thumb")
         addSubview(collectionView)
+        edgeFade.startPoint = CGPoint(x: 0, y: 0.5)
+        edgeFade.endPoint = CGPoint(x: 1, y: 0.5)
+        edgeFade.colors = [UIColor.clear.cgColor, UIColor.black.cgColor, UIColor.black.cgColor, UIColor.clear.cgColor]
+        layer.mask = edgeFade
     }
 
     required init?(coder: NSCoder) {
@@ -964,6 +1018,12 @@ final class ScrubberView: UIView, UICollectionViewDataSource, UICollectionViewDe
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        edgeFade.frame = bounds
+        let fade = NSNumber(value: Double(min(0.5, 14 / max(1, bounds.width))))
+        edgeFade.locations = [0, fade, NSNumber(value: 1 - fade.doubleValue), 1]
+        CATransaction.commit()
         guard collectionView.frame != bounds else { return }
         collectionView.frame = bounds
         // 맨 처음·맨 끝 사진도 가운데에 올 수 있게
@@ -1078,7 +1138,11 @@ final class ScrubberView: UIView, UICollectionViewDataSource, UICollectionViewDe
 final class VideoControlsView: UIView {
     private let playButton = UIButton(type: .system)
     private let muteButton = UIButton(type: .system)
-    private let slider = ScrubSlider()
+    private let slider = ScrubTrack()
+    private var backgroundTop: NSLayoutConstraint?
+    private weak var backgroundView: UIView?
+    private var normalLayout: [NSLayoutConstraint] = []
+    private var scrubLayout: [NSLayoutConstraint] = []
     private let elapsedLabel = UILabel()
     private let remainingLabel = UILabel()
 
@@ -1090,7 +1154,9 @@ final class VideoControlsView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        let background = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+        let effect: UIVisualEffect
+        if #available(iOS 26.0, *) { effect = UIGlassEffect() } else { effect = UIBlurEffect(style: .systemThinMaterial) }
+        let background = UIVisualEffectView(effect: effect)
         background.layer.cornerRadius = 24
         background.layer.cornerCurve = .continuous
         background.clipsToBounds = true
@@ -1108,85 +1174,96 @@ final class VideoControlsView: UIView {
         muteButton.addTarget(self, action: #selector(muteTapped), for: .touchUpInside)
 
         for label in [elapsedLabel, remainingLabel] {
-            label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-            label.textColor = .secondaryLabel
+            label.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+            label.textColor = .label
+            label.alpha = 0
             label.setContentHuggingPriority(.required, for: .horizontal)
             label.setContentCompressionResistancePriority(.required, for: .horizontal)
         }
-        elapsedLabel.text = "0:00"
-        remainingLabel.text = "-0:00"
+        elapsedLabel.text = "00:00.00"
+        remainingLabel.text = "00:00"
 
-        slider.minimumValue = 0
-        slider.maximumValue = 1
-        slider.isContinuous = true
         slider.addTarget(self, action: #selector(sliderBegan), for: .touchDown)
         slider.addTarget(self, action: #selector(sliderChanged), for: .valueChanged)
         slider.addTarget(self, action: #selector(sliderEnded), for: [.touchUpInside, .touchUpOutside, .touchCancel])
 
-        // 순정 iOS 27: 시간 글자 없이 [재생] [막대] [소리]
-        elapsedLabel.isHidden = true
-        remainingLabel.isHidden = true
-        // 가운데 동그라미 (잡는 자리). 잡으면 조금 커짐
-        slider.setThumbImage(VideoControlsView.knob(14), for: .normal)
-        slider.setThumbImage(VideoControlsView.knob(20), for: .highlighted)
-        slider.setMinimumTrackImage(VideoControlsView.track(.secondaryLabel), for: .normal)
-        slider.setMaximumTrackImage(VideoControlsView.track(.label.withAlphaComponent(0.12)), for: .normal)
-        let row = UIStackView(arrangedSubviews: [playButton, elapsedLabel, slider, remainingLabel, muteButton])
-        row.axis = .horizontal
-        row.alignment = .center
-        row.spacing = 8
-        row.translatesAutoresizingMaskIntoConstraints = false
-        background.contentView.addSubview(row)
-        NSLayoutConstraint.activate([
-            background.topAnchor.constraint(equalTo: topAnchor),
+        // 순정 iOS 27: [재생] [막대] [소리]. 막대를 끄는 동안은 위로 23 커지며 시간 글자와 두꺼운 막대만
+        let content = background.contentView
+        for item in [playButton, slider, muteButton, elapsedLabel, remainingLabel] as [UIView] {
+            item.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(item)
+        }
+        let top = background.topAnchor.constraint(equalTo: topAnchor)
+        backgroundTop = top
+        backgroundView = background
+        normalLayout = [
+            slider.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 48),
+            slider.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -48),
+        ]
+        scrubLayout = [
+            slider.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+            slider.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+        ]
+        NSLayoutConstraint.activate(normalLayout + [
+            top,
             background.bottomAnchor.constraint(equalTo: bottomAnchor),
             background.leadingAnchor.constraint(equalTo: leadingAnchor),
             background.trailingAnchor.constraint(equalTo: trailingAnchor),
-            row.topAnchor.constraint(equalTo: background.contentView.topAnchor),
-            row.bottomAnchor.constraint(equalTo: background.contentView.bottomAnchor),
-            row.leadingAnchor.constraint(equalTo: background.contentView.leadingAnchor, constant: 8),
-            row.trailingAnchor.constraint(equalTo: background.contentView.trailingAnchor, constant: -8),
-            playButton.widthAnchor.constraint(equalToConstant: 36),
-            muteButton.widthAnchor.constraint(equalToConstant: 36),
+            slider.centerYAnchor.constraint(equalTo: content.bottomAnchor, constant: -24),
+            slider.heightAnchor.constraint(equalToConstant: 28),
+            playButton.centerYAnchor.constraint(equalTo: slider.centerYAnchor),
+            playButton.centerXAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
+            playButton.widthAnchor.constraint(equalToConstant: 40),
+            playButton.heightAnchor.constraint(equalToConstant: 44),
+            muteButton.centerYAnchor.constraint(equalTo: slider.centerYAnchor),
+            muteButton.centerXAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
+            muteButton.widthAnchor.constraint(equalToConstant: 40),
+            muteButton.heightAnchor.constraint(equalToConstant: 44),
+            elapsedLabel.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+            elapsedLabel.centerYAnchor.constraint(equalTo: content.bottomAnchor, constant: -46.5),
+            remainingLabel.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            remainingLabel.centerYAnchor.constraint(equalTo: elapsedLabel.centerYAnchor),
         ])
+    }
+
+    /// 막대를 끄는 동안의 모양으로
+    func setScrubbing(_ on: Bool) {
+        NSLayoutConstraint.deactivate(on ? normalLayout : scrubLayout)
+        NSLayoutConstraint.activate(on ? scrubLayout : normalLayout)
+        backgroundTop?.constant = on ? -23 : 0
+        slider.thickness = on ? 14.5 : 7
+        UIView.animate(withDuration: 0.25, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+            self.playButton.alpha = on ? 0 : 1
+            self.muteButton.alpha = on ? 0 : 1
+            self.elapsedLabel.alpha = on ? 1 : 0
+            self.remainingLabel.alpha = on ? 1 : 0
+            self.backgroundView?.layer.cornerRadius = on ? 35.5 : 24
+            self.layoutIfNeeded()
+            self.slider.layoutIfNeeded()
+        }
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    /// 흰 동그라미 (그림자)
-    static func knob(_ side: CGFloat) -> UIImage {
-        let pad: CGFloat = 4
-        return UIGraphicsImageRenderer(size: CGSize(width: side + pad * 2, height: side + pad * 2)).image { ctx in
-            ctx.cgContext.setShadow(offset: CGSize(width: 0, height: 1), blur: 3, color: UIColor.black.withAlphaComponent(0.3).cgColor)
-            UIColor.white.setFill()
-            UIBezierPath(ovalIn: CGRect(x: pad, y: pad, width: side, height: side)).fill()
-        }
-    }
-
-    /// 두꺼운 둥근 막대 그림 (늘려 씀)
-    static func track(_ color: UIColor) -> UIImage {
-        let height: CGFloat = 8
-        let image = UIGraphicsImageRenderer(size: CGSize(width: height + 2, height: height)).image { _ in
-            color.setFill()
-            UIBezierPath(roundedRect: CGRect(x: 0, y: 0, width: height + 2, height: height), cornerRadius: height / 2).fill()
-        }
-        return image.resizableImage(withCapInsets: UIEdgeInsets(top: 0, left: height / 2, bottom: 0, right: height / 2))
-    }
-
-    private static func clock(_ seconds: Double) -> String {
-        let total = max(0, Int(seconds.rounded(.down)))
+    /// 00:04 (한 시간이 넘으면 1:00:04). fine 이면 00:04.75
+    private static func clock(_ seconds: Double, fine: Bool = false) -> String {
+        let hundredths = Int(max(0, seconds) * 100)
+        let total = hundredths / 100
         let h = total / 3600, m = (total % 3600) / 60, s = total % 60
-        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
+        let text = h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
+        return fine ? text + String(format: ".%02d", hundredths % 100) : text
     }
 
     func update(elapsed: Double, total: Double, playing: Bool, muted: Bool, ready: Bool, scrubbing: Bool) {
         playButton.setImage(UIImage(systemName: playing ? "pause.fill" : "play.fill"), for: .normal)
         muteButton.setImage(UIImage(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill"), for: .normal)
         slider.isEnabled = ready
-        elapsedLabel.text = VideoControlsView.clock(elapsed)
-        remainingLabel.text = "-" + VideoControlsView.clock(max(0, total - elapsed))
+        // 끄는 동안은 막대가 가리키는 시각 (화면이 따라오는 시각은 조금 늦음)
+        let shown = scrubbing ? Double(slider.value) * total : elapsed
+        elapsedLabel.text = VideoControlsView.clock(shown, fine: true)
+        remainingLabel.text = VideoControlsView.clock(max(0, total - shown))
         if !scrubbing {
             slider.value = total > 0 ? Float(min(1, max(0, elapsed / total))) : 0
         }
@@ -1200,20 +1277,56 @@ final class VideoControlsView: UIView {
 }
 
 /// 막대 어디를 잡아도 그 자리로 옮겨 가며 끌리는 막대 (동그라미만 잡히는 기본 동작 대신)
-final class ScrubSlider: UISlider {
+final class ScrubTrack: UIControl {
+    var value: Float = 0 { didSet { if value != oldValue { setNeedsLayout() } } }
+    /// 막대 두께 (끄는 동안 두꺼워짐)
+    var thickness: CGFloat = 7 { didSet { setNeedsLayout() } }
+    private let bar = UIView()
+    private let fill = UIView()
+    private var startX: CGFloat = 0
+    private var startValue: Float = 0
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        bar.backgroundColor = UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 1, alpha: 0.35) : .systemGray5.withAlphaComponent(0.8) }
+        bar.clipsToBounds = true
+        bar.isUserInteractionEnabled = false
+        fill.backgroundColor = UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 1, alpha: 0.92) : .systemGray }
+        bar.addSubview(fill)
+        addSubview(bar)
+        isAccessibilityElement = true
+        accessibilityTraits = .adjustable
+        accessibilityLabel = "재생 위치"
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        bar.frame = CGRect(x: 0, y: (bounds.height - thickness) / 2, width: bounds.width, height: thickness)
+        bar.layer.cornerRadius = thickness / 2
+        fill.frame = CGRect(x: 0, y: 0, width: bounds.width * CGFloat(value), height: thickness)
+    }
+
+    // 순정: 누른 자리로 뛰지 않고, 손가락이 움직인 만큼만 옮겨짐. 끄는 동안 막대 모양이 바뀌므로 창 좌표로 셈
     override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
-        let point = touch.location(in: self)
-        let track = trackRect(forBounds: bounds)
-        let fraction = Float(min(1, max(0, (point.x - track.minX) / max(1, track.width))))
-        setValue(minimumValue + fraction * (maximumValue - minimumValue), animated: false)
+        startX = touch.location(in: nil).x
+        startValue = value
+        return true
+    }
+
+    override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+        let moved = Float((touch.location(in: nil).x - startX) / max(1, bounds.width))
+        value = min(1, max(0, startValue + moved))
         sendActions(for: .valueChanged)
-        _ = super.beginTracking(touch, with: event)
         return true
     }
 
     /// 손가락이 닿기 쉽게 위아래로 넓게
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        bounds.insetBy(dx: -4, dy: -14).contains(point)
+        isEnabled && bounds.insetBy(dx: -4, dy: -10).contains(point)
     }
 }
 
@@ -1237,6 +1350,8 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
     private var libraryChangePending = false
     private let sourceAlbumID: String?
     private var chromeHidden = false
+    /// 확대하면서 숨긴 것인지 (탭해서 숨긴 것과 다르게, 원래 크기로 돌아오면 다시 보임)
+    private var chromeHiddenByZoom = false
     private let panGate = VerticalPanGate()
     private weak var pannedPage: AssetPageViewController?   // 끌기 시작할 때 잡은 사진 화면
     private var panDismissing = false
@@ -1268,13 +1383,28 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
     private lazy var shareItem = UIBarButtonItem(image: UIImage(systemName: "square.and.arrow.up"), style: .plain, target: self, action: #selector(shareCurrent))
     private lazy var favoriteItem = UIBarButtonItem(image: UIImage(systemName: "heart"), style: .plain, target: self, action: #selector(toggleFavorite))
     private lazy var infoItem = UIBarButtonItem(image: UIImage(systemName: "info.circle"), style: .plain, target: self, action: #selector(toggleInfo))
-    private lazy var albumItem = UIBarButtonItem(image: UIImage(systemName: "rectangle.stack.badge.plus"), style: .plain, target: self, action: #selector(addToAlbum))
+    private lazy var albumItem: UIBarButtonItem = {
+        let item = UIBarButtonItem(image: UIImage(systemName: "rectangle.stack.badge.plus"), style: .plain, target: self, action: #selector(addToAlbum))
+        item.accessibilityLabel = "앨범에 추가"
+        return item
+    }()
     private lazy var deleteItem = UIBarButtonItem(image: UIImage(systemName: "trash"), style: .plain, target: self, action: #selector(deleteCurrent))
 
     private let titleTopLabel = UILabel()
+    private var titlePillWidth: NSLayoutConstraint?
+    private var stripSides: [NSLayoutConstraint] = []
+    /// 썸네일 줄 양옆 여백 (순정: 세로 4, 가로 아이폰 20)
+    private var stripInset: CGFloat { traitCollection.verticalSizeClass == .compact ? 20 : 4 }
     private let titleBottomLabel = UILabel()
     /// 위 막대 가운데의 제목 알약 (줄·배지와 같이 옅어짐)
-    private let titlePill = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+    private let titlePill: UIVisualEffectView = {
+        if #available(iOS 26.0, *) {
+            let effect = UIGlassEffect()
+            effect.isInteractive = true
+            return UIVisualEffectView(effect: effect)
+        }
+        return UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+    }()
     /// 이 화면 자신의 아래 막대. 내비게이션의 아래 막대는 투명도를 바꿔도 보이는 게 안 바뀌어서
     /// (끌어 닫는 동안 손가락을 따라 옅어지게 하려고) 이 화면에서는 쓰지 않음
     private let bottomBar = UIToolbar()
@@ -1335,7 +1465,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
 
         // 아래 막대 (순정처럼): 공유 | 하트·정보·앨범에 추가 | 휴지통. 자리는 viewDidLayoutSubviews 에서
         applyBarPlacement()
-        registerForTraitChanges([UITraitHorizontalSizeClass.self]) { (self: ViewerViewController, _) in
+        registerForTraitChanges([UITraitHorizontalSizeClass.self, UITraitVerticalSizeClass.self]) { (self: ViewerViewController, _) in
             self.applyBarPlacement()
         }
         setUpTitle()
@@ -1365,15 +1495,17 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
 
         // 썸네일 줄은 아래 막대 바로 위. 안전 영역(아래 막대 포함)에 붙여서 처음부터 제자리에
         let guide = view.safeAreaLayoutGuide
-        let stripBottom = scrubber.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -8)
+        let stripBottom = scrubber.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: stripGap)
         scrubberBottom = stripBottom
+        let stripLeading = scrubber.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: stripInset)
+        let stripTrailing = scrubber.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -stripInset)
+        stripSides = [stripLeading, stripTrailing]
         NSLayoutConstraint.activate([
             stripBottom,
-            scrubber.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            scrubber.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            scrubber.heightAnchor.constraint(equalToConstant: 32),   // 순정 libraryScrubberHeight 32, 아래 8
+            stripLeading, stripTrailing,
+            scrubber.heightAnchor.constraint(equalToConstant: 30),
             // 순정 iOS 27: 영상 막대는 썸네일 줄 바로 위, 양옆 28
-            videoControls.bottomAnchor.constraint(equalTo: scrubber.topAnchor, constant: -10),
+            videoControls.bottomAnchor.constraint(equalTo: scrubber.topAnchor, constant: -21),
             videoControls.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 28),
             videoControls.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -28),
             videoControls.heightAnchor.constraint(equalToConstant: 48),
@@ -1399,11 +1531,6 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         pan.delegate = panGate
         pan.maximumNumberOfTouches = 1
         view.addGestureRecognizer(pan)
-
-        // 순정: 원래 크기에서 두 손가락으로 오므리면 격자로 닫힘
-        let closePinch = UIPinchGestureRecognizer(target: self, action: #selector(pinchedClose(_:)))
-        closePinch.delegate = pinchGate
-        view.addGestureRecognizer(closePinch)
 
         observePaging()
         pageDidChange(animated: false)
@@ -1442,10 +1569,10 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
 
     /// 장소(또는 날짜)·시간 두 줄을 둥근 알약 안에
     private func setUpTitle() {
-        titleTopLabel.font = .systemFont(ofSize: 16, weight: .semibold)
+        titleTopLabel.font = .systemFont(ofSize: 15, weight: .semibold)
         titleTopLabel.textAlignment = .center
         titleTopLabel.lineBreakMode = .byTruncatingTail
-        titleBottomLabel.font = .systemFont(ofSize: 12)
+        titleBottomLabel.font = .systemFont(ofSize: 11.2)
         titleBottomLabel.textAlignment = .center
         let stack = UIStackView(arrangedSubviews: [titleTopLabel, titleBottomLabel])
         stack.axis = .vertical
@@ -1453,6 +1580,8 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         stack.translatesAutoresizingMaskIntoConstraints = false
 
         let pill = titlePill
+        let minWidth = pill.widthAnchor.constraint(greaterThanOrEqualToConstant: usesTopBar ? 148 : 160)
+        titlePillWidth = minWidth
         pill.layer.cornerRadius = 22
         pill.layer.cornerCurve = .continuous
         pill.clipsToBounds = true
@@ -1463,6 +1592,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             stack.leadingAnchor.constraint(equalTo: pill.contentView.leadingAnchor, constant: 22),
             stack.trailingAnchor.constraint(equalTo: pill.contentView.trailingAnchor, constant: -22),
             pill.heightAnchor.constraint(equalToConstant: 44),
+            minWidth,
         ])
         navigationItem.titleView = pill
     }
@@ -1500,16 +1630,31 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             self.scrubbingVideo = true
             self.resumeAfterScrub = page.isPlaying
             if page.isPlaying { page.pausePlayback() }
+            self.showScrubState(true)
         }
         videoControls.onScrub = { [weak self] value in
             self?.videoPage?.seek(fraction: Double(value))
+            self?.refreshVideoControls()
         }
         videoControls.onScrubEnd = { [weak self] in
             guard let self else { return }
             self.scrubbingVideo = false
+            self.showScrubState(false)
             if self.resumeAfterScrub { self.videoPage?.play() }
             self.resumeAfterScrub = false
             self.refreshVideoControls()
+        }
+    }
+
+    /// 순정: 영상 막대를 끄는 동안은 막대만 남기고 나머지 단추·제목·썸네일 줄이 사라짐
+    private func showScrubState(_ on: Bool) {
+        videoControls.setScrubbing(on)
+        UIView.animate(withDuration: 0.25, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+            let bars: CGFloat = on || self.chromeHidden ? 0 : 1
+            self.scrubber.alpha = on ? 0 : self.chromeAlpha
+            self.titlePill.alpha = bars
+            self.bottomBar.alpha = bars
+            self.navigationController?.navigationBar.alpha = on ? 0 : 1
         }
     }
 
@@ -1643,8 +1788,21 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
     private var hidSidebarWidth: CGFloat = 0
     private var usesTopBar = false
 
+    /// 썸네일 줄 밑과 안전 영역(아래 막대 포함) 사이 (순정: 아래 막대 위로 18.5, 가로 아이폰은 바닥에 붙음)
+    private var stripGap: CGFloat {
+        if traitCollection.isWide { return -8 }
+        return usesTopBar ? -1 : -19
+    }
+
     private func applyBarPlacement() {
-        usesTopBar = traitCollection.isWide
+        // 순정: 가로로 돌린 아이폰도 아이패드처럼 단추가 모두 위로 감
+        usesTopBar = traitCollection.isWide || traitCollection.verticalSizeClass == .compact
+        scrubberBottom?.constant = stripGap
+        titlePillWidth?.constant = usesTopBar ? 148 : 160
+        if stripSides.count == 2 {
+            stripSides[0].constant = stripInset
+            stripSides[1].constant = -stripInset
+        }
         if usesTopBar {
             bottomBar.items = []
             bottomBar.isHidden = true
@@ -1672,9 +1830,11 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         let height = fitted > 1 ? fitted : 44
         // 창의 안전 영역(홈 막대)을 씀: 탭 막대가 숨는 중이거나 우리가 더한 만큼이 아직 반영되기 전에도 흔들리지 않게
         let systemBottom = view.window?.safeAreaInsets.bottom ?? max(0, view.safeAreaInsets.bottom - additionalSafeAreaInsets.bottom)
-        let frame = CGRect(x: 0, y: bounds.height - systemBottom - height, width: bounds.width, height: height)
+        // 순정 iOS 27: 단추가 화면 옆에서 28, 홈 막대 쪽으로 6 더 내려옴
+        let drop: CGFloat = systemBottom > 0 ? 6 : 0, side: CGFloat = systemBottom > 0 ? 18 : 0
+        let frame = CGRect(x: side, y: bounds.height - systemBottom - height + drop, width: bounds.width - side * 2, height: height)
         if bottomBar.frame != frame { bottomBar.frame = frame }
-        let inset = chromeHidden ? 0 : height
+        let inset = chromeHidden ? 0 : height - drop
         if additionalSafeAreaInsets.bottom != inset {
             additionalSafeAreaInsets.bottom = inset
         }
@@ -1773,7 +1933,13 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         page.onSingleTap = { [weak self] in self?.tapped() }
         page.onZoomIn = { [weak self] in
             guard let self, !self.infoShown else { return }
+            // 한 번 탭해서 이미 숨긴 채로 확대한 것이면, 줄여도 숨긴 그대로 둠
+            if !self.chromeHidden { self.chromeHiddenByZoom = true }
             self.setChromeHidden(true, animated: true)
+        }
+        page.onZoomOut = { [weak self] in
+            guard let self, self.chromeHiddenByZoom else { return }
+            self.setChromeHidden(false, animated: true)
         }
         page.onInfoPullDown = { [weak self] in self?.setInfo(false, animated: true) }
         page.onInfoAction = { [weak self, weak page] action in
@@ -1899,12 +2065,13 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         let isVideo = page?.isVideo == true
         if videoPage !== page {
             detachTimeObserver()
+            if scrubbingVideo { showScrubState(false) }
             scrubbingVideo = false
         }
         videoPage = isVideo ? page : nil
         videoControls.isHidden = !isVideo
         // 썸네일 줄은 늘 아래 막대 바로 위 (영상 막대가 그 위에)
-        scrubberBottom?.constant = -8
+        scrubberBottom?.constant = stripGap
         page?.onPlaybackChange = { [weak self, weak page] in
             guard let self, let page, page === self.videoPage else { return }
             self.attachTimeObserverIfNeeded()
@@ -2011,6 +2178,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
     private func setChromeHidden(_ hidden: Bool, animated: Bool) {
         guard chromeHidden != hidden else { return }
         chromeHidden = hidden
+        if !hidden { chromeHiddenByZoom = false }
         navigationController?.setNavigationBarHidden(hidden, animated: animated)
         let changes = {
             self.setNeedsStatusBarAppearanceUpdate()
@@ -2106,73 +2274,6 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
 
     private var panLastY: CGFloat = 0
     private var panLastDirection = 0
-
-    // MARK: - 핀치로 닫기
-
-    private let pinchGate = SimultaneousGate()
-    private var pinchDriver: PhotoTransitionAnimator?
-    private var pinchStart: CGPoint = .zero
-    private var pinchLastScale: CGFloat = 1
-    private var pinchShrinking = false
-    /// 이번 핀치를 확대된 상태에서 시작했는지: 그러면 원래 크기로 줄어들어도 닫지 않음 (순정: 손을 떼고 다시 오므려야 닫힘)
-    private var pinchStartedZoomed = false
-    private weak var pinchPage: AssetPageViewController?
-
-    @objc private func pinchedClose(_ gesture: UIPinchGestureRecognizer) {
-        let point = gesture.location(in: view)
-        switch gesture.state {
-        case .began:
-            pinchStart = point
-            pinchLastScale = gesture.scale
-            pinchShrinking = false
-            pinchStartedZoomed = currentPage?.isZoomed ?? false
-        case .changed:
-            if pinchDriver == nil {
-                guard !pinchStartedZoomed else { return }
-                // 원래 크기에서 오므릴 때만 (확대 중이거나 정보가 열려 있으면 사진 확대가 맡음)
-                guard gesture.scale < 0.97, gesture.numberOfTouches >= 2, let page = currentPage, !page.isZoomed,
-                      !infoShown, dismissDriver == nil else { return }
-                page.setZoomPinchEnabled(false)
-                pinchPage = page
-                pagingScrollView?.isScrollEnabled = false
-                pinchStart = point
-                pinchDriver = (navigationController?.delegate as? PhotoNavigationDelegate)?
-                    .beginInteractiveClose(of: self, touch: gesture.location(in: nil))
-                if pinchDriver == nil {
-                    page.setZoomPinchEnabled(true)
-                    pagingScrollView?.isScrollEnabled = !infoShown
-                    return
-                }
-            }
-            // 순정: 마지막 배율 변화 방향 (0.05 넘게 바뀔 때만)
-            if abs(gesture.scale - pinchLastScale) >= 0.05 {
-                pinchShrinking = gesture.scale < pinchLastScale
-                pinchLastScale = gesture.scale
-            }
-            // 손가락이 둘보다 적어지면 그 자리에서 끝냄
-            if gesture.numberOfTouches < 2 {
-                endPinchClose(close: pinchShrinking)
-                return
-            }
-            pinchDriver?.update(pinchScale: gesture.scale,
-                                translation: CGPoint(x: point.x - pinchStart.x, y: point.y - pinchStart.y))
-        case .ended:
-            // 순정: 마지막 배율 변화 방향(0.05 거름)만으로 정함
-            endPinchClose(close: pinchShrinking)
-        case .cancelled, .failed:
-            endPinchClose(close: false)
-        default:
-            break
-        }
-    }
-
-    private func endPinchClose(close: Bool) {
-        guard let driver = pinchDriver else { return }
-        pinchDriver = nil
-        pinchPage?.setZoomPinchEnabled(true)
-        if !close { pagingScrollView?.isScrollEnabled = !infoShown }
-        driver.end(finish: close)
-    }
 
     @objc private func panned(_ gesture: UIPanGestureRecognizer) {
         let move = gesture.translation(in: view)
@@ -2442,11 +2543,11 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             Library.shared.setLocation(asset, location) { ok in
                 guard let self else { return }
                 guard ok else {
-                    self.toast("위치를 넣지 못했어요")
+                    self.toastFailure("위치를 넣지 못했어요")
                     return
                 }
                 let id = asset.localIdentifier
-                guard let fresh = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { return }
+                guard let fresh = Library.freshAsset(id) else { return }
                 self.freshAssets[id] = fresh
                 page?.replaceAsset(fresh)
             }
@@ -2467,12 +2568,12 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             Library.shared.setCreationDate(asset, date) { ok in
                 guard let self else { return }
                 guard ok else {
-                    self.toast("날짜를 바꾸지 못했어요")
+                    self.toastFailure("날짜를 바꾸지 못했어요")
                     return
                 }
                 // PHAsset 은 바뀌지 않는 값이라 새로 받아 옴
                 let id = asset.localIdentifier
-                guard let fresh = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { return }
+                guard let fresh = Library.freshAsset(id) else { return }
                 self.freshAssets[id] = fresh
                 page?.replaceAsset(fresh)
                 if id == self.currentID { self.updateTitle() }
@@ -2546,9 +2647,10 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         guard let asset = currentAsset else { return }
         let id = asset.localIdentifier
         Library.shared.setFavorite(asset, !asset.isFavorite) { [weak self] ok in
-            guard ok, let self else { return }
+            guard let self else { return }
+            guard ok else { self.toastFailure("즐겨찾기를 바꾸지 못했어요"); return }
             // PHAsset 은 바뀌지 않는 값이라 새로 받아 옴 (새 목록이 올 때까지 이것을 씀)
-            if let fresh = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject {
+            if let fresh = Library.freshAsset(id) {
                 self.freshAssets[id] = fresh
             }
             self.updateTitle()
@@ -2557,19 +2659,35 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
 
     /// 순정 iOS 27 의 ··· 메뉴와 같은 짜임:
     /// 위 줄(복사 · 복제 · 가리기) / 슬라이드쇼 시작 / 추가 대상 › / 정보 조정 ›
+    /// 사진마다 할 수 있는 일이 달라서(이미 가린 사진 등) 열 때마다 새로 만듦
     private func makeMoreMenu() -> UIMenu {
-        let top = UIMenu(options: .displayInline, preferredElementSize: .medium, children: [
+        UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] completion in completion(self?.moreElements() ?? []) }])
+    }
+
+    private func moreElements() -> [UIMenuElement] {
+        var topActions = [
             UIAction(title: "복사", image: UIImage(systemName: "doc.on.doc.fill")) { [weak self] _ in self?.copyCurrent() },
             UIAction(title: "복제", image: UIImage(systemName: "plus.square.fill.on.square.fill")) { [weak self] _ in self?.duplicateCurrent() },
-            UIAction(title: "가리기", image: UIImage(systemName: "eye.slash.fill")) { [weak self] _ in self?.hideCurrent() },
-        ])
+        ]
+        if currentAsset?.isHidden != true {
+            topActions.append(UIAction(title: "가리기", image: UIImage(systemName: "eye.slash.fill")) { [weak self] _ in self?.hideCurrent() })
+        }
+        let top = UIMenu(options: .displayInline, preferredElementSize: .medium, children: topActions)
         let slideshow = UIMenu(options: .displayInline, children: [
             UIAction(title: "슬라이드쇼 시작", image: UIImage(systemName: "play.rectangle")) { [weak self] _ in self?.startSlideshow() },
         ])
-        let addTo = UIMenu(title: "추가 대상", image: UIImage(systemName: "photo.on.rectangle.angled"), children: [
+        var addActions = [
             UIAction(title: "앨범에 추가", image: UIImage(systemName: "rectangle.stack.badge.plus")) { [weak self] _ in self?.sendCurrent(copy: true) },
             UIAction(title: "앨범으로 이동", image: UIImage(systemName: "folder")) { [weak self] _ in self?.sendCurrent(copy: false) },
-        ])
+        ]
+        if virtualFolder != nil, Mover.virtualRemove != nil {
+            addActions.append(UIAction(title: "앨범에서 제거", image: UIImage(systemName: "minus.circle")) { [weak self] _ in
+                guard let self, let asset = self.currentAsset, let folder = self.virtualFolder else { return }
+                let id = asset.localIdentifier
+                Mover.removeFromVirtual(folder, [asset], host: self) { [weak self] ok in if ok { self?.remove(id: id) } }
+            })
+        }
+        let addTo = UIMenu(title: "추가 대상", image: UIImage(systemName: "photo.on.rectangle.angled"), children: addActions)
         let adjust = UIMenu(title: "정보 조정", image: UIImage(systemName: "info.circle"), children: [
             UIAction(title: "날짜 및 시간 조정", image: UIImage(systemName: "calendar.badge.clock")) { [weak self] _ in
                 guard let self, let page = self.currentPage else { return }
@@ -2580,37 +2698,28 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
                 self.addLocation(to: page)
             },
         ])
-        return UIMenu(children: [top, slideshow, UIMenu(options: .displayInline, children: [addTo, adjust])])
+        return [top, slideshow, UIMenu(options: .displayInline, children: [addTo, adjust])]
+    }
+
+    /// 가상 앨범(숨김 목록)에서 연 것이면 그 앨범
+    private var virtualFolder: Folder? {
+        Library.shared.snapshot.nodes[folderID].flatMap { $0.isVirtual ? $0 : nil }
     }
 
     /// 복사: 지금 사진(영상)을 붙여 넣을 수 있게 클립보드로
     private func copyCurrent() {
         guard let asset = currentAsset else { return }
-        if asset.mediaType == .video {
-            let options = PHVideoRequestOptions()
-            options.isNetworkAccessAllowed = true
-            options.version = .current
-            PHImageManager.default().requestAVAsset(forVideo: asset, options: options) { video, _, _ in
-                guard let url = (video as? AVURLAsset)?.url, let data = try? Data(contentsOf: url) else { return }
-                let type = UTType(filenameExtension: url.pathExtension) ?? .movie
-                DispatchQueue.main.async { UIPasteboard.general.setData(data, forPasteboardType: type.identifier) }
-            }
-            return
-        }
-        let options = PHImageRequestOptions()
-        options.isNetworkAccessAllowed = true
-        options.version = .current
-        PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, uti, _, _ in
-            guard let data else { return }
-            UIPasteboard.general.setData(data, forPasteboardType: uti ?? UTType.jpeg.identifier)
-        }
+        Sharer.copy([asset], from: self)
     }
 
     /// 복제: 같은 사진을 새 항목으로 (보관함 알림이 목록에 넣음)
     private func duplicateCurrent() {
         guard let asset = currentAsset else { return }
-        Library.shared.duplicate(asset) { [weak self] ok in
-            if !ok { self?.toast("복제하지 못했어요") }
+        let folder = virtualFolder
+        Library.shared.duplicate(asset) { [weak self] id in
+            guard let id else { self?.toastFailure("복제하지 못했어요"); return }
+            if let folder { Mover.virtualInsert?(folder, [id]) }
+            self?.toast("복제했어요")
         }
     }
 
@@ -2620,7 +2729,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         let id = asset.localIdentifier
         confirmHide([asset]) { [weak self] in
             Library.shared.setHidden([asset], true) { ok in
-                if ok { self?.remove(id: id) }
+                if ok { self?.remove(id: id) } else { self?.toastFailure("가리지 못했어요") }
             }
         }
     }
@@ -2628,8 +2737,10 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
     /// 슬라이드쇼: 지금 사진부터 차례로
     private func startSlideshow() {
         guard !list.isEmpty else { return }
-        let show = SlideshowViewController(count: list.count, start: currentIndex) { [weak self] index in
-            self?.asset(at: index)
+        // 도중에 보관함이 바뀌어 목록이 줄어도 시작할 때의 목록으로 (지워진 사진은 건너뜀)
+        let current = list
+        let show = SlideshowViewController(count: current.count, start: currentIndex) { index in
+            index >= 0 && index < current.count ? current[index] : nil
         }
         show.modalPresentationStyle = .fullScreen
         show.modalTransitionStyle = .crossDissolve
@@ -2643,9 +2754,10 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
     private func sendCurrent(copy: Bool) {
         guard let asset = currentAsset else { return }
         let id = asset.localIdentifier
-        Mover.present(from: self, assets: [asset], sourceAlbumID: sourceAlbumID, copy: copy) { [weak self] ok in
+        let folder = virtualFolder
+        Mover.present(from: self, assets: [asset], sourceAlbumID: sourceAlbumID, source: folder, copy: copy) { [weak self] ok in
             // 앨범에서 다른 앨범으로 이동하면 이 앨범에서는 빠짐
-            if ok, !copy, self?.sourceAlbumID != nil { self?.remove(id: id) }
+            if ok, !copy, self?.sourceAlbumID != nil || folder != nil { self?.remove(id: id) }
         }
     }
 
@@ -2653,7 +2765,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         guard let asset = currentAsset else { return }
         let id = asset.localIdentifier
         Library.shared.delete([asset]) { [weak self] ok in
-            if ok { self?.remove(id: id) }
+            if ok { self?.remove(id: id) } else { self?.toastFailure("삭제하지 못했어요") }
         }
     }
 }
@@ -2969,8 +3081,29 @@ final class SlideshowViewController: UIViewController, UIGestureRecognizerDelega
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in self?.advance() }
     }
 
+    /// 연달아 못 보여 준 횟수 (지워졌거나 받지 못한 항목)
+    private var failures = 0
+
+    /// 이 항목은 보여 줄 수 없음: 다음으로. 전부 실패하면 멈춤
+    private func skipFailed() {
+        failures += 1
+        guard failures < count else {
+            setPaused(true)
+            toast("보여 줄 수 있는 항목이 없어요")
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.paused else { return }
+            self.advance()
+        }
+    }
+
     private func advance() {
-        guard count > 1 else { return }
+        guard count > 1 else {
+            // 비디오 하나뿐이면 반복
+            if repeats, assetAt(0)?.mediaType == .video { show(0, animated: false) }
+            return
+        }
         // 반복을 끄면 마지막 사진에서 멈춤
         if !repeats && index == count - 1 {
             setPaused(true)
@@ -2991,8 +3124,8 @@ final class SlideshowViewController: UIViewController, UIGestureRecognizerDelega
     }
 
     private func show(_ index: Int, animated: Bool) {
-        guard let asset = assetAt(index) else { return }
         stopVideo()
+        guard let asset = assetAt(index) else { skipFailed(); return }
         titleLabel.text = asset.creationDate.map { Self.dateText.string(from: $0) }
         if paused { rebuildStrip() }
         PHImageManager.default().cancelImageRequest(requestID)
@@ -3002,8 +3135,13 @@ final class SlideshowViewController: UIViewController, UIGestureRecognizerDelega
         let scale = view.window?.screen.scale ?? 3
         let size = CGSize(width: view.bounds.width * scale, height: view.bounds.height * scale)
         requestID = PHImageManager.default().requestImage(for: asset, targetSize: size, contentMode: .aspectFit,
-                                                          options: options) { [weak self] image, _ in
-            guard let self, let image else { return }
+                                                          options: options) { [weak self] image, info in
+            guard let self, self.index == index, (info?[PHImageCancelledKey] as? Bool) != true else { return }
+            guard let image else {
+                if asset.mediaType != .video { self.skipFailed() }
+                return
+            }
+            if asset.mediaType != .video { self.failures = 0 }
             // 아주 작게 줄였다가 크게 늘리면 사진 색이 번진 바탕이 됨
             let tint = image.preparingThumbnail(of: CGSize(width: 3, height: 4))
             let apply = {
@@ -3021,9 +3159,11 @@ final class SlideshowViewController: UIViewController, UIGestureRecognizerDelega
         if asset.mediaType == .video {
             let videoOptions = PHVideoRequestOptions()
             videoOptions.isNetworkAccessAllowed = true
-            videoRequestID = PHImageManager.default().requestPlayerItem(forVideo: asset, options: videoOptions) { [weak self] item, _ in
+            videoRequestID = PHImageManager.default().requestPlayerItem(forVideo: asset, options: videoOptions) { [weak self] item, info in
                 DispatchQueue.main.async {
-                    guard let self, let item, self.index == index else { return }
+                    guard let self, self.index == index, (info?[PHImageCancelledKey] as? Bool) != true else { return }
+                    guard let item else { self.skipFailed(); return }
+                    self.failures = 0
                     let player = AVPlayer(playerItem: item)
                     player.isMuted = self.muted
                     self.player = player

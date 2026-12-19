@@ -483,6 +483,11 @@ private final class PhotoPinView: UIView {
 /// 순서(순정과 같음): 날짜·파일 이름 / 카메라·형식 / 렌즈·크기 / 촬영 값 → 지도·장소 → 저장한 앱 → 모든 사진에서 보기 → (이 앱만) 들어 있는 앨범.
 /// 캡션·키워드는 사진 앱 공개 API 로 읽고 쓸 수 없어서 넣지 않음
 final class InfoPanelView: UIView {
+    /// '모든 사진에서 보기' 줄을 둘지 (보관함 탭이 없는 사진 정리 앱은 끔)
+    static var showsLibraryLink = true
+    /// 사진 앱 앨범 말고 더 보여 줄 앨범 이름 (사진 정리 앱의 숨김 목록)
+    static var extraAlbumNames: ((PHAsset) -> [String])?
+
     private(set) var asset: PHAsset
     private let stack = UIStackView()
     private var details: PhotoDetails?
@@ -536,8 +541,26 @@ final class InfoPanelView: UIView {
     /// 사진 정보가 바뀌었을 때 (날짜 조정 등). 같은 사진의 새 값
     func update(asset fresh: PHAsset) {
         guard fresh.localIdentifier == asset.localIdentifier else { return }
+        let moved = !InfoPanelView.samePlace(asset.location, fresh.location)
         asset = fresh
+        if moved {
+            // 위치가 바뀌었으면 옛 장소 이름·지도를 버리고 다시 받음
+            snapshotter?.cancel()
+            snapshotter = nil
+            mapLoading = false
+            mapImage = nil
+            mapWidth = 0
+            placeName = fresh.location.flatMap { PlaceNames.shared.cachedName($0) }
+        }
         rebuild()
+        if moved {
+            loadPlace()
+            setNeedsLayout()
+        }
+    }
+
+    private static func samePlace(_ a: CLLocation?, _ b: CLLocation?) -> Bool {
+        a?.coordinate.latitude == b?.coordinate.latitude && a?.coordinate.longitude == b?.coordinate.longitude
     }
 
     private func load() {
@@ -549,9 +572,14 @@ final class InfoPanelView: UIView {
                 self.rebuild()
             }
         }
+        loadPlace()
+    }
+
+    /// 장소 이름과 지도에 꽂을 사진
+    private func loadPlace() {
         if let location = asset.location, placeName == nil, !PlaceNames.shared.isKnown(location) {
             PlaceNames.shared.lookup(location) { [weak self] name in
-                guard let self, let name else { return }
+                guard let self, let name, InfoPanelView.samePlace(self.asset.location, location) else { return }
                 self.placeName = name
                 self.rebuild()
             }
@@ -605,8 +633,9 @@ final class InfoPanelView: UIView {
         options.traitCollection = traitCollection
         let snapshotter = MKMapSnapshotter(options: options)
         self.snapshotter = snapshotter   // 끝날 때까지 붙잡아 둠
-        snapshotter.start { [weak self] snapshot, _ in
-            guard let self else { return }
+        snapshotter.start { [weak self, weak snapshotter] snapshot, _ in
+            // 그사이 위치가 바뀌어 새로 받는 중이면 옛 지도는 버림
+            guard let self, let snapshotter, self.snapshotter === snapshotter else { return }
             self.mapLoading = false
             self.snapshotter = nil
             // 실패해도 같은 너비로는 다시 요청하지 않음 (오프라인일 때 배치할 때마다 반복 요청하지 않게)
@@ -966,17 +995,19 @@ final class InfoPanelView: UIView {
         }
 
         // 4) 모든 사진에서 보기
-        stack.addArrangedSubview(singleRowCard(label("모든 사진에서 보기", color: .systemBlue)) { [weak self] in
-            self?.onAction?(.showInLibrary)
-        })
+        if InfoPanelView.showsLibraryLink {
+            stack.addArrangedSubview(singleRowCard(label("모든 사진에서 보기", color: .systemBlue)) { [weak self] in
+                self?.onAction?(.showInLibrary)
+            })
+        }
 
         // 5) 들어 있는 앨범 (이 앱에서 더한 것. 맨 끝). 찾는 것은 load() 가 뒤에서
-        let albums = albumNames ?? []
+        let albums = (InfoPanelView.extraAlbumNames?(asset) ?? []) + (albumNames ?? [])
         let albumText: String
         if albumNames == nil {
             albumText = "앨범 확인 중"
         } else {
-            albumText = albums.isEmpty ? "앨범 없음 (미분류)" : "앨범  " + albums.joined(separator: ", ")
+            albumText = albums.isEmpty ? (asset.isHidden ? "가려진 항목" : "앨범 없음 (미분류)") : "앨범  " + albums.joined(separator: ", ")
         }
         stack.addArrangedSubview(singleRowCard(label(albumText, color: albums.isEmpty ? .secondaryLabel : .label), action: nil))
 

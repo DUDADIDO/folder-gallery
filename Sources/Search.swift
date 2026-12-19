@@ -501,6 +501,13 @@ final class SearchResultsViewController: UIViewController, UICollectionViewDataS
         let viewer = ViewerViewController(list: AssetList.make(assets), index: indexPath.item, folderID: "search",
                                           newestFirst: false, sourceAlbumID: nil)
         viewer.fallbackBounds = view.bounds
+        // 검색 결과는 보관함 목록에 없어서, 사진이 바뀌면 같은 사진들을 새 값으로 다시 받음 (안 그러면 빈 목록으로 보고 닫힘)
+        let ids = assets.map(\.localIdentifier)
+        viewer.listProvider = {
+            var found: [String: PHAsset] = [:]
+            PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil).enumerateObjects { asset, _, _ in found[asset.localIdentifier] = asset }
+            return AssetList.make(ids.compactMap { found[$0] })
+        }
         navigationController?.pushViewController(viewer, animated: true)
     }
 }

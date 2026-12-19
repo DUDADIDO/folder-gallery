@@ -93,7 +93,11 @@ final class Library: NSObject, PHPhotoLibraryChangeObserver {
         var children: [String: [String]] = [:]
         var items: [String: AssetList] = [:]
         var covers: [String: PHAsset] = [:]
+        /// 앨범에 넣은 순서 ('사용자 설정 순서'용)
+        var ordered: [String: [PHAsset]] = [:]
     }
+    /// 가상 앨범의 사진을 넣은 순서로 (가상 앨범이 아니면 nil)
+    private(set) var extraOrder: [String: [PHAsset]] = [:]
     static var extrasProvider: (() -> Extras)?
     private var appliedExtraKeys: (nodes: [String], children: [String], items: [String]) = ([], [], [])
     private var applyingExtras = false
@@ -110,6 +114,7 @@ final class Library: NSObject, PHPhotoLibraryChangeObserver {
         snap.children.merge(extras.children) { _, new in new }
         snap.items.merge(extras.items) { _, new in new }
         snap.covers.merge(extras.covers) { _, new in new }
+        extraOrder = extras.ordered
         appliedExtraKeys = (Array(extras.nodes.keys), Array(extras.children.keys), Array(extras.items.keys))
         snapshot = snap
     }
@@ -647,14 +652,29 @@ final class Library: NSObject, PHPhotoLibraryChangeObserver {
     static var onChangeBegan: (() -> Void)?
     static var onChangeEnded: (() -> Void)?
 
+    /// 바로 앞의 바꾸기를 사용자가 iOS 확인 창에서 직접 '허용 안 함' 했는지 (이때는 실패라고 알리지 않음. 메인 줄에서만)
+    private(set) static var lastChangeCancelled = false
+
     private func change(_ changes: @escaping () -> Void, completion: ((Bool) -> Void)?) {
         Library.onChangeBegan?()
-        PHPhotoLibrary.shared().performChanges(changes) { ok, _ in
+        PHPhotoLibrary.shared().performChanges(changes) { ok, error in
             DispatchQueue.main.async {
                 Library.onChangeEnded?()
-                completion?(ok)
+                Library.lastChangeCancelled = !ok && (error as? PHPhotosError)?.code == .userCancelled
+                if let completion {
+                    completion(ok)
+                } else if !ok {
+                    // 결과를 따로 보지 않는 곳도 실패하면 알림
+                    UIViewController.topmost?.toastFailure("바꾸지 못했어요. 다시 해 주세요")
+                }
             }
         }
+    }
+
+    /// 사진의 새 값 (가린 사진은 보통 찾기로 안 나와서 쓰는 쪽이 준 방법으로 한 번 더)
+    static var hiddenLookup: ((String) -> PHAsset?)?
+    static func freshAsset(_ id: String) -> PHAsset? {
+        PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject ?? hiddenLookup?(id)
     }
 
     func album(id: String) -> PHAssetCollection? {
@@ -714,7 +734,12 @@ final class Library: NSObject, PHPhotoLibraryChangeObserver {
     }
 
     func setFavorite(_ asset: PHAsset, _ on: Bool, completion: ((Bool) -> Void)? = nil) {
-        change({ PHAssetChangeRequest(for: asset).isFavorite = on }, completion: completion)
+        setFavorite([asset], on, completion: completion)
+    }
+
+    /// 여러 장을 한 번에
+    func setFavorite(_ assets: [PHAsset], _ on: Bool, completion: ((Bool) -> Void)? = nil) {
+        change({ for asset in assets { PHAssetChangeRequest(for: asset).isFavorite = on } }, completion: completion)
     }
 
     /// 찍은 날짜·시간 바꾸기 (정보 화면의 '조정'). iOS 가 확인 창을 한 번 띄움
@@ -729,15 +754,16 @@ final class Library: NSObject, PHPhotoLibraryChangeObserver {
         }, completion: completion)
     }
 
-    /// 복제 (순정의 "복제": 원본 파일을 그대로 새 항목으로. 날짜·위치·즐겨찾기도 같게)
-    func duplicate(_ asset: PHAsset, completion: ((Bool) -> Void)? = nil) {
+    /// 복제 (순정의 "복제": 원본 파일을 그대로 새 항목으로. 날짜·위치·즐겨찾기도 같게).
+    /// 가린 사진의 사본도 가린 채로. 끝나면 새 사진의 id (실패하면 nil)
+    func duplicate(_ asset: PHAsset, completion: ((String?) -> Void)? = nil) {
         let wanted: [PHAssetResourceType] = [.photo, .video, .pairedVideo, .fullSizePhoto, .fullSizeVideo]
         var resources = PHAssetResource.assetResources(for: asset).filter { wanted.contains($0.type) }
         // 편집본이 있으면 편집본으로 (순정도 지금 보이는 모습으로 복제)
         if resources.contains(where: { $0.type == .fullSizePhoto }) { resources.removeAll { $0.type == .photo } }
         if resources.contains(where: { $0.type == .fullSizeVideo }) { resources.removeAll { $0.type == .video } }
         guard !resources.isEmpty else {
-            completion?(false)
+            completion?(nil)
             return
         }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("dup-" + UUID().uuidString)
@@ -764,21 +790,24 @@ final class Library: NSObject, PHPhotoLibraryChangeObserver {
         group.notify(queue: .main) {
             guard !failed else {
                 try? FileManager.default.removeItem(at: folder)
-                completion?(false)
+                completion?(nil)
                 return
             }
             // 사진 → 짝 영상 순서가 맞아야 Live Photo 로 들어감
             let order: [PHAssetResourceType] = [.photo, .video, .pairedVideo]
             let sorted = files.sorted { (order.firstIndex(of: $0.0) ?? 9) < (order.firstIndex(of: $1.0) ?? 9) }
+            var newID: String?
             self.change({
                 let request = PHAssetCreationRequest.forAsset()
                 for (type, url) in sorted { request.addResource(with: type, fileURL: url, options: nil) }
                 request.creationDate = asset.creationDate
                 request.location = asset.location
                 request.isFavorite = asset.isFavorite
+                if asset.isHidden { request.isHidden = true }
+                newID = request.placeholderForCreatedAsset?.localIdentifier
             }, completion: { ok in
                 try? FileManager.default.removeItem(at: folder)
-                completion?(ok)
+                completion?(ok ? newID : nil)
             })
         }
     }
@@ -855,8 +884,54 @@ final class Library: NSObject, PHPhotoLibraryChangeObserver {
         }, completion: completion)
     }
 
-    /// 앨범이나 폴더를 지움 (사진은 남음. 폴더를 지우면 안의 앨범도 같이 지워짐)
+    /// 폴더를 지울 때 같이 지워지면 안 되는 앨범 id (사진 정리 앱의 숨김 목록)
+    static var protectedAlbumIDs: (() -> Set<String>)?
+
+    /// 폴더 안(안쪽 폴더까지)의 지키는 앨범들
+    func protectedAlbums(in folderID: String) -> [PHAssetCollection] {
+        guard let keep = Library.protectedAlbumIDs?(), !keep.isEmpty,
+              let root = collection(for: folderID) as? PHCollectionList else { return [] }
+        var found: [PHAssetCollection] = []
+        var queue = [root]
+        while !queue.isEmpty {
+            PHCollection.fetchCollections(in: queue.removeFirst(), options: nil).enumerateObjects { child, _, _ in
+                if let list = child as? PHCollectionList { queue.append(list) }
+                if let album = child as? PHAssetCollection, keep.contains(album.localIdentifier) { found.append(album) }
+            }
+        }
+        return found
+    }
+
+    /// 앨범이나 폴더를 지움 (사진은 남음. 폴더를 지우면 안의 앨범도 같이 지워짐. 지키는 앨범은 먼저 밖으로 뺌)
     func deleteCollection(_ folderID: String, completion: ((Bool) -> Void)? = nil) {
+        let rescued = protectedAlbums(in: folderID)
+        guard rescued.isEmpty else {
+            let failed = {
+                if let completion { completion(false) } else { UIViewController.topmost?.toastFailure("지우지 못했어요. 다시 해 주세요") }
+            }
+            // 한 번에 바꾸면 iOS 가 앨범까지 지우므로, 밖으로 뺀 것이 끝난 다음에만 폴더를 지움
+            change({ self.listRequest(for: Snapshot.top)?.addChildCollections(rescued as NSArray) }) { ok in
+                // 남아 있으면 지우지 않음 (숨김 목록 앨범을 잃지 않게)
+                guard ok, self.protectedAlbums(in: folderID).isEmpty else { failed(); return }
+                self.deleteNow(folderID) { ok in
+                    // 삭제를 취소했으면 뺐던 앨범을 폴더에 도로 넣음
+                    if !ok {
+                        let cancelled = Library.lastChangeCancelled
+                        self.change({ self.listRequest(for: folderID)?.addChildCollections(rescued as NSArray) }) { _ in
+                            Library.lastChangeCancelled = cancelled
+                            failed()
+                        }
+                        return
+                    }
+                    completion?(true)
+                }
+            }
+            return
+        }
+        deleteNow(folderID, completion: completion)
+    }
+
+    private func deleteNow(_ folderID: String, completion: ((Bool) -> Void)?) {
         change({
             if let album = self.collection(for: folderID) as? PHAssetCollection {
                 PHAssetCollectionChangeRequest.deleteAssetCollections([album] as NSArray)

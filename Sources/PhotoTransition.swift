@@ -255,29 +255,6 @@ final class PhotoTransitionAnimator: NSObject, UIViewControllerAnimatedTransitio
         context.updateInteractiveTransition(progress)
     }
 
-    /// 핀치로 닫기 (순정 PUPinchedTileTracker): 사진은 손가락 배율로 줄며 두 손가락 가운데를 따라가고,
-    /// 진행 = (1 − 배율) × 1.5
-    func update(pinchScale: CGFloat, translation move: CGPoint) {
-        translation = move
-        guard started, !ending, let context else { return }
-        let scale = min(1, max(0.1, pinchScale))
-        let progress = min(1, max(0, (1 - scale) * 1.5))
-        let finger = CGPoint(x: touchInContainer.x + move.x, y: touchInContainer.y + move.y)
-        let rect = fittedRect
-        let moved = CGRect(x: finger.x + (rect.minX - touchInContainer.x) * scale,
-                           y: finger.y + (rect.minY - touchInContainer.y) * scale,
-                           width: rect.width * scale, height: rect.height * scale)
-        placeFlight(moved, cropped: false)
-        let chrome = 1 - min(1, progress * 4)
-        apply(backdrop: 1 - progress, chrome: chrome)
-        if let bar = tabBar {
-            UIView.performWithoutAnimation { bar.alpha = 1 - chrome }
-        }
-        barAnimator?.fractionComplete = progress
-        lastProgress = progress
-        context.updateInteractiveTransition(progress)
-    }
-
     /// 손을 뗌: finish 면 썸네일로 줄어들며 닫히고, 아니면 제자리로 돌아감.
     /// 순정: 사진은 0.3초 튕김 없는 스프링으로 손가락 속도를 이어받고, 바탕·버튼은 남은 만큼 0.2초에 맞춰 선형으로
     func end(finish: Bool, velocity: CGPoint = .zero) {
