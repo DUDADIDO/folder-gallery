@@ -1768,6 +1768,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        restoreBarItemsOnReturn()
         // 바탕은 맨 아래 backdrop 이 그림. 확대 전환 동안 이것만 사라지면 표지 밖으로 뒤의 앨범 목록이 보임
         view.backgroundColor = .clear
         backdrop.backgroundColor = .systemBackground

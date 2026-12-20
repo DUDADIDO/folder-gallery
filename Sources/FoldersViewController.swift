@@ -479,6 +479,7 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        restoreBarItemsOnReturn()
         view.backgroundColor = .systemBackground
         // 순정 iOS 27 모음처럼: 탭 첫 화면(앨범·숨긴 앨범)은 왼쪽 큰 제목, 폴더 안은 작은 제목
         switch mode {

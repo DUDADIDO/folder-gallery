@@ -90,6 +90,28 @@ extension UIViewController {
 
 private final class ToastLabel: PaddedLabel {}
 
+extension UIViewController {
+    /// 아이패드: 다른 앱에 갔다 오면 (iOS 가 앱 전환 그림을 좁은 폭으로도 그려 봄) 오른쪽 위 단추들이
+    /// '⋯' 하나로 접힌 채 남음. 돌아올 때 같은 단추를 다시 넣어 폄
+    func restoreBarItemsOnReturn() {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { return }
+        NotificationCenter.default.addObserver(self, selector: #selector(restoreBarItems),
+                                               name: UIApplication.willEnterForegroundNotification, object: nil)
+    }
+
+    @objc private func restoreBarItems() {
+        // 열려 있는 창이 단추에 붙어 있으면 그대로 둠
+        guard viewIfLoaded?.window != nil, presentedViewController == nil,
+              let items = navigationItem.rightBarButtonItems, items.count > 1 else { return }
+        UIView.performWithoutAnimation {
+            navigationItem.rightBarButtonItems = nil
+            navigationController?.navigationBar.layoutIfNeeded()
+            navigationItem.rightBarButtonItems = items
+            navigationController?.navigationBar.layoutIfNeeded()
+        }
+    }
+}
+
 class PaddedLabel: UILabel {
     private let insets = UIEdgeInsets(top: 9, left: 16, bottom: 9, right: 16)
 
