@@ -123,6 +123,7 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
     private var liveEnabled: Bool
     private(set) var player: AVPlayer?
     private var videoFailed = false
+    private var statusObserver: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
 
     /// 확대해서 보는 중인지 (이때는 아래로 쓸어 닫기·정보 열기를 안 함)
@@ -688,7 +689,25 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
             }
             self.onPlaybackChange?()
         }
+        // 파일이 깨져 재생할 수 없으면 '재생 중'인 척 멈춰 있지 않고 알림
+        statusObserver = item.observe(\.status) { [weak self] item, _ in
+            guard item.status == .failed else { return }
+            DispatchQueue.main.async { self?.playbackFailed(item) }
+        }
         if isActive { play() }
+        onPlaybackChange?()
+    }
+
+    private func playbackFailed(_ item: AVPlayerItem) {
+        guard player?.currentItem === item else { return }
+        statusObserver = nil
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        endObserver = nil
+        playerView?.removeFromSuperview()
+        playerView = nil
+        player = nil
+        videoFailed = true
+        cloudFailure(nil)
         onPlaybackChange?()
     }
 
@@ -703,7 +722,8 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
 
     func play() {
         guard let player else {
-            // 불러오다 실패했으면 다시
+            // 불러오다 실패했으면 다시 (안내 글자도 지움)
+            if loadFailed { retryLoading(); return }
             videoFailed = false
             loadVideoIfNeeded()
             return
@@ -3157,6 +3177,7 @@ final class SlideshowViewController: UIViewController, UIGestureRecognizerDelega
     private let imageView = UIImageView()
     private let videoView = PlayerView()
     private var player: AVPlayer?
+    private var statusObserver: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
     private var timer: Timer?
     private var requestID: PHImageRequestID = PHInvalidImageRequestID
@@ -3519,6 +3540,7 @@ final class SlideshowViewController: UIViewController, UIGestureRecognizerDelega
         PHImageManager.default().cancelImageRequest(videoRequestID)
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = nil
+        statusObserver = nil
         player?.pause()
         player = nil
         videoView.playerLayer.player = nil
@@ -3565,7 +3587,17 @@ final class SlideshowViewController: UIViewController, UIGestureRecognizerDelega
                 DispatchQueue.main.async {
                     guard let self, self.index == index, (info?[PHImageCancelledKey] as? Bool) != true else { return }
                     guard let item else { self.skipFailed(); return }
-                    self.failures = 0
+                    // 파일이 깨져 재생할 수 없으면 여기서 멈추지 않고 다음으로
+                    self.statusObserver = item.observe(\.status) { [weak self] item, _ in
+                        let status = item.status
+                        guard status != .unknown else { return }
+                        DispatchQueue.main.async {
+                            guard let self, self.player?.currentItem === item else { return }
+                            if status == .readyToPlay { self.failures = 0; return }
+                            self.stopVideo()
+                            self.skipFailed()
+                        }
+                    }
                     let player = AVPlayer(playerItem: item)
                     player.isMuted = self.muted
                     self.player = player

@@ -2077,8 +2077,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     /// 지나간 칩이 붙는 자리 (화면 위에서)
     private var chipPinTop: CGFloat {
-        // 순정 iOS 27.3 캡처(아이폰 14 프로): 보관함은 아래 끝이 화면 위에서 170pt, 앨범은 위 끝이 123.4pt
-        if isRoot { return titleOverlay.frame.maxY - (traitCollection.userInterfaceIdiom == .phone ? 15 : 9) }
+        // 순정 iOS 27.3 캡처(아이폰 14 프로): 보관함은 아래 끝이 화면 위에서 170pt, 앨범은 위 끝이 123.4pt. 아이패드 11인치 보관함은 칩 가운데가 130pt
+        if isRoot { return titleOverlay.frame.maxY - (traitCollection.userInterfaceIdiom == .phone ? 15 : 16) }
         guard let bar = navigationController?.navigationBar else { return view.safeAreaInsets.top + 10 }
         return view.convert(bar.bounds, from: bar).midY + 37
     }
@@ -2145,7 +2145,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // 순정 iOS 27 (시뮬 캡처로 확인):
         //  · 해가 바뀌는 자리마다 칩을 두되, 앞 칩에서 80pt(31칸의 7줄쯤) 넘게 떨어져야 보임
         //    → 한두 장짜리 해가 이어지면 그 첫 해 하나만. 보관함 첫 해에는 칩이 없음
-        //  · 해가 줄 가운데서 바뀌면 칩은 그다음 줄 왼쪽에
+        //  · 해가 줄 가운데서 바뀌어도 칩은 그 줄 왼쪽에
         //  · 화면 위로 지나간 마지막 칩은 제목 밑에 붙어 있다가, 다음 칩이 오면 흐려져 사라짐
         let width = collectionView.bounds.width
         if shownChipsKey.version != list.orderVersion || shownChipsKey.columns != columns || shownChipsKey.width != width {
@@ -2168,8 +2168,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             for start in starts where start.flat > 0 || !isRoot {
                 guard let path = indexPath(forFlat: start.flat) else { continue }
                 let column = gridLayout.column(of: path, columns: columns)
-                // 앨범은 그 달 첫 사진이 있는 줄에 바로 (순정 iOS 27.3 캡처)
-                let rowFlat = column == 0 ? start.flat : isRoot ? min(list.count - 1, start.flat + columns - column) : max(0, start.flat - column)
+                // 그 달·해의 첫 사진이 있는 줄에 바로 (순정 iOS 27.3 캡처: 앨범·보관함, 아이폰 15칸·아이패드 27·61칸)
+                let rowFlat = max(0, start.flat - column)
                 guard let rowPath = indexPath(forFlat: rowFlat),
                       let frame = zoomed.map({ gridLayout.itemFrame(rowPath, columns: $0.columns, scale: $0.scale) })
                         ?? gridLayout.layoutAttributesForItem(at: rowPath)?.frame else { continue }
@@ -3339,16 +3339,16 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         guard levels.contains(value), value != columns else { return }
         finishPinchNow()
         columns = value
-        // 보던 자리에 머묾: 최신 끝이면 끝에, 아니면 화면 맨 위 사진이 그대로
+        // 보던 자리에 머묾: 최신 끝이면 끝에, 아니면 화면 한가운데 사진이 그대로 (순정)
         let wasAtLatest = isRoot && isAtLatest
-        let top = topVisibleItem()
+        let anchor = zoomAnchor()
         gridLayout.columns = value
         if isRoot { saveRootColumns(value) } else { savedAlbumColumns = value }
         updateThumbSize()
         reloadKeepingSelection()
         collectionView.layoutIfNeeded()
         alignShortContent()
-        if wasAtLatest { scrollToLatest() } else { scroll(toTop: top) }
+        if wasAtLatest { scrollToLatest() } else { scroll(to: anchor) }
         updateYearChip()
     }
 
@@ -3368,11 +3368,31 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             .min { ($0.1, $0.0) < ($1.1, $1.0) }?.0
     }
 
-    private func scroll(toTop path: IndexPath?) {
-        guard let path, let frame = gridLayout.layoutAttributesForItem(at: path)?.frame else { return }
+    /// 칸 수를 바꿔도 그대로 둘 자리: 사진, 그 사진 안의 세로 비율, 화면에서의 높이.
+    /// 순정: 화면 한가운데가 닿은 곳. 마지막 사진이 보이면 그 아래끝. (앨범 맨 위에서는 맨 위 그대로 = nil)
+    private func zoomAnchor() -> (path: IndexPath, part: CGFloat, y: CGFloat)? {
+        let bounds = collectionView.bounds
+        if !isRoot, bounds.minY <= -collectionView.adjustedContentInset.top + 1 { return nil }
+        if isRoot, let last = indexPath(forFlat: list.count - 1), let frame = gridLayout.layoutAttributesForItem(at: last)?.frame,
+           frame.intersects(bounds) {
+            return (last, 1, frame.maxY - bounds.minY)
+        }
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        guard let path = gridLayout.itemIndexPath(at: center) ?? nearestItem(to: center),
+              let frame = gridLayout.layoutAttributesForItem(at: path)?.frame, frame.height > 0 else { return nil }
+        return (path, min(1, max(0, (center.y - frame.minY) / frame.height)), center.y - bounds.minY)
+    }
+
+    private func scroll(to anchor: (path: IndexPath, part: CGFloat, y: CGFloat)?) {
         let inset = collectionView.adjustedContentInset
-        let maxOffset = max(-inset.top, collectionView.contentSize.height + inset.bottom - collectionView.bounds.height)
-        collectionView.contentOffset.y = min(max(-inset.top, frame.minY - inset.top), maxOffset)
+        var y = -inset.top
+        if let anchor {
+            guard let frame = gridLayout.layoutAttributesForItem(at: anchor.path)?.frame else { return }
+            let maxOffset = max(-inset.top, collectionView.contentSize.height + inset.bottom - collectionView.bounds.height)
+            y = min(max(-inset.top, frame.minY + frame.height * anchor.part - anchor.y), maxOffset)
+        }
+        // 목록이 짧아지면 UIKit 이 자리 보정 애니메이션을 걸어 둠. 그냥 넣으면 그것이 다시 덮어써서 맨 위로 감
+        collectionView.setContentOffset(CGPoint(x: collectionView.contentOffset.x, y: y), animated: false)
     }
 
     /// 사진이 제목 아래에 다 들어옴: 순정처럼 검은 제목, 그 밑에서부터 사진
@@ -4995,7 +5015,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             } else if let topItem, let frame = self.gridLayout.layoutAttributesForItem(at: topItem)?.frame {
                 let inset = self.collectionView.adjustedContentInset
                 let maxOffset = max(-inset.top, self.collectionView.contentSize.height + inset.bottom - self.collectionView.bounds.height)
-                self.collectionView.contentOffset.y = min(max(-inset.top, frame.minY - inset.top), maxOffset)
+                let y = min(max(-inset.top, frame.minY - inset.top), maxOffset)
+                self.collectionView.setContentOffset(CGPoint(x: self.collectionView.contentOffset.x, y: y), animated: false)
             }
         }, completion: { [weak self] _ in
             guard let self, wasAtLatest else { return }
@@ -6747,6 +6768,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         for cell in collectionView.visibleCells {
             (cell as? AssetCell)?.selecting = on
         }
+        // 탭 막대를 숨겨도 붙여 둔 [년 | 월 | 전체] 는 남아 선택 막대를 덮으므로 먼저 뺌
+        if on { syncAccessoryWithTabBar() }
         // 선택하는 동안은 아래 탭 막대 대신 선택 막대 (앨범 안에서도)
         if #available(iOS 18.0, *) {
             tabBarController?.setTabBarHidden(on, animated: true)
@@ -6763,6 +6786,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 guard let self, !self.selecting else { return }
                 self.toolbarItems = nil
+                // 탭 막대가 줄어든 채로 돌아왔으면 [년 | 월 | 전체] 도 다시
+                self.syncAccessoryWithTabBar()
             }
         }
         updateChrome()
@@ -6975,7 +7000,16 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             item.menu = makeLibraryMenu()
             return
         }
-        item.menu = UIMenu(children: libraryMenuItems())
+        // 단추의 메뉴를 통째로 바꾸면 열린 '보기 옵션'이 접혀서, 보이는 메뉴만 고침 (순정: 이어서 누를 수 있음)
+        let fresh = UIMenu(children: libraryMenuItems())
+        var updated = false
+        for control in navigationController?.navigationBar.menuControls ?? [] {
+            control.contextMenuInteraction?.updateVisibleMenu { shown in
+                updated = true
+                return fresh.submenu(shown.identifier) ?? fresh
+            }
+        }
+        if !updated { item.menu = fresh }
         guard filterItemTimer == nil else { return }
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
             guard let self else { return timer.invalidate() }
@@ -7060,19 +7094,21 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             ]))
         }
         // 순정 보기 옵션: 확대 · 축소 · 종횡비 격자 / 보기: 스크린샷
-        var viewItems: [UIMenuElement] = [
-            UIAction(title: "확대", image: UIImage(systemName: "plus.magnifyingglass"),
-                     attributes: levels.first == columns ? [.disabled, .keepsMenuPresented] : .keepsMenuPresented) { [weak self] _ in
-                self?.stepColumns(-1)
-            },
-            UIAction(title: "축소", image: UIImage(systemName: "minus.magnifyingglass"),
-                     attributes: levels.last == columns ? [.disabled, .keepsMenuPresented] : .keepsMenuPresented) { [weak self] _ in
-                self?.stepColumns(1)
-            },
-        ]
+        // 더 갈 수 없으면 흐려지지 않고 빠짐. 아이폰의 축소는 촘촘한 칸(15칸~) 앞까지만 (그 뒤는 오므려서), 아이패드는 끝까지
+        var viewItems: [UIMenuElement] = []
+        let level = levels.firstIndex(of: columns) ?? 0
+        if level > 0 {
+            viewItems.append(UIAction(title: "확대", image: UIImage(systemName: "plus.magnifyingglass"),
+                                      attributes: .keepsMenuPresented) { [weak self] _ in self?.stepColumns(-1) })
+        }
+        let pad = traitCollection.userInterfaceIdiom == .pad
+        if levels.indices.contains(level + 1), pad || !PhotoGridLayout.isCompact(levels[level + 1]) {
+            viewItems.append(UIAction(title: "축소", image: UIImage(systemName: "minus.magnifyingglass"),
+                                      attributes: .keepsMenuPresented) { [weak self] _ in self?.stepColumns(1) })
+        }
         // 순정: 체크가 아니라 이름이 바뀜. 촘촘한 칸에는 없음
         if !PhotoGridLayout.isCompact(columns) {
-            viewItems.append(UIAction(title: aspectGrid ? "정방형 사진 격자" : "종횡비 격자", image: UIImage(systemName: "aspectratio"),
+            viewItems.append(UIAction(title: aspectGrid ? "정방형 사진 격자" : "종횡비 격자", image: UIImage(systemName: aspectGrid ? "rectangle.arrowtriangle.2.outward" : "rectangle.arrowtriangle.2.inward"),
                                       attributes: .keepsMenuPresented) { [weak self] _ in
                 self?.aspectGrid.toggle()
                 if let self { self.gridLayout.airy = self.isWideAlbum && self.aspectGrid }
@@ -8740,5 +8776,26 @@ extension UITabBar {
         for delay in [0.05, 0.4] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.setNeedsLayout() }
         }
+    }
+}
+
+private extension UIView {
+    /// 메뉴를 띄울 수 있는 단추들 (안쪽까지)
+    var menuControls: [UIControl] {
+        subviews.flatMap { view -> [UIControl] in
+            let own = (view as? UIControl).flatMap { $0.contextMenuInteraction == nil ? nil : $0 }
+            return (own.map { [$0] } ?? []) + view.menuControls
+        }
+    }
+}
+
+private extension UIMenu {
+    /// 이름표가 같은 하위 메뉴
+    func submenu(_ id: UIMenu.Identifier) -> UIMenu? {
+        for case let menu as UIMenu in children {
+            if menu.identifier == id { return menu }
+            if let found = menu.submenu(id) { return found }
+        }
+        return nil
     }
 }

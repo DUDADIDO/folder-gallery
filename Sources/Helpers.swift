@@ -61,7 +61,9 @@ extension UIViewController {
         // 아이패드: 사이드바를 뺀 내용 자리 가운데, 아래 막대보다 위
         let isPad = traitCollection.userInterfaceIdiom == .pad
         let sideShift = isPad && view.window != nil ? (view.safeAreaInsets.left - view.safeAreaInsets.right) / 2 : 0
-        let label = PaddedLabel()
+        // 앞 안내가 아직 떠 있으면 지움 (겹쳐 보이지 않게)
+        host.subviews.filter { $0 is ToastLabel }.forEach { $0.removeFromSuperview() }
+        let label = ToastLabel()
         label.text = text
         label.font = .systemFont(ofSize: 14, weight: .medium)
         label.textColor = .white
@@ -86,16 +88,19 @@ extension UIViewController {
     }
 }
 
-final class PaddedLabel: UILabel {
+private final class ToastLabel: PaddedLabel {}
+
+class PaddedLabel: UILabel {
     private let insets = UIEdgeInsets(top: 9, left: 16, bottom: 9, right: 16)
 
     override func drawText(in rect: CGRect) {
         super.drawText(in: rect.inset(by: insets))
     }
 
-    override var intrinsicContentSize: CGSize {
-        let size = super.intrinsicContentSize
-        return CGSize(width: size.width + insets.left + insets.right, height: size.height + insets.top + insets.bottom)
+    /// 여러 줄일 때 여백을 뺀 폭으로 줄을 나눠야 마지막 줄이 잘리지 않음
+    override func textRect(forBounds bounds: CGRect, limitedToNumberOfLines numberOfLines: Int) -> CGRect {
+        let text = super.textRect(forBounds: bounds.inset(by: insets), limitedToNumberOfLines: numberOfLines)
+        return text.inset(by: UIEdgeInsets(top: -insets.top, left: -insets.left, bottom: -insets.bottom, right: -insets.right))
     }
 }
 

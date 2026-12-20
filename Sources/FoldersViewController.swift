@@ -1027,6 +1027,9 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
         return result
     }
 
+    private var menuShown = false
+    private var reloadAfterMenu: Bool?
+
     private func reload(force: Bool) {
         guard isViewLoaded else { return }
         let library = Library.shared
@@ -1052,6 +1055,11 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
             showMessage("이 앨범을 보려면 Face ID를 사용하거나 암호를 입력하십시오.", button: "앨범 보기") { [weak self] in
                 self?.authenticate()
             }
+            return
+        }
+        // 꾹 눌러 뜬 메뉴가 열려 있거나 닫히는 중이면 다 닫힌 뒤에. 중간에 다시 그리면 메뉴가 엉뚱한 카드로 돌아가 그 앨범이 잠깐 사라져 보임
+        if menuShown {
+            reloadAfterMenu = (reloadAfterMenu ?? false) || force
             return
         }
         collectionView.isHidden = false
@@ -1281,6 +1289,24 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
     }
 
     // MARK: - 꾹 눌렀을 때 메뉴
+
+    func collectionView(_ collectionView: UICollectionView, willDisplayContextMenu configuration: UIContextMenuConfiguration,
+                        animator: (any UIContextMenuInteractionAnimating)?) {
+        menuShown = true
+    }
+
+    func collectionView(_ collectionView: UICollectionView, willEndContextMenuInteraction configuration: UIContextMenuConfiguration,
+                        animator: (any UIContextMenuInteractionAnimating)?) {
+        let finish = { [weak self] in
+            guard let self else { return }
+            self.menuShown = false
+            if let force = self.reloadAfterMenu {
+                self.reloadAfterMenu = nil
+                self.reload(force: force)
+            }
+        }
+        if let animator { animator.addCompletion(finish) } else { finish() }
+    }
 
     func collectionView(_ collectionView: UICollectionView, contextMenuConfigurationForItemsAt indexPaths: [IndexPath],
                         point: CGPoint) -> UIContextMenuConfiguration? {
@@ -1636,9 +1662,15 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
         promptText(title: "새로운 앨범", placeholder: "앨범 이름", confirm: "저장") { [weak self] name in
             guard let self else { return }
             Library.shared.createAlbum(title: name, in: self.container) { ok in
-                if !ok { self.toastFailure("앨범을 만들지 못했어요") }
+                if !ok { self.toastFailure("앨범을 만들지 못했어요") } else { self.noteLimitedCreation() }
             }
         }
+    }
+
+    /// '일부 사진만' 허용이면 만든 앨범을 iOS 가 우리 앱에 안 보여 줌: 안 만들어진 것처럼 보이지 않게
+    private func noteLimitedCreation() {
+        guard Library.shared.status == .limited else { return }
+        toast("만들었어요. 여기에서 보려면 설정에서 '전체 접근'을 허용해 주세요")
     }
 
     private func createFolder() {
@@ -1646,7 +1678,7 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
         promptText(title: "새로운 폴더", placeholder: "폴더 이름", confirm: "저장") { [weak self] name in
             guard let self else { return }
             Library.shared.createFolder(title: name, in: self.container) { ok in
-                if !ok { self.toastFailure("폴더를 만들지 못했어요") }
+                if !ok { self.toastFailure("폴더를 만들지 못했어요") } else { self.noteLimitedCreation() }
             }
         }
     }
