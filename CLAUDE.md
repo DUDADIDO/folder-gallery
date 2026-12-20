@@ -7,7 +7,6 @@ An iOS photo gallery written in Swift/UIKit. The owner's goal: it must look and 
 Everything up to and including the data-layer restructure has been written **without ever running the app**: there was no Mac, so each change was only compile-checked on GitHub Actions and then judged from screen recordings of a phone. Treat every screen as unverified. The most recent and riskiest changes are listed under "Verify first".
 
 - `project.yml` — XcodeGen project. Deployment target iOS 17, Swift 5 language mode. Bundle id is in this file.
-- `.github/workflows/build.yml` — unsigned build on `macos-15` with the newest installed Xcode; uploads `Gallery-ipa`. Runs on every push to `main`.
 - `Sources/AssetList.swift` — list type used by every screen. Backed by a `PHFetchResult` (library, user albums, videos, favourites), an array (classified groups from the background pass), or saved identifiers resolved in chunks of 500 (classified groups at launch). `version` changes only when membership or order changes.
 - `Sources/Library.swift` — also holds `ThumbStore`: an on-disk cache (app Caches/thumbs, ~80 px JPEG per photo, newest first, built in the background, pruned when photos go away) so the 15/31-column library fills instantly on a cold open. snapshot of folders and lists. Quick snapshot at launch (album structure, covers, fetch-backed lists, saved group ids), then a full background pass that classifies and is the source of truth. `photoLibraryDidChange` patches fetch-backed lists and subtracts deleted/moved ids immediately, then schedules a full rebuild.
 - `Sources/Classifier.swift` — camera / saved / recording classification with an on-disk cache. Uses a private `importProperties` probe guarded by a marker file; do not loosen that guard.
@@ -38,7 +37,7 @@ Check the scheme and project names against what `xcodegen generate` actually pro
 - Do not sign in to any Apple account or change signing settings; the owner does account steps themselves. The Mac may be borrowed — leave nothing signed in and do not change its system settings.
 - Photos and locations never leave the device. Deletions always go through the iOS confirmation. In-app diagnostics show counts and statistics only (no file names, album names, or photo content).
 - This repository is public: never commit personal data, credentials, device identifiers, or real photos. Sample images for the Simulator must be generated or clearly free to use.
-- Commit and push only when the owner asks. A push to `main` starts a CI build.
+- Commit and push only when the owner asks. There is no CI: check the build on the Mac before pushing.
 - Say plainly what was verified by running and what was only compiled.
 
 ## Verify first (written blind, never run)
