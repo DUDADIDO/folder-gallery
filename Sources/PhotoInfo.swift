@@ -56,7 +56,41 @@ final class PlaceNames {
     static let shared = PlaceNames()
 
     private let geocoder = CLGeocoder()
-    private var names: [String: String] = [:]                    // "" = 이름을 못 찾음
+    /// "" = 이름을 못 찾음. 바꾸기는 메인 줄에서만, 검색이 뒤에서 읽으므로 잠그고 씀.
+    /// 한 번 알아본 이름은 기기 안에 저장해서 앱을 다시 켜도 장소 검색에 나오게 함 (다시 묻지도 않음)
+    private var names: [String: String] = PlaceNames.load()
+    private let lock = NSLock()
+    private var saveScheduled = false
+
+    private static let file = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("place-names.json")
+
+    private static func load() -> [String: String] {
+        (try? JSONDecoder().decode([String: String].self, from: Data(contentsOf: file))) ?? [:]
+    }
+
+    private func name(for key: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return names[key]
+    }
+
+    private func remember(_ name: String, for key: String) {
+        lock.lock()
+        names[key] = name
+        lock.unlock()
+        guard !saveScheduled else { return }
+        saveScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self else { return }
+            self.saveScheduled = false
+            self.lock.lock()
+            let copy = self.names
+            self.lock.unlock()
+            DispatchQueue.global(qos: .utility).async {
+                try? JSONEncoder().encode(copy).write(to: PlaceNames.file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            }
+        }
+    }
     private var waiting: [String: [(String?) -> Void]] = [:]
     private var queue: [(key: String, location: CLLocation)] = []
     private var busy = false
@@ -68,19 +102,19 @@ final class PlaceNames {
 
     /// 이미 알아본 곳인지 (이름이 없다는 결과도 포함)
     func isKnown(_ location: CLLocation) -> Bool {
-        names[cacheKey(location)] != nil
+        name(for: cacheKey(location)) != nil
     }
 
     /// 기억해 둔 이름 (없으면 nil)
     func cachedName(_ location: CLLocation) -> String? {
-        guard let name = names[cacheKey(location)], !name.isEmpty else { return nil }
+        guard let name = name(for: cacheKey(location)), !name.isEmpty else { return nil }
         return name
     }
 
     /// 이름을 알아봄. 기억해 둔 것이 있으면 바로 부름. 메인 줄에서만 씀
     func lookup(_ location: CLLocation, completion: @escaping (String?) -> Void) {
         let key = cacheKey(location)
-        if let name = names[key] {
+        if let name = name(for: key) {
             completion(name.isEmpty ? nil : name)
             return
         }
@@ -108,9 +142,9 @@ final class PlaceNames {
                 var name: String?
                 if let placemark = placemarks?.first {
                     name = PlaceNames.describe(placemark)
-                    self.names[item.key] = name ?? ""
+                    self.remember(name ?? "", for: item.key)
                 } else if error == nil {
-                    self.names[item.key] = ""
+                    self.remember("", for: item.key)
                 }
                 // 오류(네트워크·요청 제한)면 기억하지 않아서 다음에 다시 알아봄
                 let callbacks = self.waiting.removeValue(forKey: item.key) ?? []
@@ -156,6 +190,8 @@ struct PhotoDetails {
     var bias: Double?
     var aperture: Double?
     var shutter: Double?
+    /// 원본을 못 읽음 (iCloud 에서 못 받음). 기억해 두지 않고 다음에 다시 읽음
+    var unread = false
 }
 
 private final class DataBox {
@@ -217,7 +253,7 @@ enum DetailsLoader {
 
         let finish: (PhotoDetails) -> Void = { details in
             DispatchQueue.main.async {
-                cache[id] = details
+                if !details.unread { cache[id] = details }
                 let callbacks = waiting.removeValue(forKey: id) ?? []
                 for callback in callbacks {
                     callback(details)
@@ -282,6 +318,8 @@ enum DetailsLoader {
                     if details.fileSize == nil { details.fileSize = data.count }
                     if details.format == nil, let uti { details.format = formatName(uti) }
                     _ = parse(data, into: &details)
+                } else {
+                    details.unread = true
                 }
                 finish(details)
             }
@@ -337,38 +375,60 @@ enum DetailsLoader {
         return make + " " + model
     }
 
-    /// 메인 카메라 — 24 mm ƒ1.78
+    /// 메인 카메라 — 24 mm ƒ1.78.
+    /// 순정 iOS 27 규칙 (기종·렌즈 정보를 바꿔 가며 확인): 렌즈 모델이 없으면 정보 없음.
+    /// 아는 아이폰 렌즈는 종류 이름 + 그 렌즈 고유의 mm (48 mm 로 잘라 찍어도 24 mm, 울트라 와이드는 13 mm).
+    /// 모르는 렌즈는 렌즈 모델에서 기종을 떼고 첫 글자를 크게
     static func lensText(_ details: PhotoDetails) -> String? {
-        let lens = details.lensModel ?? ""
-        let lower = lens.lowercased()
-        var name: String?
-        if (details.make ?? "").lowercased() == "apple" && lower.contains("iphone") {
-            if lower.contains("front") {
-                name = "전면 카메라"
-            } else if let focal = details.focal35 {
-                name = focal <= 18 ? "울트라 와이드 카메라" : (focal <= 50 ? "메인 카메라" : "망원 카메라")
-            } else {
-                name = "후면 카메라"
-            }
-        } else if !lens.isEmpty {
-            name = lens
+        guard let lens = details.lensModel, !lens.isEmpty else { return nil }
+        let model = details.model ?? ""
+        let apple = (details.make ?? "").lowercased() == "apple"
+        let aperture = details.aperture.map { " ƒ" + String(format: "%g", $0) } ?? ""
+        if apple, let known = knownLens(model: model, lens: lens, focal: details.focal) {
+            return "\(known.name) — \(known.mm) mm" + aperture
         }
-        var specs: [String] = []
-        if let focal = details.focal35 ?? details.focal { specs.append("\(Int(focal.rounded())) mm") }
-        if let aperture = details.aperture { specs.append("ƒ" + String(format: "%g", aperture)) }
-        switch (name, specs.isEmpty) {
-        case (nil, true): return nil
-        case (nil, false): return specs.joined(separator: " ")
-        case (let name?, true): return name
-        case (let name?, false): return name + " — " + specs.joined(separator: " ")
+        if apple {
+            var name = lens
+            if name.hasPrefix(model) { name = String(name.dropFirst(model.count)) }
+            // 뒤의 "3.99mm f/1.8" 은 떼고 35mm 환산 값으로
+            if let cut = name.range(of: #"\s[0-9.]+\s?mm.*$"#, options: .regularExpression) { name.removeSubrange(cut) }
+            name = name.split(separator: " ").map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
+            let focal = (details.focal35 ?? details.focal).map { "\(Int($0.rounded())) mm" } ?? ""
+            let specs = (focal + aperture).trimmingCharacters(in: .whitespaces)
+            if name.isEmpty { return specs.isEmpty ? nil : specs }
+            return specs.isEmpty ? name : name + " — " + specs
         }
+        // 다른 회사 렌즈: 적힌 그대로, 조리개 표시만 ƒ 로
+        return lens.replacingOccurrences(of: "f/", with: "ƒ")
+    }
+
+    /// 아이폰 렌즈 표: 실제 초점 거리 → 종류와 35mm 환산 값
+    private static func knownLens(model: String, lens: String, focal: Double?) -> (name: String, mm: Int)? {
+        guard model.hasPrefix("iPhone "), let focal else { return nil }
+        func near(_ value: Double) -> Bool { abs(focal - value) < 0.02 }
+        if lens.lowercased().contains("front") {
+            return near(2.69) || near(2.71) ? ("전면 카메라", 23) : nil
+        }
+        // "iPhone 14 Pro" → 14. 8·X·SE 처럼 세대를 모르면 0
+        let number = Int(model.dropFirst("iPhone ".count).prefix { $0.isNumber }) ?? 0
+        if model.hasPrefix("iPhone SE") { return nil }
+        if [1.54, 1.55, 1.57, 2.22].contains(where: near) { return ("울트라 와이드 카메라", 13) }
+        for (value, mm) in [(6.0, 52), (6.6, 57), (7.5, 65), (9.0, 77), (15.66, 120)] where near(value) { return ("망원 카메라", mm) }
+        for (value, mm) in [(3.99, 28), (4.0, 28), (4.2, 26), (4.25, 26), (5.1, 26), (5.7, 26), (5.96, 26), (6.765, 24), (6.86, 24)]
+        where near(value) {
+            return (number >= 14 ? "메인 카메라" : "와이드 카메라", mm)
+        }
+        return nil
     }
 
     /// ISO · 초점 거리(35mm 환산) · ev · ƒ · 셔터. 하나도 없으면 nil
     static func exifValues(_ details: PhotoDetails) -> [String]? {
         var values: [String?] = []
         values.append(details.iso.map { "ISO \($0)" })
-        values.append((details.focal35 ?? details.focal).map { "\(Int($0.rounded())) mm" })
+        // 35mm 환산 값이 없으면 실제 초점 거리를 소수 둘째 자리까지 (순정: 6.76 mm)
+        values.append(details.focal35.map { "\(Int($0.rounded())) mm" } ?? details.focal.map { value in
+            String(format: "%g", (value * 100).rounded(.down) / 100) + " mm"
+        })
         values.append(details.bias.map { value in
             (value == value.rounded() ? String(Int(value)) : String(format: "%.1f", value)) + " ev"
         })
@@ -405,6 +465,13 @@ private final class TapRow: UIControl {
     init(content: UIView, vertical: CGFloat, action: @escaping () -> Void) {
         self.action = action
         super.init(frame: .zero)
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+        func text(_ view: UIView) -> [String] {
+            if let label = view as? UILabel { return [label.text ?? ""] }
+            return view.subviews.flatMap(text)
+        }
+        accessibilityLabel = text(content).filter { !$0.isEmpty }.joined(separator: ", ")
         content.isUserInteractionEnabled = false
         content.translatesAutoresizingMaskIntoConstraints = false
         addSubview(content)
@@ -498,7 +565,8 @@ final class InfoPanelView: UIView {
     private var mapLoading = false
     private var snapshotter: MKMapSnapshotter?
     private var pinImage: UIImage?
-    private var albumNames: [String]?
+    /// 들어 있는 앨범 (ID, 이름, 표지). nil 이면 아직 찾는 중
+    private var albums: [(id: String, title: String, cover: PHAsset?)]?
     /// 내용이 바뀌어 높이가 달라졌을 때
     var onContentChange: (() -> Void)?
     /// 카드 안의 버튼·줄을 눌렀을 때
@@ -532,6 +600,9 @@ final class InfoPanelView: UIView {
         }
         rebuild()
         load()
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (panel: InfoPanelView, _: UITraitCollection) in
+            panel.rebuild()
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -553,6 +624,7 @@ final class InfoPanelView: UIView {
             placeName = fresh.location.flatMap { PlaceNames.shared.cachedName($0) }
         }
         rebuild()
+        loadAlbumNames()
         if moved {
             loadPlace()
             setNeedsLayout()
@@ -615,9 +687,14 @@ final class InfoPanelView: UIView {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.asset.localIdentifier == asset.localIdentifier else { return }
                 // 앨범 목록에 있는 것만 (이름순 — 예전과 같은 차례)
-                let nodes = Library.shared.snapshot.nodes
-                self.albumNames = ids.compactMap { nodes[$0]?.title }
-                    .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                let snapshot = Library.shared.snapshot
+                let hidden = snapshot.hiddenIDs
+                let found = ids.filter { !hidden.contains($0) }
+                    .compactMap { id in snapshot.nodes[id].map { (id: id, title: $0.title, cover: snapshot.cover(id)) } }
+                    .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+                // 그대로면 다시 그리지 않음
+                if let old = self.albums, old.map(\.id) == found.map(\.id), old.map(\.title) == found.map(\.title) { return }
+                self.albums = found
                 self.rebuild()
             }
         }
@@ -649,10 +726,17 @@ final class InfoPanelView: UIView {
 
     // MARK: 카드 만들기
 
+    /// 기기 글자 크기를 따르는 글꼴 (순정처럼)
+    private static func font(_ size: CGFloat, _ weight: UIFont.Weight = .regular) -> UIFont {
+        UIFontMetrics(forTextStyle: size >= 17 ? .body : (size >= 15 ? .subheadline : .footnote))
+            .scaledFont(for: .systemFont(ofSize: size, weight: weight))
+    }
+
     private func label(_ text: String, size: CGFloat = 17, weight: UIFont.Weight = .regular, color: UIColor = .label) -> UILabel {
         let label = UILabel()
         label.text = text
-        label.font = .systemFont(ofSize: size, weight: weight)
+        label.font = InfoPanelView.font(size, weight)
+        label.adjustsFontForContentSizeCategory = true
         label.textColor = color
         label.numberOfLines = 0
         return label
@@ -712,7 +796,8 @@ final class InfoPanelView: UIView {
     private func adjustButton(_ action: @escaping () -> Void) -> UIButton {
         let button = UIButton(type: .system)
         button.setTitle("조정", for: .normal)
-        button.titleLabel?.font = .systemFont(ofSize: 17)
+        button.titleLabel?.font = InfoPanelView.font(17)
+        button.titleLabel?.adjustsFontForContentSizeCategory = true
         button.tintColor = .systemBlue
         button.contentHorizontalAlignment = .trailing
         button.addAction(UIAction { _ in action() }, for: .touchUpInside)
@@ -729,8 +814,12 @@ final class InfoPanelView: UIView {
         box.layer.cornerCurve = .continuous
         let label = UILabel()
         label.text = text
-        label.font = .systemFont(ofSize: 13, weight: .semibold)
+        label.font = InfoPanelView.font(13, .semibold)
+        label.adjustsFontForContentSizeCategory = true
         label.textColor = .secondaryLabel
+        // 상자는 제 크기가 없어서 글자에 걸어야 안 늘어남
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
         label.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(label)
         NSLayoutConstraint.activate([
@@ -805,6 +894,9 @@ final class InfoPanelView: UIView {
         container.clipsToBounds = true
         container.heightAnchor.constraint(equalToConstant: InfoPanelView.mapHeight).isActive = true
         container.addAction(UIAction { [weak self] _ in self?.onAction?(.openPlace) }, for: .touchUpInside)
+        container.isAccessibilityElement = true
+        container.accessibilityTraits = .button
+        container.accessibilityLabel = "지도에서 보기"
         guard let mapImage else { return container }
         let imageView = UIImageView(image: mapImage)
         imageView.contentMode = .scaleAspectFill
@@ -828,6 +920,33 @@ final class InfoPanelView: UIView {
             pin.bottomAnchor.constraint(equalTo: container.topAnchor, constant: mapPoint.y),
         ])
         return container
+    }
+
+    /// 작은 표지 + 앨범 이름 + 꺾쇠 (순정)
+    private func albumRow(_ title: String, cover: PHAsset?) -> UIView {
+        let image = UIImageView()
+        image.contentMode = .scaleAspectFill
+        image.clipsToBounds = true
+        image.backgroundColor = .tertiarySystemFill
+        image.layer.cornerRadius = 6
+        image.layer.cornerCurve = .continuous
+        image.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        image.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        if let cover {
+            Thumbs.manager.requestImage(for: cover, targetSize: CGSize(width: 120, height: 120), contentMode: .aspectFill,
+                                        options: Thumbs.options) { [weak image] got, _ in if let got { image?.image = got } }
+        }
+        let name = label(title)
+        name.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let chevron = UIImageView(image: UIImage(systemName: "chevron.right"))
+        chevron.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        chevron.tintColor = .tertiaryLabel
+        chevron.setContentHuggingPriority(.required, for: .horizontal)
+        chevron.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let row = UIStackView(arrangedSubviews: [image, name, chevron])
+        row.alignment = .center
+        row.spacing = 12
+        return row
     }
 
     private func rebuild() {
@@ -881,9 +1000,9 @@ final class InfoPanelView: UIView {
             if isScreenshot {
                 cameraText = "스크린샷"
             } else if isVideo {
-                cameraText = entry?.cat == .recording ? "화면 녹화" : "동영상"
+                cameraText = entry?.cat == .recording ? "화면 녹화" : "비디오"
             } else {
-                cameraText = details == nil ? "정보를 불러오는 중…" : "카메라 정보 없음"
+                cameraText = details == nil ? "정보를 불러오는 중…" : (details?.unread == true ? "정보를 불러오지 못했어요" : "카메라 정보 없음")
             }
         }
         var format = details?.format ?? ""
@@ -962,10 +1081,10 @@ final class InfoPanelView: UIView {
         // 3) 어디서 저장됐는지: "[앱 이름(굵게)]에서 저장됨 ›" (앱 아이콘은 공개 API 로 못 얻어서 뺌)
         if let app = entry?.app {
             let text = NSMutableAttributedString(string: app, attributes: [
-                .font: UIFont.systemFont(ofSize: 17, weight: .semibold), .foregroundColor: UIColor.label,
+                .font: InfoPanelView.font(17, .semibold), .foregroundColor: UIColor.label,
             ])
             text.append(NSAttributedString(string: "에서 저장됨", attributes: [
-                .font: UIFont.systemFont(ofSize: 17), .foregroundColor: UIColor.secondaryLabel,
+                .font: InfoPanelView.font(17), .foregroundColor: UIColor.secondaryLabel,
             ]))
             let sourceLabel = UILabel()
             sourceLabel.attributedText = text
@@ -1002,14 +1121,17 @@ final class InfoPanelView: UIView {
         }
 
         // 5) 들어 있는 앨범 (이 앱에서 더한 것. 맨 끝). 찾는 것은 load() 가 뒤에서
-        let albums = (InfoPanelView.extraAlbumNames?(asset) ?? []) + (albumNames ?? [])
-        let albumText: String
-        if albumNames == nil {
-            albumText = "앨범 확인 중"
+        let extra = InfoPanelView.extraAlbumNames?(asset) ?? []
+        if let albums, !(albums.isEmpty && extra.isEmpty) {
+            var rows: [UIView] = extra.map { padded(label($0), vertical: 15) }
+            rows += albums.map { album in
+                TapRow(content: albumRow(album.title, cover: album.cover), vertical: 10) { [weak self] in self?.onAction?(.openSource(album.id)) }
+            }
+            stack.addArrangedSubview(card(rows))
         } else {
-            albumText = albums.isEmpty ? (asset.isHidden ? "가려진 항목" : "앨범 없음 (미분류)") : "앨범  " + albums.joined(separator: ", ")
+            let text = albums == nil ? "앨범 확인 중" : (asset.isHidden ? "가려진 항목" : "앨범 없음 (미분류)")
+            stack.addArrangedSubview(singleRowCard(label(text, color: .secondaryLabel), action: nil))
         }
-        stack.addArrangedSubview(singleRowCard(label(albumText, color: albums.isEmpty ? .secondaryLabel : .label), action: nil))
 
         onContentChange?()
     }
@@ -1021,6 +1143,11 @@ final class InfoPanelView: UIView {
 final class DateAdjustViewController: UIViewController {
     private let original: Date
     private let picker = UIDatePicker()
+    /// 달력에서 고르면 초가 버려지므로 원래 초를 다시 붙임 (여러 장을 옮길 때 간격이 어긋나지 않게)
+    private var picked: Date {
+        func minute(_ date: Date) -> TimeInterval { (date.timeIntervalSinceReferenceDate / 60).rounded(.down) * 60 }
+        return Date(timeIntervalSinceReferenceDate: minute(picker.date) + original.timeIntervalSinceReferenceDate - minute(original))
+    }
     var onSave: ((Date) -> Void)?
 
     init(date: Date) {
@@ -1105,7 +1232,7 @@ final class DateAdjustViewController: UIViewController {
         picker.date = original
         picker.addAction(UIAction { [weak self] _ in
             guard let self else { return }
-            self.adjustedValue.text = Self.stamp.string(from: self.picker.date)
+            self.adjustedValue.text = Self.stamp.string(from: self.picked)
         }, for: .valueChanged)
         let zoneValue = UILabel()
         zoneValue.text = Self.zoneName(TimeZone.current)
@@ -1146,7 +1273,7 @@ final class DateAdjustViewController: UIViewController {
     }
 
     @objc private func saveTapped() {
-        let date = picker.date
+        let date = picked
         let onSave = self.onSave
         dismiss(animated: true) {
             onSave?(date)
@@ -1244,6 +1371,10 @@ final class LocationSearchViewController: UITableViewController, UISearchBarDele
     func completer(_ completer: MKLocalSearchCompleter, didFailWithError error: Error) {
         results = []
         tableView.reloadData()
+        // 글자를 이어 치며 앞 검색이 취소된 것은 빼고
+        if (error as? MKError)?.code != .loadingThrottled, searchBar.text?.isEmpty == false, !completer.isSearching {
+            toast("장소를 검색하지 못했어요. 인터넷 연결을 확인해 주세요")
+        }
     }
 
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
@@ -1271,7 +1402,10 @@ final class LocationSearchViewController: UITableViewController, UISearchBarDele
         MKLocalSearch(request: request).start { [weak self] response, _ in
             guard let self else { return }
             self.searching = false
-            guard let coordinate = response?.mapItems.first?.placemark.coordinate else { return }
+            guard let coordinate = response?.mapItems.first?.placemark.coordinate else {
+                self.toast("위치를 찾지 못했어요. 인터넷 연결을 확인하고 다시 골라 주세요")
+                return
+            }
             let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
             let onPick = self.onPick
             self.searchBar.resignFirstResponder()

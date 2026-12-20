@@ -1,6 +1,7 @@
 import Foundation
 import ImageIO
 import Photos
+import UIKit
 import UniformTypeIdentifiers
 
 /// 사진 한 장이 어디서 왔는지. 스크린샷은 iOS 가 직접 알려 줘서 여기 안 들어감.
@@ -33,11 +34,40 @@ enum ImportProbe {
     /// 분류 묶음이 이만큼 연달아 끝나지 못하면(앱이 죽었으면) 끔. 한 번은 그냥 앱을 끈 것일 수 있음
     private static let maxStrikes = 2
     private static var marked = false
+    private static var paused = false
+    private static let lock = NSLock()
     private(set) static var hits = 0
+
+    /// 앱이 뒤로 가면 표시를 잠깐 지움: 뒤에 있는 동안 iOS 가 앱을 내리는 것은 흔한 일이라 죽은 것으로 세지 않음
+    static func pause() {
+        lock.lock(); defer { lock.unlock() }
+        paused = true
+        if marked { try? FileManager.default.removeItem(at: running) }
+    }
+
+    static func resume() {
+        lock.lock(); defer { lock.unlock() }
+        guard paused else { return }
+        paused = false
+        if marked { FileManager.default.createFile(atPath: running.path, contents: nil) }
+    }
+
+    private static func mark() {
+        lock.lock(); defer { lock.unlock() }
+        guard !marked else { return }
+        marked = true
+        if !paused { FileManager.default.createFile(atPath: running.path, contents: nil) }
+    }
 
     private(set) static var usable: Bool = {
         let fm = FileManager.default
         let defaults = UserDefaults.standard
+        // 예전에는 뒤에서 내려간 것까지 죽은 것으로 세어 저절로 꺼졌음 → 한 번만 다시 켬
+        if !defaults.bool(forKey: "probeStrikesV2") {
+            defaults.set(true, forKey: "probeStrikesV2")
+            defaults.set(0, forKey: strikesKey)
+            try? fm.removeItem(at: running)
+        }
         if fm.fileExists(atPath: running.path) {
             defaults.set(defaults.integer(forKey: strikesKey) + 1, forKey: strikesKey)
             try? fm.removeItem(at: running)
@@ -52,6 +82,7 @@ enum ImportProbe {
 
     /// 분류 묶음이 무사히 끝났을 때
     static func endBatch() {
+        lock.lock(); defer { lock.unlock() }
         if marked {
             marked = false
             try? FileManager.default.removeItem(at: running)
@@ -70,10 +101,7 @@ enum ImportProbe {
     /// 분류 줄(직렬)에서만 부름
     static func read(_ asset: PHAsset) -> (by: Int?, bundle: String?, name: String?)? {
         guard usable else { return nil }
-        if !marked {
-            marked = true
-            FileManager.default.createFile(atPath: running.path, contents: nil)
-        }
+        mark()
 
         let sel = NSSelectorFromString("importProperties")
         guard asset.responds(to: sel),
@@ -120,6 +148,9 @@ final class Classifier {
         url = dir.appendingPathComponent("classify-v2.json")   // v2: 앱이 저장한 사진(출처 3)·HEIC 판정 고침
         // 저장해 둔 분류는 처음 쓸 때 읽음 (보통 work 줄의 전체 목록 만들기. 켤 때 메인 줄을 막지 않게)
         _ = ImportProbe.usable
+        let center = NotificationCenter.default
+        center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in ImportProbe.pause() }
+        center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in ImportProbe.resume() }
     }
 
     /// 저장해 둔 분류를 아직 안 읽었으면 읽음. lock 을 잡은 채로만 부름
@@ -130,9 +161,20 @@ final class Classifier {
         if let data = try? Data(contentsOf: url),
            let saved = try? JSONDecoder().decode([String: Entry].self, from: data) {
             // 읽기 전에 들어온 것이 있으면 그쪽이 새것
-            cache = saved.merging(cache) { _, new in new }
+            var kept = saved
+            // 화면 녹화·복제한 사진을 잘못 나눴던 것만 한 번 다시 분류 (앱 이름이 남은 것은 맞으므로 그대로)
+            if !UserDefaults.standard.bool(forKey: "classifyFixV3") {
+                UserDefaults.standard.set(true, forKey: "classifyFixV3")
+                let mine = Classifier.ownName
+                kept = saved.filter { $0.value.cat != .saved || ($0.value.app != nil && $0.value.app != mine) }
+            }
+            cache = kept.merging(cache) { _, new in new }
         }
     }
+
+    /// 이 앱의 이름 (복제한 사진의 출처로 남음)
+    static let ownName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+        ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? ""
 
     func snapshotCache() -> [String: Entry] {
         lock.lock(); defer { lock.unlock() }
@@ -222,7 +264,8 @@ final class Classifier {
         let name = primary?.originalFilename ?? ""
         let uti = primary?.uniformTypeIdentifier ?? ""
 
-        if isVideo && name.hasPrefix("RPReplay") {
+        // 파일 이름: 예전 iOS 는 RPReplay…, 요즘은 ScreenRecording_…
+        if isVideo && (name.hasPrefix("RPReplay") || name.hasPrefix("ScreenRecording")) {
             note("rule:recording")
             return Entry(cat: .recording, app: nil)
         }
@@ -240,7 +283,10 @@ final class Classifier {
                 if let apple = appleSources[bundle] {
                     return Entry(cat: .saved, app: apple)
                 }
-                if !bundle.hasPrefix("com.apple.") {
+                if bundle == Bundle.main.bundleIdentifier {
+                    // 이 앱에서 복제한 것: 저장한 앱이 아니라 사진 자체로 가림 (아래 규칙)
+                    note("import:self")
+                } else if !bundle.hasPrefix("com.apple.") {
                     let display = (info.name?.isEmpty == false) ? info.name! : bundle
                     return Entry(cat: .saved, app: display)
                 }
@@ -249,7 +295,7 @@ final class Classifier {
                 return Entry(cat: .camera, app: nil)
             }
             // 3: 다른 앱이 사진 보관함에 직접 저장한 것 (앱 이름이 안 남을 때가 있음). 카메라가 아님
-            if info.by == 3 {
+            if info.by == 3, bundle != Bundle.main.bundleIdentifier {
                 note("import:by=3 saved")
                 return Entry(cat: .saved, app: (info.name?.isEmpty == false) ? info.name : nil)
             }

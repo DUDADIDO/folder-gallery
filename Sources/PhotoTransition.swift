@@ -1,5 +1,13 @@
 import UIKit
 
+/// 사진 칸이 있어서 사진 전환이 시작하고 돌아올 수 있는 화면 (격자 · 검색 결과)
+protocol PhotoGridSource: UIViewController {
+    /// 그 사진 칸의 그림 판과 썸네일. near 는 보기 화면의 지금 차례, reveal 이면 먼저 그 칸이 보이게 스크롤
+    func transitionSource(forAssetID id: String, near hint: Int?, reveal: Bool) -> (view: UIView, image: UIImage?)?
+    /// 사진이 마저 날아가는 동안 사용자가 움직였는지 볼 스크롤
+    var transitionScrollView: UIScrollView? { get }
+}
+
 /// 격자 ↔ 사진 보기 화면 사이의 우리 전환 (순정 사진 앱처럼).
 /// 움직이는 건 사진 하나뿐: 격자의 정사각형 썸네일 자리에서 화면에 맞춘 자리로 커지며 잘린 정사각형이 사진 전체로 펴짐.
 /// 뒤의 격자는 제자리에 그대로 있고, 보기 화면의 흰 바탕·썸네일 줄·배지만 제자리에서 서서히 나타나고 사라짐.
@@ -15,14 +23,17 @@ enum PhotoTransition {
     // 화면에 보이는 건 순정 녹화 60fps 측정: 약 0.03초 뒤 시작해 0.13초 동안 일정한 속도
     static let openFadeDelay: TimeInterval = 0.03
     static let openFadeDuration: TimeInterval = 0.13
+    /// 이때부터 손가락을 받음 (전환이 끝날 때까지 iOS 가 화면 입력을 막음).
+    /// 순정은 사진이 커지는 도중에도 넘기기·확대가 되므로, 바탕이 다 바뀌면 전환은 끝내고 사진만 마저 날아가게 함
+    static let interactiveAfter: TimeInterval = 0.17
 
     /// 우리 전환을 쓰는 경우: 격자에서 보기 화면을 열 때와 보기 화면에서 격자로 닫을 때만
     static func handles(_ operation: UINavigationController.Operation, from: UIViewController, to: UIViewController) -> Bool {
         switch operation {
         case .push:
-            return from is GridViewController && to is ViewerViewController
+            return from is PhotoGridSource && to is ViewerViewController
         case .pop:
-            return from is ViewerViewController && to is GridViewController
+            return from is ViewerViewController && to is PhotoGridSource
         default:
             return false
         }
@@ -66,7 +77,7 @@ final class PhotoNavigationDelegate: NSObject, UINavigationControllerDelegate {
         guard let nav = viewer.navigationController, nav.delegate === self, nav.topViewController === viewer,
               nav.transitionCoordinator == nil,
               let index = nav.viewControllers.firstIndex(of: viewer), index > 0,
-              nav.viewControllers[index - 1] is GridViewController else { return nil }
+              nav.viewControllers[index - 1] is PhotoGridSource else { return nil }
         let animator = PhotoTransitionAnimator(operation: .pop, interactive: true)
         animator.touchInWindow = touch
         pendingInteractive = animator
@@ -88,7 +99,7 @@ final class PhotoTransitionAnimator: NSObject, UIViewControllerAnimatedTransitio
     var touchInWindow: CGPoint = .zero
 
     private var context: UIViewControllerContextTransitioning?
-    private weak var grid: GridViewController?
+    private weak var grid: PhotoGridSource?
     private weak var viewer: ViewerViewController?
 
     /// 날아가는 사진: 바깥 판이 자리(썸네일 ↔ 화면에 맞춘 자리)를, 안의 그림이 잘림(정사각형 채움 ↔ 전체)을 맡음
@@ -122,7 +133,7 @@ final class PhotoTransitionAnimator: NSObject, UIViewControllerAnimatedTransitio
     private var opening: Bool { operation == .push }
 
     func transitionDuration(using transitionContext: UIViewControllerContextTransitioning?) -> TimeInterval {
-        PhotoTransition.duration
+        isInteractive ? PhotoTransition.duration : PhotoTransition.interactiveAfter
     }
 
     func interruptibleAnimator(using transitionContext: UIViewControllerContextTransitioning) -> UIViewImplicitlyAnimating {
@@ -161,12 +172,9 @@ final class PhotoTransitionAnimator: NSObject, UIViewControllerAnimatedTransitio
         }
         // 순정처럼 짧게 (움직임이 보이는 건 0.2초 남짓), 튀지 않게 감쇠 1
         // 순정: 사진은 스프링 0.3초(감쇠 1), 바탕·막대는 0.2초 linear
-        let group = DispatchGroup()
-        group.enter()
         UIView.animate(withDuration: PhotoTransition.openFadeDuration, delay: 0, options: [.curveLinear], animations: {
             self.apply(progress: opening ? 1 : 0)
-        }, completion: { _ in group.leave() })
-        group.enter()
+        })
         UIView.animate(springDuration: PhotoTransition.duration, bounce: 0, initialSpringVelocity: 0, delay: 0, options: [], animations: {
             if opening {
                 self.placeFlight(self.fittedRect, cropped: false)
@@ -175,9 +183,15 @@ final class PhotoTransitionAnimator: NSObject, UIViewControllerAnimatedTransitio
             } else {
                 self.flight?.alpha = 0
             }
-        }, completion: { _ in group.leave() })
-        group.notify(queue: .main) {
-            self.finish(completed: !transitionContext.transitionWasCancelled)
+        }, completion: { _ in self.land() })
+        completeSoon(transitionContext)
+    }
+
+    /// 바탕이 다 바뀌면 전환을 끝내 손가락을 받음. 사진은 그 위에서 마저 날아감
+    private func completeSoon(_ transitionContext: UIViewControllerContextTransitioning) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + PhotoTransition.interactiveAfter) {
+            self.complete(!transitionContext.transitionWasCancelled)
+            self.watchTouches()
         }
     }
 
@@ -185,21 +199,30 @@ final class PhotoTransitionAnimator: NSObject, UIViewControllerAnimatedTransitio
     /// 사진은 앞쪽에 몰리지 않는 스프링으로 0.2초 남짓에 걸쳐 커지고,
     /// 뒤의 격자는 처음엔 그대로 보이다가 0.1초 뒤부터 사라짐 (바탕·막대가 함께 나타남)
     private func animateOpening(_ transitionContext: UIViewControllerContextTransitioning) {
-        let group = DispatchGroup()
-        group.enter()
         UIView.animate(springDuration: PhotoTransition.openFlightDuration, bounce: 0, initialSpringVelocity: 0,
                        delay: 0, options: [], animations: {
             self.placeFlight(self.fittedRect, cropped: false)
-        }, completion: { _ in group.leave() })
-        group.enter()
+        }, completion: { _ in self.land() })
         UIView.animate(withDuration: PhotoTransition.openFadeDuration, delay: PhotoTransition.openFadeDelay,
                        options: [.curveLinear], animations: {
             self.apply(progress: 1)
-        }, completion: { _ in group.leave() })
-        group.notify(queue: .main) {
-            self.finish(completed: !transitionContext.transitionWasCancelled)
+        })
+        completeSoon(transitionContext)
+    }
+
+    /// 마저 날아가는 동안 사용자가 넘기거나 확대·스크롤하면 바로 제자리에 앉힘
+    private func watchTouches() {
+        guard flight != nil else { return }
+        let scrolls = opening ? (viewer?.transitionScrollViews ?? []) : [grid?.transitionScrollView].compactMap { $0 }
+        touchWatch = scrolls.map { scroll in
+            scroll.observe(\.contentOffset) { [weak self] scroll, _ in
+                if scroll.isTracking || scroll.isDragging || scroll.isZooming { self?.land() }
+            }
         }
     }
+    private var touchWatch: [NSKeyValueObservation] = []
+    /// 전환은 끝났는데 사진이 아직 날아가는 중인 것 (바로 또 열거나 닫으면 먼저 앉힘)
+    private static weak var flying: PhotoTransitionAnimator?
 
     // MARK: - 끌어서 닫기 (손가락을 따라감)
 
@@ -313,8 +336,9 @@ final class PhotoTransitionAnimator: NSObject, UIViewControllerAnimatedTransitio
     /// 화면을 놓고 날아갈 사진을 만듦. 격자·보기 화면이 아니면 false
     private func setUp(_ context: UIViewControllerContextTransitioning) -> Bool {
         guard let fromVC = context.viewController(forKey: .from), let toVC = context.viewController(forKey: .to),
-              let grid = (opening ? fromVC : toVC) as? GridViewController,
+              let grid = (opening ? fromVC : toVC) as? PhotoGridSource,
               let viewer = (opening ? toVC : fromVC) as? ViewerViewController else { return false }
+        PhotoTransitionAnimator.flying?.land()
         self.grid = grid
         self.viewer = viewer
         let container = context.containerView
@@ -359,6 +383,7 @@ final class PhotoTransitionAnimator: NSObject, UIViewControllerAnimatedTransitio
             self.flight = flight
             flightImage = imageView
             sourceView?.isHidden = true
+            PhotoTransitionAnimator.flying = self
             viewer.setTransitionMediaHidden(true)
         }
         return true
@@ -385,14 +410,28 @@ final class PhotoTransitionAnimator: NSObject, UIViewControllerAnimatedTransitio
     }
 
     private func finish(completed: Bool) {
+        viewerStays = opening == completed
+        land()
+        complete(completed)
+    }
+
+    private var viewerStays: Bool?
+
+    /// 날던 사진을 치우고 진짜 사진·칸을 보임
+    private func land() {
+        touchWatch = []
+        guard flight != nil else { return }
         let flownImage = flightImage?.image
         flight?.removeFromSuperview()
         flight = nil
         flightImage = nil
         sourceView?.isHidden = false
+        viewer?.setTransitionMediaHidden(false, placeholder: (viewerStays ?? opening) ? flownImage : nil)
+    }
+
+    private func complete(_ completed: Bool) {
         let viewerShown = opening == completed
         if let viewer {
-            viewer.setTransitionMediaHidden(false, placeholder: viewerShown ? flownImage : nil)
             viewer.view.alpha = 1
             let shown: CGFloat = viewerShown ? 1 : 0
             viewer.setTransitionAppearance(backdrop: shown, chrome: shown)

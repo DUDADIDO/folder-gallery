@@ -7,6 +7,14 @@ typedef struct { NSUInteger dataSourceIdentifier; NSInteger section; NSInteger i
 @implementation StockSection
 @end
 
+/// 순정 배치 계산기에 넘기는 칸 정보. 중요도 -1 은 달 제목
+@interface StockLayoutItem : NSObject
+@property (nonatomic, assign) double weight;
+@property (nonatomic, assign) CGSize size;
+@end
+@implementation StockLayoutItem
+@end
+
 @implementation StockLibrary
 
 static id managerFor(NSInteger level) {
@@ -113,10 +121,81 @@ static id managerFor(NSInteger level) {
                 if ([a isKindOfClass:[PHAsset class]]) section.keyAssets = @[a];
             }
         }
+        @try { section.weight = [[section.collection valueForKey:@"promotionScore"] doubleValue]; } @catch (NSException *e) { section.weight = 0; }
         [out addObject:section];
     }
     return out;
 }
+
++ (NSArray<PHAsset *> *)yearKeyAssets {
+    // 해 묶음의 속성은 앱에서 못 읽지만, 사진 쪽에서 "어느 해의 대표"인지로는 찾을 수 있음
+    NSMutableArray *out = [NSMutableArray array];
+    @try {
+        PHFetchOptions *options = [PHFetchOptions new];
+        if (![options respondsToSelector:NSSelectorFromString(@"setInternalPredicate:")]) return out;
+        [options setValue:[NSPredicate predicateWithFormat:@"yearHighlightBeingKeyAssetPrivate != nil"] forKey:@"internalPredicate"];
+        for (PHAsset *asset in [PHAsset fetchAssetsWithOptions:options]) [out addObject:asset];
+    } @catch (NSException *e) { [out removeAllObjects]; }
+    return out;
+}
+
++ (NSArray<NSArray<NSValue *> *> *)monthCardRectsForWeights:(NSArray<NSArray<NSNumber *> *> *)weights size:(CGSize)size inset:(CGFloat)inset {
+    dlopen("/System/Library/PrivateFrameworks/PhotosUICore.framework/PhotosUICore", RTLD_NOW);
+    Class generatorClass = NSClassFromString(@"PXMonthsLayoutGenerator"), metricsClass = NSClassFromString(@"PXMonthsLayoutMetrics");
+    SEL update = NSSelectorFromString(@"updateContentSize:itemRects:itemKinds:zPositions:");
+    if (![generatorClass instancesRespondToSelector:update] || !metricsClass) return nil;
+    NSMutableArray<StockLayoutItem *> *items = [NSMutableArray array];
+    for (NSArray<NSNumber *> *month in weights) {
+        StockLayoutItem *header = [StockLayoutItem new];
+        header.weight = -1;
+        [items addObject:header];
+        for (NSNumber *w in month) {
+            StockLayoutItem *item = [StockLayoutItem new];
+            item.weight = MAX(0, w.doubleValue);
+            item.size = CGSizeMake(1, 1);
+            [items addObject:item];
+        }
+    }
+    NSInteger count = items.count;
+    if (count == 0) return nil;
+    CGRect *rects = calloc(count, sizeof(CGRect));
+    long *kinds = calloc(count, sizeof(long));
+    float *z = calloc(count, sizeof(float));
+    NSMutableArray *out = nil;
+    @try {
+        id metrics = [metricsClass new];
+        [metrics setValue:[NSValue valueWithCGSize:size] forKey:@"referenceSize"];
+        // 1 = 좁음·세로, 2 = 넓음·가로. 배치 방식 1 이라야 세로 iPhone 에서도 크고 작은 카드로 나뉨
+        [metrics setValue:MIN(size.width, size.height) >= 600 ? @2 : @1 forKey:@"sizeClass"];
+        [metrics setValue:size.width > size.height ? @2 : @1 forKey:@"orientation"];
+        [metrics setValue:@1 forKey:@"layoutStyle"];
+        [metrics setValue:@6 forKey:@"interitemSpacing"];
+        [metrics setValue:@1.5 forKey:@"defaultSectionAspectRatio"];
+        [metrics setValue:[NSValue valueWithUIEdgeInsets:UIEdgeInsetsMake(0, inset, 0, inset)] forKey:@"padding"];
+        [metrics setValue:@26 forKey:@"chapterHeaderHeight"];
+        id generator = ((id (*)(id, SEL, id))objc_msgSend)([generatorClass alloc], NSSelectorFromString(@"initWithMetrics:"), metrics);
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(generator, NSSelectorFromString(@"setItemCount:"), count);
+        id (^info)(NSInteger) = ^id(NSInteger i) { return i >= 0 && i < count ? items[i] : nil; };
+        ((void (*)(id, SEL, id))objc_msgSend)(generator, NSSelectorFromString(@"setItemLayoutInfoBlock:"), info);
+        CGSize content = CGSizeZero;
+        ((void (*)(id, SEL, CGSize *, CGRect *, long *, float *))objc_msgSend)(generator, update, &content, rects, kinds, z);
+        out = [NSMutableArray array];
+        NSInteger i = 0;
+        for (NSArray *month in weights) {
+            i++;
+            CGFloat top = CGFLOAT_MAX;
+            for (NSUInteger k = 0; k < month.count; k++) top = MIN(top, CGRectGetMinY(rects[i + k]));
+            NSMutableArray *cards = [NSMutableArray array];
+            for (NSUInteger k = 0; k < month.count; k++, i++) {
+                // 자리를 못 받은 칸이 있으면 통째로 안 씀
+                if (CGRectGetWidth(rects[i]) < 1 || CGRectGetHeight(rects[i]) < 1) { out = nil; break; }
+                [cards addObject:[NSValue valueWithCGRect:CGRectOffset(rects[i], 0, -top)]];
+            }
+            if (!out) break;
+            [out addObject:cards];
+        }
+    } @catch (NSException *e) { out = nil; }
+    free(rects); free(kinds); free(z);
+    return out;
+}
 @end
-
-

@@ -113,6 +113,9 @@ final class AssetList {
     private let isReversed: Bool
     /// 들어 있는 사진·순서가 같으면 같은 값 (같은 목록인지 사진을 하나하나 비교하지 않고 알 수 있게)
     let version: Int
+    /// 차례까지 같을 때만 같은 값. version 은 뒤집은 목록(최신순)도 같아서,
+    /// '몇 번째 칸은 어느 사진' 을 기억하는 곳이 version 을 쓰면 정렬을 바꾼 뒤 다른 사진 그림이 나옴
+    var orderVersion: Int { isReversed ? -2 - version : version }
 
     static let empty = AssetList(array: [], version: 0)
 

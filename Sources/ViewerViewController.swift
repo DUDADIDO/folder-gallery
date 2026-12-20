@@ -212,6 +212,18 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
 
         NotificationCenter.default.addObserver(self, selector: #selector(appWillResignActive),
                                                name: UIApplication.willResignActiveNotification, object: nil)
+
+        // 손쉬운 사용: 사진 한 장이 하나의 요소 (두 번 탭 = 단추 보이기/숨기기, 확대·축소 지원)
+        zoomScroll.isAccessibilityElement = true
+        zoomScroll.accessibilityTraits = [.image, .supportsZoom]
+        zoomScroll.accessibilityLabel = AssetCell.spoken(asset)
+        zoomScroll.onActivate = { [weak self] in self?.singleTapped() }
+        zoomScroll.onZoom = { [weak self] larger in
+            guard let self, self.infoProgress <= 0 else { return }
+            let scale = min(self.zoomScroll.maximumZoomScale, max(1, self.zoomScroll.zoomScale * (larger ? 2 : 0.5)))
+            self.zoomScroll.setZoomScale(scale, animated: true)
+            self.loadFullResolutionIfNeeded()
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -219,7 +231,12 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         let size = view.bounds.size
         if size != layoutSize {
             layoutSize = size
-            if zoomScroll.zoomScale != 1 { zoomScroll.zoomScale = 1 }
+            if zoomScroll.zoomScale != 1 {
+                zoomScroll.zoomScale = 1
+                updateLiveVisibility()
+                // 돌려서 원래 크기로 돌아온 것도 줄인 것과 같음 (확대하며 숨긴 단추가 다시 나오게)
+                DispatchQueue.main.async { [weak self] in self?.onZoomOut?() }
+            }
             panelHeight = nil
         }
         applyLayout()
@@ -383,6 +400,7 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
     func replaceAsset(_ fresh: PHAsset) {
         guard fresh.localIdentifier == asset.localIdentifier else { return }
         asset = fresh
+        if isViewLoaded { zoomScroll.accessibilityLabel = AssetCell.spoken(fresh) }
         infoPanel?.update(asset: fresh)
     }
 
@@ -402,6 +420,8 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         guard isViewLoaded else { return }
         mediaClip.isHidden = hidden
     }
+
+    var zoomScrollView: UIScrollView { zoomScroll }
 
     /// 지금 보이는 그림 (닫힐 때 날아가는 사진으로 씀)
     var displayedImage: UIImage? {
@@ -574,6 +594,15 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         }
     }
 
+    /// Live 화면은 화면 크기 그림이라 확대하면 흐림: 확대한 동안은 숨겨서 밑의 선명한 사진이 보이게
+    private func updateLiveVisibility() {
+        guard let live = livePhotoView else { return }
+        let hide = !liveEnabled || isZoomed
+        guard live.isHidden != hide else { return }
+        if hide { live.stopPlayback() }
+        live.isHidden = hide
+    }
+
     /// 순정처럼 사진이 나타날 때 짧게 한 번 움직임
     private func playHintIfNeeded() {
         guard isActive, liveEnabled, !hintPlayed, let live = livePhotoView, live.livePhoto != nil else { return }
@@ -585,7 +614,7 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
     func setLiveEnabled(_ on: Bool) {
         liveEnabled = on
         if on {
-            livePhotoView?.isHidden = false
+            updateLiveVisibility()
             loadLiveIfNeeded()
             if isActive, let live = livePhotoView, live.livePhoto != nil {
                 live.startPlayback(with: .hint)
@@ -669,6 +698,8 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
             loadVideoIfNeeded()
             return
         }
+        // 옆 영상은 미리 만들어져 있어서, 그사이 바뀐 소리 켬/끔을 여기서 맞춤
+        player.isMuted = AssetPageViewController.videoMuted
         configureAudioSession()
         if let item = player.currentItem {
             let total = item.duration.seconds
@@ -722,6 +753,7 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         guard scrollView === zoomScroll, infoProgress <= 0 else { return }
         centerZoomContent(resetOffset: false)
+        updateLiveVisibility()
         // 순정: 벌려서 커질 때만 버튼이 숨고 검은 바탕. 원래 크기에서 오므리면 바탕은 그대로, 모서리만 살짝 둥글게
         let scale = scrollView.zoomScale
         if scrollView.isZooming, !zoomInReported, scale > 1.001 {
@@ -809,6 +841,19 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
 /// 사진 확대 스크롤. 확대한 사진이 이미 옆 끝에 닿아 있을 때 같은 쪽으로 더 밀면 시작하지 않아서
 /// 바깥의 사진 넘기기가 받음 (순정: 옆 사진이 따라 나옴)
 final class ZoomScrollView: UIScrollView {
+    /// 손쉬운 사용의 두 번 탭·확대/축소
+    var onActivate: (() -> Void)?
+    var onZoom: ((Bool) -> Void)?
+
+    override func accessibilityActivate() -> Bool {
+        guard let onActivate else { return false }
+        onActivate()
+        return true
+    }
+
+    override func accessibilityZoomIn(at point: CGPoint) -> Bool { onZoom?(true); return onZoom != nil }
+    override func accessibilityZoomOut(at point: CGPoint) -> Bool { onZoom?(false); return onZoom != nil }
+
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if gestureRecognizer === panGestureRecognizer, panGestureRecognizer.numberOfTouches < 2 {
             let velocity = panGestureRecognizer.velocity(in: self)
@@ -1010,6 +1055,22 @@ final class ScrubberView: UIView, UICollectionViewDataSource, UICollectionViewDe
         edgeFade.endPoint = CGPoint(x: 1, y: 0.5)
         edgeFade.colors = [UIColor.clear.cgColor, UIColor.black.cgColor, UIColor.black.cgColor, UIColor.clear.cgColor]
         layer.mask = edgeFade
+        isAccessibilityElement = true
+        accessibilityLabel = "사진 선택기"
+        accessibilityTraits = .adjustable
+    }
+
+    override var accessibilityValue: String? {
+        get { storage.isEmpty ? nil : "\(storage.count)개 중 \(Int(focus.rounded()) + 1)번째" }
+        set {}
+    }
+    override func accessibilityIncrement() { stepByVoice(1) }
+    override func accessibilityDecrement() { stepByVoice(-1) }
+    private func stepByVoice(_ step: Int) {
+        let next = Int(focus.rounded()) + step
+        guard next >= 0, next < storage.count else { return }
+        setFocus(CGFloat(next), animated: false)
+        onPick?(next)
     }
 
     required init?(coder: NSCoder) {
@@ -1442,6 +1503,14 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         super.viewDidDisappear(animated)
         // 닫혔으면(끌어내려 닫기 취소가 아니면) 미리 풀어 둔 사진을 바로 놓아 줌
         if isMovingFromParent || navigationController == nil {
+            // 소리 켠 영상을 봤으면 멈췄던 다른 앱 음악이 이어지게
+            if AVAudioSession.sharedInstance().category == .playback {
+                DispatchQueue.global(qos: .utility).async {
+                    let session = AVAudioSession.sharedInstance()
+                    try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                    try? session.setCategory(.ambient)
+                }
+            }
             Thumbs.viewerManager.stopCachingImagesForAllAssets()
             prefetched = []
         }
@@ -1493,9 +1562,9 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         // 첫 배치 전에도 대강 맞게 (정확한 높이는 layoutBottomBar 가 맞춤)
         additionalSafeAreaInsets.bottom = 44
 
-        // 썸네일 줄은 아래 막대 바로 위. 안전 영역(아래 막대 포함)에 붙여서 처음부터 제자리에
+        // 썸네일 줄은 아래 막대 바로 위. 화면 바닥에서 재서 탭 막대가 숨고 보이는 동안(끌어 닫다 취소)에도 흔들리지 않게
         let guide = view.safeAreaLayoutGuide
-        let stripBottom = scrubber.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: stripGap)
+        let stripBottom = scrubber.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: stripOffset)
         scrubberBottom = stripBottom
         let stripLeading = scrubber.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: stripInset)
         let stripTrailing = scrubber.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -stripInset)
@@ -1535,6 +1604,19 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         observePaging()
         pageDidChange(animated: false)
         NotificationCenter.default.addObserver(self, selector: #selector(libraryChanged), name: Library.didChange, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(appBecameActive),
+                                               name: UIApplication.didBecomeActiveNotification, object: nil)
+    }
+
+    /// 앱이 뒤로 가면 소리가 꺼진 상태로 돌아가므로, 돌아왔을 때 영상과 소리 단추를 거기에 맞춤
+    @objc private func appBecameActive() {
+        videoPage?.applyMute()
+        refreshVideoControls()
+    }
+
+    override func accessibilityPerformEscape() -> Bool {
+        keyClose()
+        return true
     }
 
     /// 좌우로 넘기는 동안 썸네일 줄의 넓어진 칸이 손가락을 따라오게
@@ -1545,8 +1627,14 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         }
     }
 
+    /// 제목·하트를 마지막으로 맞춘 사진
+    private var titledID = ""
+
     private func pagingScrolled() {
-        guard isViewLoaded, !scrubber.isUserDriving, let focus = visibleFocus() else { return }
+        guard isViewLoaded else { return }
+        // 반 넘게 넘어가면 제목·하트도 그 사진 것으로 (단추가 적용되는 사진과 늘 같게)
+        if let id = shownPage?.asset.localIdentifier, id != titledID { updateTitle() }
+        guard !scrubber.isUserDriving, let focus = visibleFocus() else { return }
         scrubber.setFocus(focus, animated: false)
     }
 
@@ -1569,10 +1657,13 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
 
     /// 장소(또는 날짜)·시간 두 줄을 둥근 알약 안에
     private func setUpTitle() {
-        titleTopLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        // 알약 높이가 정해져 있어 조금만 커짐
+        titleTopLabel.font = UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .systemFont(ofSize: 15, weight: .semibold), maximumPointSize: 18)
+        titleTopLabel.adjustsFontForContentSizeCategory = true
         titleTopLabel.textAlignment = .center
         titleTopLabel.lineBreakMode = .byTruncatingTail
-        titleBottomLabel.font = .systemFont(ofSize: 11.2)
+        titleBottomLabel.font = UIFontMetrics(forTextStyle: .caption2).scaledFont(for: .systemFont(ofSize: 11.2), maximumPointSize: 13)
+        titleBottomLabel.adjustsFontForContentSizeCategory = true
         titleBottomLabel.textAlignment = .center
         let stack = UIStackView(arrangedSubviews: [titleTopLabel, titleBottomLabel])
         stack.axis = .vertical
@@ -1602,8 +1693,9 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
 
     private func watchVolumeButtons() {
         let session = AVAudioSession.sharedInstance()
-        // 음량 값을 읽으려면 세션이 켜져 있어야 함. 다른 앱 음악을 끊지 않게 섞는 방식으로
-        if session.category != .playback { try? session.setCategory(.ambient) }
+        // 음량 값을 읽으려면 세션이 켜져 있어야 함. 다른 앱 음악을 끊지 않게 늘 섞는 방식으로
+        // (소리 켠 영상을 재생할 때만 configureAudioSession 이 바꿈)
+        try? session.setCategory(.ambient)
         try? session.setActive(true, options: [])
         volumeObservation = session.observe(\.outputVolume, options: [.new]) { [weak self] _, _ in
             DispatchQueue.main.async {
@@ -1686,6 +1778,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         navigationController?.setBackSwipe(blocked: .all, by: self)
         // 하드웨어 키보드 단축키를 받음
         becomeFirstResponder()
+        recordViewed()
         // 막대가 어긋난 채로 남지 않게 (닫다가 취소한 뒤 등). 맞으면 건드리지 않음
         if let navigation = navigationController, navigation.topViewController === self, !navigation.isToolbarHidden {
             navigation.setToolbarHidden(true, animated: false)
@@ -1720,8 +1813,17 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             }
             if let coordinator = transitionCoordinator, coordinator.isInteractive, closesWithPhotoTransition(coordinator) {
                 // 끌어 닫기: 애니메이션으로 보이면 손가락 전환에 묶여 멈춘 채 남음(투명). 바로 보이게 하고 투명도는 전환이 손가락을 따라 바꿈
-                tabs.setTabBarHidden(false, animated: false)
+                // 전환을 시작하는 이 순간에 보이면 막대가 전환에 묶여 유리 바탕이 없고 안 눌리므로 바로 다음 차례에
                 tabs.tabBar.alpha = 0
+                DispatchQueue.main.async { [weak self, weak tabs] in
+                    guard let self, let tabs, tabs.isTabBarHidden, self.navigationController?.topViewController !== self else { return }
+                    // 보이면서 투명도가 1로 돌아가 깜빡이므로, 손가락을 따라가던 값을 그대로 둠
+                    let alpha = tabs.tabBar.alpha
+                    UIView.performWithoutAnimation {
+                        tabs.setTabBarHidden(false, animated: false)
+                        tabs.tabBar.alpha = alpha
+                    }
+                }
             } else {
                 tabs.setTabBarHidden(false, animated: animated)
             }
@@ -1794,10 +1896,16 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         return usesTopBar ? -1 : -19
     }
 
+    /// 화면 바닥에서 썸네일 줄 밑까지 (홈 막대 + 아래 막대 + 틈). 안전 영역을 쓰면 탭 막대 높이가 잠깐 섞임
+    private var stripOffset: CGFloat {
+        let systemBottom = view.window?.safeAreaInsets.bottom ?? max(0, view.safeAreaInsets.bottom - additionalSafeAreaInsets.bottom)
+        return stripGap - systemBottom - additionalSafeAreaInsets.bottom
+    }
+
     private func applyBarPlacement() {
         // 순정: 가로로 돌린 아이폰도 아이패드처럼 단추가 모두 위로 감
         usesTopBar = traitCollection.isWide || traitCollection.verticalSizeClass == .compact
-        scrubberBottom?.constant = stripGap
+        scrubberBottom?.constant = stripOffset
         titlePillWidth?.constant = usesTopBar ? 148 : 160
         if stripSides.count == 2 {
             stripSides[0].constant = stripInset
@@ -1822,6 +1930,10 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
     private func layoutBottomBar() {
         let bounds = view.bounds
         guard bounds.width > 0 else { return }
+        defer {
+            let offset = stripOffset
+            if let strip = scrubberBottom, abs(strip.constant - offset) > 0.01 { strip.constant = offset }
+        }
         if usesTopBar {
             if additionalSafeAreaInsets.bottom != 0 { additionalSafeAreaInsets.bottom = 0 }
             return
@@ -1846,9 +1958,29 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         return freshAssets[asset.localIdentifier] ?? asset
     }
 
+    /// 지금 화면에 보이는 사진. 차례(currentIndex)가 아니라 보이는 화면을 기준으로 해서,
+    /// 목록이 바뀌었거나 막 넘기는 중이어도 단추가 다른 사진에 적용되지 않음
     private var currentAsset: PHAsset? {
-        guard currentIndex >= 0, currentIndex < list.count else { return nil }
-        return asset(at: currentIndex)
+        guard let page = shownPage else {
+            guard currentIndex >= 0, currentIndex < list.count else { return nil }
+            return asset(at: currentIndex)
+        }
+        let id = page.asset.localIdentifier
+        if let fresh = freshAssets[id] { return fresh }
+        // 같은 목록 안이면 목록의 새 값 (즐겨찾기 등)
+        for at in [currentIndex, currentIndex + 1, currentIndex - 1]
+        where at >= 0 && at < list.count && list[at].localIdentifier == id { return list[at] }
+        return page.asset
+    }
+
+    /// 화면 가운데에 있는 사진 화면. 손을 뗀 뒤 미끄러지는 동안은 아직 currentPage 가 앞 사진이라 따로 찾음
+    private var shownPage: AssetPageViewController? {
+        guard isViewLoaded, let scroll = pagingScrollView, scroll.isDragging || scroll.isDecelerating else { return currentPage }
+        let pages = children.compactMap { $0 as? AssetPageViewController }.filter { $0.isViewLoaded && $0.view.window != nil }
+        func distance(_ page: AssetPageViewController) -> CGFloat {
+            abs(page.view.convert(page.view.bounds, to: view).midX - view.bounds.midX)
+        }
+        return pages.min { distance($0) < distance($1) } ?? currentPage
     }
 
     /// 사진 화면의 목록 안 차례 (지금 차례 둘레부터 찾음)
@@ -1907,6 +2039,11 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         currentPage?.displayedImage
     }
 
+    /// 열리는 사진이 마저 날아가는 동안 사용자가 건드렸는지 볼 스크롤 (넘기기 · 확대)
+    var transitionScrollViews: [UIScrollView] {
+        [pagingScrollView, currentPage?.zoomScrollView].compactMap { $0 }
+    }
+
     /// 전환 직전: 확대·끌기 변형을 풀어서 사진이 화면에 맞춘 자리에 있게
     func prepareForPhotoTransition() {
         currentPage?.resetForTransition()
@@ -1946,11 +2083,33 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             guard let self, let page else { return }
             self.handleInfoAction(action, page: page)
         }
+        // 정보를 연 채 넘기는 중이면 옆 사진도 정보가 열린 모양으로
+        if infoShown { prepare(page, infoShown: true) }
         return page
     }
 
+    private func prepare(_ page: AssetPageViewController, infoShown: Bool) {
+        page.loadViewIfNeeded()
+        if page.view.bounds.size != view.bounds.size { page.view.frame = view.bounds }
+        page.setInfoProgress(infoShown ? 1 : 0)
+    }
+
+    /// 순정: 정보를 연 채로도 옆 사진으로 넘어가고 정보도 같이 넘어감. 미리 만들어 둔 옆 화면을 지금 상태에 맞춤
+    func pageViewController(_ pageViewController: UIPageViewController, willTransitionTo pendingViewControllers: [UIViewController]) {
+        for case let page as AssetPageViewController in pendingViewControllers { prepare(page, infoShown: infoShown) }
+    }
+
     /// 지금 사진이 바뀌었을 때 위·아래 표시를 맞춤
+    /// 검색 화면의 "최근 확인한 항목" (숨긴 앨범에서 본 것은 적지 않음)
+    private func recordViewed() {
+        guard Prefs.keepsViewed, !currentID.isEmpty, !Library.shared.snapshot.hiddenIDs.contains(folderID) else { return }
+        let seen = Prefs.viewed
+        guard seen.first != currentID else { return }
+        Prefs.viewed = [currentID] + seen.filter { $0 != currentID }
+    }
+
     private func pageDidChange(animated: Bool) {
+        recordViewed()
         prefetchNeighbours()
         updateTitle()
         updateLiveBadge()
@@ -1985,6 +2144,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
 
     /// 순정처럼: 위치가 있으면 장소 이름 / 날짜·시간, 없으면 날짜 / 시간
     private func updateTitle() {
+        titledID = currentAsset?.localIdentifier ?? ""
         let favorite = currentAsset?.isFavorite ?? false
         favoriteItem.image = UIImage(systemName: favorite ? "heart.fill" : "heart")
         guard let asset = currentAsset, let date = asset.creationDate else {
@@ -2002,7 +2162,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
                 // 이름은 뒤에서 알아보고, 그동안은 날짜·시간
                 let id = asset.localIdentifier
                 PlaceNames.shared.lookup(location) { [weak self] name in
-                    guard let self, name != nil, self.currentID == id else { return }
+                    guard let self, name != nil, self.currentAsset?.localIdentifier == id else { return }
                     self.updateTitle()
                 }
             }
@@ -2071,7 +2231,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         videoPage = isVideo ? page : nil
         videoControls.isHidden = !isVideo
         // 썸네일 줄은 늘 아래 막대 바로 위 (영상 막대가 그 위에)
-        scrubberBottom?.constant = stripGap
+        scrubberBottom?.constant = stripOffset
         page?.onPlaybackChange = { [weak self, weak page] in
             guard let self, let page, page === self.videoPage else { return }
             self.attachTimeObserverIfNeeded()
@@ -2205,7 +2365,8 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
     private func scheduleChromeAutoHide() {
         chromeAutoHide?.cancel()
         chromeAutoHide = nil
-        guard let page = videoPage, page.isPlaying, !chromeHidden, !infoShown else { return }
+        // VoiceOver 를 쓰는 동안은 단추가 저절로 사라지지 않게
+        guard let page = videoPage, page.isPlaying, !chromeHidden, !infoShown, !UIAccessibility.isVoiceOverRunning else { return }
         let work = DispatchWorkItem { [weak self, weak page] in
             guard let self, let page, page === self.videoPage, page.isPlaying, !self.scrubbingVideo, !self.infoShown else { return }
             self.setChromeHidden(true, animated: true)
@@ -2239,7 +2400,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         let page = currentPage
         if shown && chromeHidden { setChromeHidden(false, animated: false) }
         infoShown = shown
-        pagingScrollView?.isScrollEnabled = !shown
+        pagingScrollView?.isScrollEnabled = !shown   // 열리는 동안만 잠갔다가 다 열리면 풂
         infoItem.image = UIImage(systemName: shown ? "info.circle.fill" : "info.circle")
         if !shown, !chromeHidden, let navigation = navigationController, navigation.isNavigationBarHidden {
             // 위 막대를 투명하게 다시 꺼내 놓고 서서히 보이게
@@ -2251,6 +2412,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             guard self.infoShown == shown else { return }
             if shown { self.navigationController?.setNavigationBarHidden(true, animated: false) }
             self.navigationController?.navigationBar.alpha = 1
+            self.pagingScrollView?.isScrollEnabled = true
         }
         guard animated else {
             applyInfo(target, to: page)
@@ -2388,9 +2550,28 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             (old as? AssetPageViewController)?.resetTransientState()
         }
         guard completed, let page = currentPage else { return }
-        if let index = index(of: page) { currentIndex = index }
+        guard let index = index(of: page), !removedIDs.contains(page.asset.localIdentifier) else {
+            // 넘기는 사이 목록에서 빠진 사진에 닿음: 남아 있는 가장 가까운 사진으로
+            neighboursStale = false
+            if let next = neighbour(of: currentIndex - 1) { show(next) } else { closeEmpty() }
+            return
+        }
+        currentIndex = index
         currentID = page.asset.localIdentifier
         pageDidChange(animated: true)
+        if neighboursStale { flushNeighbours() }
+    }
+
+    /// 페이지 화면이 미리 만들어 둔 옆 사진을 버리게 함. 목록이 바뀌었는데 그대로 두면 빠진 사진이 다시 나옴
+    private var neighboursStale = false
+    private func flushNeighbours() {
+        guard let page = currentPage else { return }
+        if stepping || pagingScrollView.map({ $0.isTracking || $0.isDragging || $0.isDecelerating }) == true {
+            neighboursStale = true   // 넘기는 중: 끝난 뒤에
+            return
+        }
+        neighboursStale = false
+        setViewControllers([page], direction: .forward, animated: false)
     }
 
     /// 사진이 목록에서 빠졌을 때 (지움·옮김). 보관함 알림을 기다리지 않고 바로 옆 사진으로 넘어감
@@ -2399,7 +2580,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         // 새 목록이 이미 와서 그 사진이 없으면 할 일 없음
         guard list.index(ofID: id, near: currentIndex) != nil else { return }
         removedIDs.insert(id)
-        guard id == currentID else { return }
+        guard id == currentID else { flushNeighbours(); return }
         if infoShown { setInfo(false, animated: false) }
         guard let next = neighbour(of: currentIndex) else {
             closeEmpty()
@@ -2453,16 +2634,24 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
 
     /// 옆 사진으로 넘김 (넘기는 애니메이션과 함께)
     private func stepPage(_ step: Int) {
-        let index = currentIndex + step
-        guard index >= 0, index < list.count, !infoShown else { return }
+        var index = currentIndex + step
+        while index >= 0, index < list.count, removedIDs.contains(list[index].localIdentifier) { index += step }
+        guard index >= 0, index < list.count, !infoShown, !stepping else { return }
         let page = makePage(index)
-        setViewControllers([page], direction: step > 0 ? .forward : .reverse, animated: true) { [weak self] _ in
+        stepping = true
+        setViewControllers([page], direction: step > 0 ? .forward : .reverse, animated: true) { [weak self, weak page] _ in
             guard let self else { return }
-            self.currentIndex = index
-            self.currentID = self.list[index].localIdentifier
+            self.stepping = false
+            guard let page, self.currentPage === page else { return }
+            // 넘기는 사이 목록이 바뀌었을 수 있으니 차례는 다시 찾음
+            self.currentID = page.asset.localIdentifier
+            self.currentIndex = self.index(of: page) ?? min(index, max(0, self.list.count - 1))
             self.pageDidChange(animated: true)
+            if self.neighboursStale { self.flushNeighbours() }
         }
     }
+    /// 키보드로 넘기는 애니메이션 중인지
+    private var stepping = false
 
     /// 보여 줄 사진이 없음: 닫음 (이 위에 다른 화면이 열려 있으면 이 화면만 빼냄)
     private func closeEmpty() {
@@ -2500,6 +2689,8 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         if let found = new.index(ofID: currentID, near: oldIndex), !removedIDs.contains(currentID) {
             currentIndex = found
             scrubber.setFocus(CGFloat(found), animated: false)
+            updateTitle()
+            flushNeighbours()
             return
         }
         // 보던 사진이 없어짐
@@ -2604,14 +2795,16 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
     /// 저장한 앱의 자동 분류 앨범을 이 위에 엶
     private func openAlbum(_ folderID: String) {
         guard let folder = Library.shared.snapshot.folders.first(where: { $0.id == folderID }),
-              !Prefs.hiddenAlbums.contains(folderID) else { return }
+              !Library.shared.snapshot.hiddenIDs.contains(folderID) else { return }
         navigationController?.pushViewController(GridViewController(folder: folder), animated: true)
     }
 
     /// '모든 사진에서 보기': 보관함 탭으로 가서 그 사진이 보이게 스크롤하고 이 화면은 닫음
     private func showInLibrary(_ id: String) {
-        guard let tabs = tabBarController,
-              let libraryNav = tabs.viewControllers?.compactMap({ $0 as? UINavigationController }).first(where: {
+        // 전체 화면으로 띄운 검색에서 연 사진이면 탭은 그 밑에 있음
+        let covered = navigationController?.presentingViewController
+        guard let tabs = tabBarController ?? (covered as? UITabBarController) ?? covered?.tabBarController,
+              let libraryNav = tabs.tabNavigations.first(where: {
                   ($0.viewControllers.first as? GridViewController)?.folderID == "all"
               }),
               let library = libraryNav.viewControllers.first as? GridViewController else { return }
@@ -2628,12 +2821,11 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             ownNav.popViewController(animated: false)
         }
         libraryNav.popToRootViewController(animated: false)
-        if let index = tabs.viewControllers?.firstIndex(where: { $0 === libraryNav }) {
-            tabs.selectedIndex = index
-        }
+        tabs.select(navigation: libraryNav)
         // 코드로 탭을 바꾸면 tabBarController(_:didSelect:) 가 안 불려서 직접 알림 (숨긴 앨범 탭 다시 잠금 등)
         tabs.delegate?.tabBarController?(tabs, didSelect: libraryNav)
         library.reveal(assetID: id)
+        if tabBarController == nil { ownNav.dismiss(animated: true) }
     }
 
     // MARK: - 막대 버튼
@@ -2690,11 +2882,11 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         let addTo = UIMenu(title: "추가 대상", image: UIImage(systemName: "photo.on.rectangle.angled"), children: addActions)
         let adjust = UIMenu(title: "정보 조정", image: UIImage(systemName: "info.circle"), children: [
             UIAction(title: "날짜 및 시간 조정", image: UIImage(systemName: "calendar.badge.clock")) { [weak self] _ in
-                guard let self, let page = self.currentPage else { return }
+                guard let self, let page = self.shownPage else { return }
                 self.adjustDate(of: page)
             },
             UIAction(title: "위치 조정", image: UIImage(systemName: "mappin.circle")) { [weak self] _ in
-                guard let self, let page = self.currentPage else { return }
+                guard let self, let page = self.shownPage else { return }
                 self.addLocation(to: page)
             },
         ])
@@ -2950,11 +3142,26 @@ final class SlideshowViewController: UIViewController, UIGestureRecognizerDelega
         tap.delegate = self
         view.addGestureRecognizer(tap)
         show(index, animated: false)
+        NotificationCenter.default.addObserver(self, selector: #selector(appBecameActive),
+                                               name: UIApplication.didBecomeActiveNotification, object: nil)
+    }
+
+    /// 앱이 뒤로 가면 iOS 가 영상을 멈춤: 돌아오면 이어서
+    @objc private func appBecameActive() {
+        guard !paused, view.window != nil else { return }
+        if let player { player.play() } else { scheduleNext() }
+    }
+
+    override func accessibilityPerformEscape() -> Bool {
+        close()
+        return true
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         UIApplication.shared.isIdleTimerDisabled = true
+        // VoiceOver 는 빈 곳을 눌러 단추를 꺼낼 수 없으니 처음부터 멈춘 채 단추를 보임
+        if UIAccessibility.isVoiceOverRunning { setPaused(true) }
         scheduleNext()
     }
 
@@ -2964,6 +3171,7 @@ final class SlideshowViewController: UIViewController, UIGestureRecognizerDelega
         timer?.invalidate()
         timer = nil
         stopVideo()
+        if !muted { try? AVAudioSession.sharedInstance().setCategory(.ambient) }
     }
 
     @objc private func tapped() {
@@ -2984,6 +3192,12 @@ final class SlideshowViewController: UIViewController, UIGestureRecognizerDelega
 
     private func toggleSound() {
         muted.toggle()
+        // 소리를 켜면 무음 스위치와 상관없이 들리게 (보기 화면의 영상과 같게)
+        if muted {
+            try? AVAudioSession.sharedInstance().setCategory(.ambient)
+        } else {
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        }
         player?.isMuted = muted
         updateSoundIcon()
     }
@@ -3068,6 +3282,10 @@ final class SlideshowViewController: UIViewController, UIGestureRecognizerDelega
             player?.pause()
         } else if let player {
             player.play()
+        } else if !repeats, index == count - 1 {
+            // 반복을 끄고 끝까지 본 뒤 다시 재생: 처음부터
+            index = 0
+            show(0, animated: true)
         } else {
             advance()
         }

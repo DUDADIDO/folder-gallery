@@ -40,8 +40,15 @@ enum PhotoSearch {
         recent = list
     }
 
-    /// assets 는 보관함 전체 (오래된 것이 앞)
-    static func search(_ raw: String, assets: [PHAsset], folders: [Folder]) -> [SearchHit] {
+    /// 검색에 나와도 되는 앨범 (숨긴 앨범은 Face ID 를 거쳐야 하므로 이름·장수·사진 모두 나오지 않게). 메인 줄에서만
+    static func visibleFolders() -> [Folder] {
+        let snapshot = Library.shared.snapshot
+        let hidden = snapshot.hiddenIDs
+        return snapshot.folders.filter { !hidden.contains($0.id) }
+    }
+
+    /// assets 는 보관함 전체 (오래된 것이 앞). 뒤에서 부르므로 snapshot 은 메인 줄에서 미리 받아 온 것
+    static func search(_ raw: String, assets: [PHAsset], folders: [Folder], snapshot: Snapshot) -> [SearchHit] {
         let text = raw.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return [] }
         var hits: [SearchHit] = []
@@ -49,14 +56,14 @@ enum PhotoSearch {
 
         // 앨범 이름
         for folder in folders where folder.title.lowercased().contains(lower) {
-            let count = Library.shared.snapshot.items[folder.id]?.count ?? 0
+            let count = snapshot.items[folder.id]?.count ?? 0
             hits.append(SearchHit(kind: .album, title: folder.title, subtitle: "앨범 · \(count.formatted())개의 항목",
                                   folderID: folder.id, assets: []))
         }
 
         // 종류
         let types: [(String, [String], (PHAsset) -> Bool)] = [
-            ("동영상", ["동영상", "비디오", "영상", "video"], { $0.mediaType == .video }),
+            ("비디오", ["동영상", "비디오", "영상", "video"], { $0.mediaType == .video }),
             ("스크린샷", ["스크린샷", "screenshot", "캡처"], { $0.mediaSubtypes.contains(.photoScreenshot) }),
             ("즐겨찾기", ["즐겨찾기", "좋아요", "favorite"], { $0.isFavorite }),
             ("Live Photo", ["live", "라이브"], { $0.mediaSubtypes.contains(.photoLive) }),
@@ -222,10 +229,32 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
             closeButton.heightAnchor.constraint(equalToConstant: 48),
         ])
 
+        loadAssets()
+        NotificationCenter.default.addObserver(self, selector: #selector(libraryChanged), name: Library.didChange, object: nil)
+    }
+
+    private var loadedVersion: Int?
+
+    /// 보관함 전체를 뒤에서 읽어 둠. 끝나면 보이던 결과도 새 목록으로
+    private func loadAssets() {
         let list = Library.shared.list(for: "all", newestFirst: false)
+        loadedVersion = list.version
         DispatchQueue.global(qos: .userInitiated).async {
             let all = list.array()
-            DispatchQueue.main.async { [weak self] in self?.assets = all; self?.refreshHome() }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.loadedVersion == list.version else { return }
+                self.assets = all
+                if self.showingRecent { self.refreshHome() } else { self.runSearch(after: 0) }
+            }
+        }
+    }
+
+    /// 새 사진·지운 사진·앨범 바뀜을 결과에 반영
+    @objc private func libraryChanged() {
+        if Library.shared.list(for: "all", newestFirst: false).version != loadedVersion {
+            loadAssets()
+        } else if !showingRecent {
+            runSearch(after: 0.3)
         }
     }
 
@@ -254,8 +283,8 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
     private let bigTitle = UILabel()
     private let closeButton = UIButton(type: .system)
     private let segment = UISegmentedControl(items: ["사진", "모음"])
-    private let resultsContainer = UIView()
-    private var resultsGrid: SearchResultsViewController?
+    fileprivate let resultsContainer = UIView()
+    fileprivate var resultsGrid: SearchResultsViewController?
     private var tableTop: NSLayoutConstraint!
 
     /// X: 검색을 끝냄 (따로 띄웠으면 닫고, 탭이면 글자를 지우고 보관함으로)
@@ -266,20 +295,13 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
         if navigationController?.presentingViewController != nil {
             dismiss(animated: true)
         } else {
-            tabBarController?.selectedIndex = 0
+            if let tabs = tabBarController, let first = tabs.tabNavigations.first { tabs.select(navigation: first) }
         }
     }
 
     /// 결과: [사진(N) | 모음(N)]. 사진은 맞는 사진을 모두 모은 격자, 모음은 앨범·날짜·장소·종류 줄
-    private func updateResultMode() {
+    private func updateResultMode(photos: [PHAsset]) {
         let searching = !showingRecent
-        var seen = Set<String>()
-        var photos: [PHAsset] = []
-        for hit in hits {
-            let list = hit.folderID.map { Library.shared.list(for: $0, newestFirst: false).array() } ?? hit.assets
-            for asset in list where seen.insert(asset.localIdentifier).inserted { photos.append(asset) }
-        }
-        photos.sort { ($0.creationDate ?? .distantPast) < ($1.creationDate ?? .distantPast) }
         segment.isHidden = !searching
         segment.setTitle("사진(\(photos.count.formatted()))", forSegmentAt: 0)
         segment.setTitle("모음(\(hits.count.formatted()))", forSegmentAt: 1)
@@ -288,12 +310,16 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
             ? tableView.topAnchor.constraint(equalTo: segment.bottomAnchor, constant: 4)
             : tableView.topAnchor.constraint(equalTo: bigTitle.bottomAnchor, constant: 4)
         tableTop.isActive = true
-        if let old = resultsGrid {
-            old.willMove(toParent: nil)
-            old.view.removeFromSuperview()
-            old.removeFromParent()
+        if let grid = resultsGrid {
+            grid.update(photos)
+            applyResultMode()
+            return
         }
         let grid = SearchResultsViewController(title: searchBar.text ?? "", assets: photos)
+        grid.onOpen = { [weak self] in
+            guard let self, let text = self.searchBar.text?.trimmingCharacters(in: .whitespaces), !text.isEmpty else { return }
+            PhotoSearch.remember(text)
+        }
         addChild(grid)
         grid.view.frame = resultsContainer.bounds
         grid.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -317,17 +343,26 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
     private func refreshHome() {
         guard showingRecent else { tableView.tableHeaderView = nil; return }
         let recent = PhotoSearch.recent.prefix(6)
-        let folders = Library.shared.snapshot.folders
+        let folders = PhotoSearch.visibleFolders()
+        let snapshot = Library.shared.snapshot
         let current = assets
         let suggestion = PhotoSearch.seasonSuggestion()
+        let seen = Prefs.viewed
         DispatchQueue.global(qos: .userInitiated).async {
             let cards: [(String, PHAsset?)] = recent.map { text in
-                let hit = PhotoSearch.search(text, assets: current, folders: folders).first
-                return (text, hit?.assets.last ?? hit.flatMap { $0.folderID }.flatMap { Library.shared.snapshot.cover($0) })
+                let hit = PhotoSearch.search(text, assets: current, folders: folders, snapshot: snapshot).first
+                return (text, hit?.assets.last ?? hit.flatMap { $0.folderID }.flatMap { snapshot.cover($0) })
             }
-            let hasSuggestion = !PhotoSearch.search(suggestion, assets: current, folders: []).isEmpty
+            var found: [String: PHAsset] = [:]
+            if !seen.isEmpty {
+                PHAsset.fetchAssets(withLocalIdentifiers: seen, options: nil).enumerateObjects { asset, _, _ in found[asset.localIdentifier] = asset }
+            }
+            let viewed = seen.compactMap { found[$0] }
+            let hasSuggestion = !PhotoSearch.search(suggestion, assets: current, folders: [], snapshot: snapshot).isEmpty
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.showingRecent else { return }
+                self.viewed = viewed
+                self.tableView.reloadData()
                 self.homeHeader.configure(cards: cards, suggestions: hasSuggestion ? [suggestion] : [])
                 self.homeHeader.onPick = { [weak self] text in
                     guard let self else { return }
@@ -336,6 +371,7 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
                 }
                 self.homeHeader.onClear = { [weak self] in
                     PhotoSearch.recent = []
+                    Prefs.viewed = []
                     self?.refreshHome()
                     self?.tableView.reloadData()
                 }
@@ -354,22 +390,41 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
         } else {
             tableView.tableHeaderView = nil
         }
+        runSearch(after: 0.12)
+    }
+
+    /// 뒤에서 찾고 결과 사진까지 모은 뒤 한 번에 보임. 글자를 이어 치는 동안은 잠깐 기다림 (칠 때마다 전부 찾으면 입력이 버벅임)
+    private func runSearch(after delay: TimeInterval) {
         searchToken += 1
         let token = searchToken
-        let folders = Library.shared.snapshot.folders
-        let current = assets
-        DispatchQueue.global(qos: .userInitiated).async {
-            let found = PhotoSearch.search(searchText, assets: current, folders: folders)
-            DispatchQueue.main.async { [weak self] in
-                guard let self, token == self.searchToken else { return }
-                self.hits = found
-                self.tableView.reloadData()
-                self.updateResultMode()
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, token == self.searchToken else { return }
+            let text = self.searchBar.text ?? ""
+            let folders = PhotoSearch.visibleFolders()
+            let snapshot = Library.shared.snapshot
+            let current = self.assets
+            DispatchQueue.global(qos: .userInitiated).async {
+                let found = PhotoSearch.search(text, assets: current, folders: folders, snapshot: snapshot)
+                var seen = Set<String>()
+                var photos: [PHAsset] = []
+                for hit in found {
+                    let list = hit.folderID.map { snapshot.items[$0]?.array() ?? [] } ?? hit.assets
+                    for asset in list where seen.insert(asset.localIdentifier).inserted { photos.append(asset) }
+                }
+                photos.sort { ($0.creationDate ?? .distantPast) < ($1.creationDate ?? .distantPast) }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, token == self.searchToken else { return }
+                    self.hits = found
+                    self.tableView.reloadData()
+                    self.updateResultMode(photos: photos)
+                }
             }
         }
     }
 
     func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
+        let text = (searchBar.text ?? "").trimmingCharacters(in: .whitespaces)
+        if !text.isEmpty { PhotoSearch.remember(text) }
         searchBar.resignFirstResponder()
     }
 
@@ -387,17 +442,21 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
         return "‘\(text)’에 관한 결과가 없습니다. 새로운 검색을 시도하십시오."
     }
 
+    /// 최근 확인한 사진 (지운 사진은 빠짐, 새것이 앞). 숨긴 앨범에서 본 것은 애초에 적지 않음
+    private var viewed: [PHAsset] = []
+
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        showingRecent ? 0 : hits.count
+        showingRecent ? (viewed.isEmpty ? 0 : 1) : hits.count
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = tableView.dequeueReusableCell(withIdentifier: "hit", for: indexPath)
         var content = UIListContentConfiguration.subtitleCell()
         if showingRecent {
-            content.text = PhotoSearch.recent[indexPath.row]
-            content.image = UIImage(systemName: "clock.arrow.circlepath")
-            content.secondaryText = nil
+            content.text = "최근 확인한 항목"
+            content.image = UIImage(systemName: "eye")
+            content.secondaryText = "\(viewed.count.formatted())개의 항목"
+            content.secondaryTextProperties.color = .secondaryLabel
         } else {
             let hit = hits[indexPath.row]
             content.text = hit.title
@@ -418,13 +477,11 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
         if showingRecent {
-            let text = PhotoSearch.recent[indexPath.row]
-            searchBar.text = text
-            self.searchBar(searchBar, textDidChange: text)
+            navigationController?.pushViewController(SearchResultsViewController(title: "최근 확인한 항목", assets: viewed), animated: true)
             return
         }
         let hit = hits[indexPath.row]
-        if let text = searchBar.text { PhotoSearch.remember(text) }
+        if let text = searchBar.text?.trimmingCharacters(in: .whitespaces), !text.isEmpty { PhotoSearch.remember(text) }
         if let folderID = hit.folderID {
             if navigationController?.presentingViewController != nil {
                 dismiss(animated: true) { [onOpenFolder] in onOpenFolder?(folderID) }
@@ -440,8 +497,10 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
 
 /// 검색 결과 사진 (3칸, 누르면 보기 화면)
 final class SearchResultsViewController: UIViewController, UICollectionViewDataSource, UICollectionViewDelegate {
-    private let assets: [PHAsset]
+    private var assets: [PHAsset]
     private var collectionView: UICollectionView!
+    /// 사진을 열 때 (최근 검색에 남기기)
+    var onOpen: (() -> Void)?
 
     init(title: String, assets: [PHAsset]) {
         self.assets = assets
@@ -465,8 +524,40 @@ final class SearchResultsViewController: UIViewController, UICollectionViewDataS
         collectionView.backgroundColor = .clear
         collectionView.dataSource = self
         collectionView.delegate = self
+        collectionView.keyboardDismissMode = .onDrag   // 결과를 훑으면 자판이 내려감 (순정)
         collectionView.register(AssetCell.self, forCellWithReuseIdentifier: AssetCell.reuse)
         view.addSubview(collectionView)
+        NotificationCenter.default.addObserver(self, selector: #selector(libraryChanged), name: Library.didChange, object: nil)
+    }
+
+    /// 결과를 바꿈. 같은 사진들이면 새 값만 받고 다시 그리지 않음 (스크롤이 튀지 않게)
+    func update(_ fresh: [PHAsset]) {
+        let same = fresh.count == assets.count && zip(fresh, assets).allSatisfy { $0.localIdentifier == $1.localIdentifier }
+        assets = fresh
+        guard isViewLoaded else { return }
+        if same {
+            for path in collectionView.indexPathsForVisibleItems {
+                (collectionView.cellForItem(at: path) as? AssetCell)?.setFavorite(fresh[path.item].isFavorite)
+            }
+        } else {
+            collectionView.reloadData()
+        }
+    }
+
+    /// 지운 사진은 빼고 바뀐 값(즐겨찾기)은 새로
+    @objc private func libraryChanged() {
+        let shown = assets
+        DispatchQueue.global(qos: .userInitiated).async {
+            var found: [String: PHAsset] = [:]
+            PHAsset.fetchAssets(withLocalIdentifiers: shown.map(\.localIdentifier), options: nil)
+                .enumerateObjects { asset, _, _ in found[asset.localIdentifier] = asset }
+            let fresh = shown.compactMap { found[$0.localIdentifier] }
+            DispatchQueue.main.async { [weak self] in
+                // 그사이 다른 검색 결과로 바뀌었으면 버림
+                guard let self, self.assets.count == shown.count, self.assets.first === shown.first, self.assets.last === shown.last else { return }
+                self.update(fresh)
+            }
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -484,6 +575,7 @@ final class SearchResultsViewController: UIViewController, UICollectionViewDataS
         let asset = assets[indexPath.item]
         let id = asset.localIdentifier
         cell.assetID = id
+        cell.spokenAsset = asset
         cell.imageView.image = nil
         cell.setDuration(asset.mediaType == .video ? asset.duration : nil)
         cell.setFavorite(asset.isFavorite)
@@ -500,7 +592,8 @@ final class SearchResultsViewController: UIViewController, UICollectionViewDataS
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         let viewer = ViewerViewController(list: AssetList.make(assets), index: indexPath.item, folderID: "search",
                                           newestFirst: false, sourceAlbumID: nil)
-        viewer.fallbackBounds = view.bounds
+        onOpen?()
+        viewer.fallbackBounds = navigationController?.view.bounds ?? view.bounds
         // 검색 결과는 보관함 목록에 없어서, 사진이 바뀌면 같은 사진들을 새 값으로 다시 받음 (안 그러면 빈 목록으로 보고 닫힘)
         let ids = assets.map(\.localIdentifier)
         viewer.listProvider = {
@@ -509,6 +602,35 @@ final class SearchResultsViewController: UIViewController, UICollectionViewDataS
             return AssetList.make(ids.compactMap { found[$0] })
         }
         navigationController?.pushViewController(viewer, animated: true)
+    }
+}
+
+extension SearchResultsViewController: PhotoGridSource {
+    var transitionScrollView: UIScrollView? { collectionView }
+
+    func transitionSource(forAssetID id: String, near hint: Int?, reveal: Bool) -> (view: UIView, image: UIImage?)? {
+        guard isViewLoaded, let item = assets.firstIndex(where: { $0.localIdentifier == id }) else { return nil }
+        let path = IndexPath(item: item, section: 0)
+        if reveal, let frame = collectionView.layoutAttributesForItem(at: path)?.frame {
+            let inset = collectionView.adjustedContentInset
+            let visible = collectionView.bounds.inset(by: inset)
+            if !visible.contains(frame) {
+                collectionView.scrollToItem(at: path, at: frame.minY < visible.minY ? .top : .bottom, animated: false)
+                collectionView.layoutIfNeeded()
+            }
+        }
+        guard let cell = collectionView.cellForItem(at: path) as? AssetCell else { return nil }
+        return (cell.zoomSourceView, cell.imageView.image)
+    }
+}
+
+/// 검색 화면 안에 든 결과 격자에서 열고 닫을 때 (맨 위 화면은 이 화면)
+extension SearchViewController: PhotoGridSource {
+    var transitionScrollView: UIScrollView? { resultsGrid?.transitionScrollView }
+
+    func transitionSource(forAssetID id: String, near hint: Int?, reveal: Bool) -> (view: UIView, image: UIImage?)? {
+        guard !resultsContainer.isHidden else { return nil }
+        return resultsGrid?.transitionSource(forAssetID: id, near: hint, reveal: reveal)
     }
 }
 
@@ -526,6 +648,8 @@ final class SearchHomeHeader: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        // 단추·칩 높이가 정해져 있어 글자가 잘리지 않는 크기까지만
+        maximumContentSizeCategory = .extraExtraLarge
         title.text = "최근 항목"
         title.font = .systemFont(ofSize: 22, weight: .bold)
         addSubview(title)
@@ -559,6 +683,7 @@ final class SearchHomeHeader: UIView {
             card.layer.cornerRadius = 16
             card.layer.cornerCurve = .continuous
             card.clipsToBounds = true
+            card.accessibilityLabel = "최근 검색, \(text)"
             card.backgroundColor = .secondarySystemBackground
             let image = UIImageView(frame: card.bounds)
             image.contentMode = .scaleAspectFill

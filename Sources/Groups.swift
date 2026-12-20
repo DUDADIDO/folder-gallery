@@ -1,5 +1,6 @@
 import Foundation
 import LocalAuthentication
+import UIKit
 
 /// Face ID(안 되면 기기 암호)로 본인 확인
 enum Auth {
@@ -7,7 +8,12 @@ enum Auth {
         let context = LAContext()
         var error: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
-            DispatchQueue.main.async { completion(false) }
+            let noPasscode = (error as? LAError)?.code == .passcodeNotSet
+            DispatchQueue.main.async {
+                // 아무 일도 안 일어난 것처럼 보이지 않게
+                if noPasscode { UIViewController.topmost?.toast("기기 암호가 꺼져 있어 열 수 없어요. 설정에서 암호를 켜 주세요") }
+                completion(false)
+            }
             return
         }
         context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, _ in

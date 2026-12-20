@@ -15,6 +15,8 @@ struct MomentsData {
         /// 보관함 목록에서 이 날 첫 사진의 ID (전체 보기로 갈 때)
         let firstID: String
         let count: Int
+        /// 순정이 매긴 중요도. 달 안에서 가장 높은 날이 큰 카드
+        var weight: Double = 0
     }
 
     struct Month {
@@ -78,6 +80,9 @@ struct MomentsData {
                 dayKey = day
                 dayFirst = asset
                 dayBest = asset
+            } else if dayBest?.mediaSubtypes.contains(.photoScreenshot) == true, !asset.mediaSubtypes.contains(.photoScreenshot) {
+                // 순정처럼 표지에 스크린샷은 피함
+                dayBest = asset
             }
             dayCount += 1
         }
@@ -93,7 +98,8 @@ struct MomentsData {
             let busiest = (index..<end).max { a, b in
                 months[a].days.reduce(0) { $0 + $1.count } < months[b].days.reduce(0) { $0 + $1.count }
             } ?? index
-            let day = months[busiest].days.max { $0.count < $1.count } ?? months[busiest].days[0]
+            let clean = months[busiest].days.filter { !$0.cover.mediaSubtypes.contains(.photoScreenshot) }
+            let day = (clean.isEmpty ? months[busiest].days : clean).max { $0.count < $1.count } ?? months[busiest].days[0]
             years.append(Year(year: year, cover: day.cover, coverMonth: months[busiest].month, firstMonthIndex: index))
             index = end
         }
@@ -136,12 +142,31 @@ struct MomentsData {
             guard let day = data.allDays[y * 10000 + m * 100 + d] else { continue }
             if current == nil || current!.year != y || current!.month != m { close(); current = (y, m, []) }
             if current!.days.contains(where: { $0.day == d }) { continue }
-            current!.days.append(Day(day: d, cover: key, firstID: day.firstID, count: day.count))
+            current!.days.append(Day(day: d, cover: key, firstID: day.firstID, count: day.count, weight: section.weight))
         }
         close()
         guard !months.isEmpty else { return nil }
         var result = data
         result.months = months
+        // 해 카드의 대표 사진도 순정 것으로. 못 받은 해는 우리가 고른 것 그대로
+        var covers: [Int: PHAsset] = [:]
+        for key in StockLibrary.yearKeyAssets() {
+            guard ids.contains(key.localIdentifier), let date = key.creationDate else { continue }
+            let year = calendar.component(.year, from: date)
+            if covers[year] == nil { covers[year] = key }
+        }
+        result.years = data.years.map { year in
+            let first = months.firstIndex { $0.year == year.year } ?? min(year.firstMonthIndex, months.count - 1)
+            let cover = covers[year.year] ?? year.cover
+            let month = cover.creationDate.map { calendar.component(.month, from: $0) } ?? year.coverMonth
+            return Year(year: year.year, cover: cover, coverMonth: month, firstMonthIndex: first)
+        }
+        #if DEBUG
+        for y in result.years.suffix(3) {
+            NSLog("GALDBG year %d cover %@ stock %d", y.year, "\(y.cover.creationDate ?? .distantPast)", covers[y.year] == nil ? 0 : 1)
+        }
+        for m in months.suffix(3) { NSLog("GALDBG month %d-%d %@", m.year, m.month, m.days.map { "\($0.day):\($0.weight)" }.joined(separator: " ")) }
+        #endif
         return result
     }
 
@@ -232,30 +257,22 @@ final class LibraryModeBar: UIView {
         capsule.clipsToBounds = true
         addSubview(capsule)
 
-        libraryButton.setImage(UIImage(systemName: "photo.on.rectangle.angled.fill",
-                                       withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .semibold)), for: .normal)
-        libraryButton.tintColor = .systemBlue
+        // 순정 iOS 27: 따로 떨어진 유리 셋 (사진 동그라미 · [년 | 월 | 전체] · 검색 동그라미)
+        libraryButton.configuration = Self.circle("photo.on.rectangle.fill", color: Self.selectedTint)
         libraryButton.accessibilityLabel = "보관함"
         libraryButton.addAction(UIAction { [weak self] _ in self?.onLibrary?() }, for: .primaryActionTriggered)
-        capsule.contentView.addSubview(libraryButton)
+        addSubview(libraryButton)
 
         segments.selectedSegmentIndex = LibraryMode.all.rawValue
+        Self.useGlass(segments)
+        showCapsuleGlass(false)
         segments.addAction(UIAction { [weak self] _ in
             guard let self, let mode = LibraryMode(rawValue: self.segments.selectedSegmentIndex) else { return }
             self.onMode?(mode)
         }, for: .valueChanged)
         capsule.contentView.addSubview(segments)
 
-        var search: UIButton.Configuration
-        if #available(iOS 26.0, *) {
-            search = .glass()
-        } else {
-            search = .gray()
-        }
-        search.image = UIImage(systemName: "magnifyingglass", withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .semibold))
-        search.baseForegroundColor = .label
-        search.cornerStyle = .capsule
-        searchButton.configuration = search
+        searchButton.configuration = Self.circle("magnifyingglass", color: .label)
         searchButton.accessibilityLabel = "검색"
         searchButton.addAction(UIAction { [weak self] _ in self?.onSearch?() }, for: .primaryActionTriggered)
         addSubview(searchButton)
@@ -263,6 +280,39 @@ final class LibraryModeBar: UIView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    /// 시스템 탭 막대가 고른 아이콘에 쓰는 색: 밝은 유리에서는 파랑, 어두운 유리에서는 하늘색 (순정 화면에서 잼)
+    private static let selectedTint = UIColor { traits in
+        traits.userInterfaceStyle == .dark ? UIColor(red: 0.29, green: 0.82, blue: 1, alpha: 1) : .systemBlue
+    }
+
+    private static func circle(_ symbol: String, color: UIColor) -> UIButton.Configuration {
+        var config: UIButton.Configuration
+        if #available(iOS 26.0, *) { config = .glass() } else { config = .gray() }
+        // 유리가 흰 바탕 위에서 색을 검정으로 바꾸지 않게 그림에 색을 넣음
+        config.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 19, weight: .semibold))?
+            .withTintColor(color, renderingMode: .alwaysOriginal)
+        config.baseForegroundColor = color
+        config.cornerStyle = .capsule
+        config.contentInsets = .zero
+        return config
+    }
+
+    /// 평소에는 [년 | 월 | 전체] 가 스스로 유리라 캡슐 유리는 끔 (두 장이 겹치면 테두리가 두 줄). 모양이 바뀌는 동안만 켬
+    private func showCapsuleGlass(_ on: Bool) {
+        guard #available(iOS 26.0, *) else { return }
+        capsule.effect = on ? UIGlassEffect() : nil
+        capsule.clipsToBounds = on
+    }
+
+    /// 순정 PXCuratedLibraryZoomLevelControl: _setUseGlass:YES (회색 바탕 없는 유리 스타일), _setAlwaysEmitValueChanged:YES
+    static func useGlass(_ s: UISegmentedControl) {
+        typealias SetBool = @convention(c) (AnyObject, Selector, Bool) -> Void
+        for name in ["_setUseGlass:", "_setAlwaysEmitValueChanged:", "setAdjustsForContentSizeCategory:"] {
+            let sel = NSSelectorFromString(name)
+            if s.responds(to: sel) { unsafeBitCast(s.method(for: sel), to: SetBool.self)(s, sel, true) }
+        }
     }
 
     // MARK: 탭 막대와 서로 바뀌는 모양 (순정 iOS 27)
@@ -280,10 +330,12 @@ final class LibraryModeBar: UIView {
     /// swap 은 모양이 같아졌을 때(진짜 탭 막대로 바꿔 끼울 때) 한 번
     func morphToTabs(target: CGRect, searchTarget: CGRect?, swap: @escaping () -> Void, done: @escaping () -> Void) {
         morphingShape = true
+        showCapsuleGlass(true)
         let anim = UIViewPropertyAnimator(duration: 0.3, dampingRatio: 0.9) {
             self.setCapsule(target)
             if let searchTarget { self.searchButton.frame = searchTarget }
             self.segments.alpha = 0
+            self.libraryButton.alpha = 0
         }
         anim.addCompletion { _ in
             swap()
@@ -295,16 +347,18 @@ final class LibraryModeBar: UIView {
     /// 탭 막대 모양 → 막대. from 은 탭 막대 캡슐 자리, searchFrom 은 탭 막대 검색 자리 (이 막대 좌표)
     func morphFromTabs(from: CGRect, searchFrom: CGRect?) {
         morphingShape = true
+        showCapsuleGlass(true)
         let capsuleHome = capsule.frame, searchHome = searchButton.frame
         setCapsule(from)
         if let searchFrom { searchButton.frame = searchFrom }
         segments.alpha = 0
+        libraryButton.alpha = 0
         let anim = UIViewPropertyAnimator(duration: 0.32, dampingRatio: 0.9) {
             self.setCapsule(capsuleHome)
             self.searchButton.frame = searchHome
         }
         // 거의 다 줄어들 즈음 년·월·전체가 나타남
-        anim.addAnimations({ self.segments.alpha = 1 }, delayFactor: 0.4)
+        anim.addAnimations({ self.segments.alpha = 1; self.libraryButton.alpha = 1 }, delayFactor: 0.4)
         anim.addCompletion { [weak self] _ in self?.endMorph() }
         anim.startAnimation()
     }
@@ -312,7 +366,9 @@ final class LibraryModeBar: UIView {
     /// 바뀌는 중 모양을 지우고 평소대로
     func endMorph() {
         morphingShape = false
+        showCapsuleGlass(false)
         segments.alpha = 1
+        libraryButton.alpha = 1
         setNeedsLayout()
     }
 
@@ -334,25 +390,68 @@ final class LibraryModeBar: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         if morphingShape { return }   // 모양이 바뀌는 중에는 애니메이션이 정한 자리 그대로
-        // 순정 배치: 왼쪽 큰 캡슐(보관함 아이콘 + 년|월|전체), 오른쪽 둥근 검색
         let height = bounds.height
         if segmentsOnly {
             capsule.frame = bounds
             capsule.layer.cornerRadius = height / 2
-            segments.frame = CGRect(x: 8, y: 8, width: bounds.width - 16, height: height - 16)
+            segments.frame = capsule.bounds
             return
         }
+        let gap: CGFloat = 13.5
+        libraryButton.frame = CGRect(x: 0, y: 0, width: height, height: height)
         searchButton.frame = CGRect(x: bounds.width - height, y: 0, width: height, height: height)
-        let capsuleWidth = bounds.width - height - 12
-        capsule.frame = CGRect(x: 0, y: 0, width: capsuleWidth, height: height)
+        capsule.frame = CGRect(x: height + gap, y: 0, width: bounds.width - (height + gap) * 2, height: height)
         capsule.layer.cornerRadius = height / 2
-        libraryButton.frame = CGRect(x: 6, y: 4, width: height - 8, height: height - 8)
-        let segmentX = libraryButton.frame.maxX + 6
-        segments.frame = CGRect(x: segmentX, y: 8, width: capsuleWidth - segmentX - 8, height: height - 16)
+        segments.frame = capsule.bounds
     }
 }
 
 // MARK: - 년 · 월 보기
+
+/// 년·월 보기의 바탕 (순정 iOS 27): 화면에 고정된 아주 옅은 색 그라데이션. 스크롤해도 움직이지 않음.
+/// 값은 순정 화면에서 잼 (위에서 아래로, 왼쪽 끝·오른쪽 끝). 다크는 그대로, 라이트는 243 을 더한 값
+final class MomentsBackdropView: UIImageView {
+    private static let left: [[Int]] = [
+        [12, 12, 12], [12, 12, 12], [12, 12, 12], [12, 12, 12], [12, 12, 11], [10, 11, 10], [8, 10, 8], [8, 10, 6], [9, 10, 7], [10, 10, 8],
+        [11, 11, 11], [12, 12, 12], [12, 12, 11], [11, 10, 9], [10, 9, 8], [11, 9, 9], [11, 11, 11], [9, 11, 11], [7, 9, 10], [7, 7, 9], [8, 5, 8],
+    ]
+    private static let right: [[Int]] = [
+        [9, 7, 10], [9, 7, 10], [8, 5, 9], [9, 7, 10], [11, 10, 10], [10, 11, 9], [9, 10, 6], [8, 9, 5], [8, 8, 5], [8, 7, 6],
+        [8, 6, 7], [7, 7, 7], [5, 8, 8], [5, 7, 9], [5, 6, 9], [6, 6, 9], [5, 6, 9], [5, 6, 9], [5, 7, 9], [5, 6, 9], [6, 5, 9],
+    ]
+    private static var made: [Bool: UIImage] = [:]
+
+    private static func image(dark: Bool) -> UIImage? {
+        if let done = made[dark] { return done }
+        let rows = left.count, add = dark ? 0 : 243
+        var bytes: [UInt8] = []
+        for y in 0..<rows {
+            for side in [left[y], right[y]] { bytes += side.map { UInt8(min(255, $0 + add)) } + [255] }
+        }
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData),
+              let cg = CGImage(width: 2, height: rows, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 8,
+                               space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                               bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                               provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else { return nil }
+        let image = UIImage(cgImage: cg)
+        made[dark] = image
+        return image
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        contentMode = .scaleToFill
+        layer.magnificationFilter = .linear
+        update()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: MomentsBackdropView, _: UITraitCollection) in view.update() }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func update() { image = Self.image(dark: traitCollection.userInterfaceStyle == .dark) }
+}
 
 final class MomentsViewController: UIViewController, UICollectionViewDataSource, UICollectionViewDelegate {
     private(set) var mode: LibraryMode
@@ -390,7 +489,33 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
     /// 이 화면을 띄운 뒤 손으로 스크롤했는지 (안 했으면 전체로 돌아갈 때 보던 자리 그대로 — 순정)
     private(set) var userScrolled = false
 
-    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) { userScrolled = true }
+    /// 손으로 스크롤하기 시작함
+    var onDrag: (() -> Void)?
+    /// 스크롤될 때마다 (아래 막대의 밝기를 맞춤)
+    var onScroll: (() -> Void)?
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) { onScroll?() }
+
+    /// 이 높이(이 화면 좌표)에 카드 사진이 있는지
+    func hasCard(atY y: CGFloat) -> Bool {
+        guard isViewLoaded else { return false }
+        return collectionView.visibleCells.contains { cell in
+            let frame = cell.convert(cell.bounds, to: view)
+            return frame.minY < y && frame.maxY > y
+        }
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        userScrolled = true
+        onDrag?()
+    }
+
+    /// 맨 아래(최신)로
+    func scrollToEnd() {
+        let inset = collectionView.adjustedContentInset
+        let y = max(-inset.top, collectionView.contentSize.height + inset.bottom - collectionView.bounds.height)
+        collectionView.setContentOffset(CGPoint(x: 0, y: y), animated: true)
+    }
 
     /// 화면 가운데에 가장 가까운 카드 (년·월 어느 쪽이든)
     func centerCard() -> (id: String, frame: CGRect, cell: MomentCell)? {
@@ -473,6 +598,9 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
+        let backdrop = MomentsBackdropView(frame: view.bounds)
+        backdrop.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(backdrop)
         collectionView = UICollectionView(frame: view.bounds, collectionViewLayout: makeLayout())
         collectionView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         collectionView.backgroundColor = .clear
@@ -499,7 +627,8 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
     func show(_ data: MomentsData, mode: LibraryMode, scrollToMonth: Int? = nil) {
         self.data = data
         self.mode = mode
-        userScrolled = false
+        // 년 ↔ 월을 오가도 움직인 것은 그대로. 해를 골라 들어온 것도 움직인 것 (순정: 전체로 가면 보던 카드 자리로)
+        if scrollToMonth != nil { userScrolled = true }
         loadViewIfNeeded()
         // 순정: 마지막 카드가 아래 막대(탭 막대 49) 위에서 끝남. 월은 아래 패딩 10 (PXMonthsLayoutMetrics padding.bottom)
         collectionView.contentInset.bottom = mode == .months ? 49 + 10 : 49
@@ -541,8 +670,23 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
         }
     }
 
+    /// 순정 계산기에 물은 날 카드 자리 (달마다). 폭이나 자료가 바뀌면 다시
+    private var cardRects: [[CGRect]]?
+    private var cardRectsSize: CGSize = .zero
+    private func stockRects(section: Int, size: CGSize, inset: CGFloat) -> [CGRect]? {
+        if cardRectsSize != size {
+            cardRectsSize = size
+            cardRects = StockLibrary.monthCardRects(forWeights: data.months.map { $0.days.map { NSNumber(value: $0.weight) } }, size: size, inset: inset)?
+                .map { $0.map(\.cgRectValue) }
+        }
+        guard let rects = cardRects, rects.indices.contains(section), data.months.indices.contains(section),
+              rects[section].count == data.months[section].days.count else { return nil }
+        return rects[section]
+    }
+
     private func makeLayout() -> UICollectionViewLayout {
         let mode = self.mode
+        cardRectsSize = .zero
         return UICollectionViewCompositionalLayout { [weak self] section, environment in
             let width = environment.container.effectiveContentSize.width
             if mode == .years {
@@ -565,7 +709,7 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
             //  사이 6, 양옆 17.846, W = 너비 − 양옆, 작은 칸 t = (W − 12)/3, 큰 칸 2t + 6
             //  1날: W × W/1.5 / 2날: (W−6)/2 × W/1.5 두 장 / 3날: 왼쪽 큰 정사각형 + 오른쪽 작은 정사각형 2장 세로
             let gap: CGFloat = 6
-            let inset: CGFloat = 17.846
+            let inset: CGFloat = 20.1   // 순정 iOS 27 화면에서 잼
             let full = width - inset * 2
             let third = (full - gap * 2) / 3
             let big = third * 2 + gap
@@ -606,7 +750,14 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
                 }
             }
             let total = groups.reduce(CGFloat(0)) { $0 + $1.layoutSize.heightDimension.dimension } + CGFloat(max(0, groups.count - 1)) * gap
-            let whole = NSCollectionLayoutGroup.vertical(layoutSize: .init(widthDimension: .fractionalWidth(1), heightDimension: .absolute(max(1, total))),
+            // 순정 계산기가 준 자리가 있으면 그대로 (큰 카드는 그 달의 가장 중요한 날, 달마다 좌우가 번갈아 바뀜)
+            let stock = self?.stockRects(section: section, size: environment.container.contentSize, inset: inset)
+            let whole = stock.map { rects in
+                NSCollectionLayoutGroup.custom(layoutSize: .init(widthDimension: .absolute(full),
+                                                                 heightDimension: .absolute(max(1, rects.map(\.maxY).max() ?? 1)))) { _ in
+                    rects.map { NSCollectionLayoutGroupCustomItem(frame: $0.offsetBy(dx: -inset, dy: 0)) }
+                }
+            } ?? NSCollectionLayoutGroup.vertical(layoutSize: .init(widthDimension: .fractionalWidth(1), heightDimension: .absolute(max(1, total))),
                                                          subitems: groups.isEmpty ? [NSCollectionLayoutItem(layoutSize: .init(widthDimension: .fractionalWidth(1), heightDimension: .absolute(1)))] : groups)
             whole.interItemSpacing = .fixed(gap)
             let layout = NSCollectionLayoutSection(group: whole)
@@ -637,7 +788,8 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
                            size: CGSize(width: collectionView.bounds.width * scale, height: collectionView.bounds.width * 0.7 * scale))
         } else {
             let day = data.months[indexPath.section].days[indexPath.item]
-            let side = collectionView.bounds.width * (indexPath.item < 3 ? 0.7 : 0.34)
+            let shown = collectionView.layoutAttributesForItem(at: indexPath)?.size ?? .zero
+            let side = max(collectionView.bounds.width * 0.34, shown.width, shown.height)
             cell.configure(asset: day.cover, title: "\(day.day)일", subtitle: nil, large: false,
                            size: CGSize(width: side * scale, height: side * scale))
         }
@@ -739,7 +891,7 @@ final class MomentCell: UICollectionViewCell {
 
     func configure(asset: PHAsset, title: String, subtitle: String?, large: Bool, size: CGSize) {
         titleLabel.text = title
-        titleLabel.font = .systemFont(ofSize: large ? 22 : 15, weight: .bold)
+        titleLabel.font = .systemFont(ofSize: large ? 22 : 16, weight: .bold)
         subtitleLabel.text = subtitle
         subtitleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
         subtitleLabel.isHidden = subtitle == nil
@@ -747,7 +899,7 @@ final class MomentCell: UICollectionViewCell {
         let id = asset.localIdentifier
         guard assetID != id else { return }
         assetID = id
-        if requestID != PHInvalidImageRequestID { PHImageManager.default().cancelImageRequest(requestID) }
+        if requestID != PHInvalidImageRequestID { Thumbs.manager.cancelImageRequest(requestID) }
         requestID = PHInvalidImageRequestID
         // 한 번 받은 그림은 기억해 바로 씀. 없으면 선명한 그림을 그 자리에서 받음
         // (흐린 그림이 먼저 왔다가 선명한 그림으로 바뀌면 년·월로 바꿀 때 모든 칸이 깜빡여 보였음)
@@ -760,7 +912,16 @@ final class MomentCell: UICollectionViewCell {
                 got = image
             }
             imageView.image = got
-            if let got { Self.images.setObject(got, forKey: key) }
+            if let got {
+                Self.images.setObject(got, forKey: key)
+            } else {
+                // 기기에 없는 사진(iCloud): 받아서 채움
+                requestID = Thumbs.manager.requestImage(for: asset, targetSize: size, contentMode: .aspectFill, options: Thumbs.options) { [weak self] image, info in
+                    guard let self, self.assetID == id, let image else { return }
+                    self.imageView.image = image
+                    if (info?[PHImageResultIsDegradedKey] as? Bool) != true { Self.images.setObject(image, forKey: key) }
+                }
+            }
         }
         setNeedsLayout()
     }

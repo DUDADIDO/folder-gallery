@@ -55,7 +55,7 @@ final class SorterViewController: UIViewController {
         imageView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(imageView)
 
-        videoBadge.text = "  동영상  "
+        videoBadge.text = "  비디오  "
         videoBadge.font = .systemFont(ofSize: 13, weight: .semibold)
         videoBadge.textColor = .white
         videoBadge.backgroundColor = UIColor.black.withAlphaComponent(0.6)
@@ -214,7 +214,8 @@ final class SorterViewController: UIViewController {
         if sender.tag < 0 {
             promptText(title: "새로운 앨범", placeholder: "앨범 이름", confirm: "저장") { [weak self] name in
                 Library.shared.createAlbum(title: name, adding: [asset]) { ok in
-                    guard let self, ok else { return }
+                    guard let self else { return }
+                    guard ok else { self.toastFailure("앨범을 만들지 못했어요"); return }
                     // 새 앨범은 ID 를 아직 몰라 되돌리기는 건너뛴 것으로 기록
                     self.history.append(.skipped(index: self.index))
                     self.advance()
@@ -224,7 +225,17 @@ final class SorterViewController: UIViewController {
         }
         guard sender.tag < albums.count, let albumID = albums[sender.tag].albumID,
               let album = Library.shared.album(id: albumID) else { return }
-        Library.shared.copy([asset], to: album)
+        let at = index
+        Library.shared.copy([asset], to: album) { [weak self] ok in
+            guard let self, !ok else { return }
+            // 못 넣었으면 되돌리기 기록에서도 빼고 알림
+            self.history.removeAll { step in
+                if case .filed(let index, let id) = step { return index == at && id == albumID }
+                return false
+            }
+            self.updateChrome()
+            self.toastFailure("앨범에 넣지 못했어요. 이 사진은 미분류에 그대로 있어요")
+        }
         history.append(.filed(index: index, albumID: albumID))
         advance()
     }
@@ -293,7 +304,8 @@ final class SorterViewController: UIViewController {
                 if case .trashed = step { return true }
                 return false
             }
-            self.updateChrome()
+            // 다 본 뒤면 "휴지통에 담은 N장" 안내도 새로
+            if self.index >= self.queue.count { self.showCurrent() } else { self.updateChrome() }
         }
     }
 

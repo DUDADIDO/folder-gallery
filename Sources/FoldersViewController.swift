@@ -89,7 +89,7 @@ final class AlbumCell: UICollectionViewCell {
         placeholder.contentMode = .scaleAspectFit
         card.addSubview(placeholder)
 
-        shade.colors = [UIColor.clear.cgColor, UIColor.black.withAlphaComponent(0.38).cgColor]
+        shade.colors = [UIColor.clear.cgColor, UIColor.black.withAlphaComponent(0.55).cgColor]
         card.layer.addSublayer(shade)
 
         for _ in 0..<4 {
@@ -234,12 +234,17 @@ final class AlbumCell: UICollectionViewCell {
                     tile.isHidden = true
                 }
                 shade.isHidden = false
-                shade.frame = CGRect(x: 0, y: bounds.height * 0.55, width: bounds.width, height: bounds.height * 0.45)
+                shade.frame = CGRect(x: 0, y: bounds.height * 0.4, width: bounds.width, height: bounds.height * 0.6)
                 placeholder.frame = CGRect(x: bounds.midX - 22, y: bounds.midY - 30, width: 44, height: 36)
                 titleLabel.textColor = .white
                 // 순정처럼 왼쪽 아래에 흰 이름
                 titleLabel.frame = titleFrame
             }
+            // 밝은 표지 위에서도 읽히게
+            titleLabel.layer.shadowColor = UIColor.black.cgColor
+            titleLabel.layer.shadowOpacity = isFolder ? 0 : 0.35
+            titleLabel.layer.shadowRadius = 3
+            titleLabel.layer.shadowOffset = .zero
         case .pick:
             placeCard(bounds)
             setCardCorner(max(12, (bounds.width * 0.17).rounded()))
@@ -762,10 +767,15 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
         guard mode == .hidden, unlocked else { return }
         unlocked = false
         if let nav = navigationController, let index = nav.viewControllers.firstIndex(of: self), index > 0 {
+            // 숨긴 앨범에서 띄운 슬라이드쇼·시트도 같이 닫음
+            if nav.presentedViewController != nil { nav.dismiss(animated: false) }
             nav.popToViewController(nav.viewControllers[index - 1], animated: false)
         }
         if isViewLoaded { reload(force: true) }
     }
+
+    /// 숨긴 앨범이 열려 있는지 (앱 전환 화면에서 가릴지 정함)
+    var showsUnlockedHidden: Bool { mode == .hidden && unlocked }
 
     /// 숨긴 앨범 화면을 벗어나면 (뒤로·다른 탭) 그 안에서 연 화면까지 닫고 다시 잠금
     override func viewDidDisappear(_ animated: Bool) {
@@ -802,7 +812,7 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
     private func photoCount(_ folder: Folder, _ snapshot: Snapshot) -> Int {
         if folder.isGroup {
             var total = 0
-            for album in snapshot.albums(under: folder.id) {
+            for album in snapshot.albums(under: folder.id, skipping: Prefs.hiddenAlbums) {
                 total += snapshot.items[album.id]?.count ?? 0
             }
             return total
@@ -813,7 +823,7 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
     private func newestDate(_ folder: Folder, _ snapshot: Snapshot) -> Date {
         if folder.isGroup {
             var newest = Date.distantPast
-            for album in snapshot.albums(under: folder.id) {
+            for album in snapshot.albums(under: folder.id, skipping: Prefs.hiddenAlbums) {
                 if let date = snapshot.items[album.id]?.first?.creationDate, date > newest { newest = date }
             }
             return newest
@@ -876,6 +886,7 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
             var list = snapshot.autoFolders.filter { hidden.contains($0.id) }
             list.append(contentsOf: snapshot.nodes.values.filter { hidden.contains($0.id) }
                 .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending })
+            list = sorted(list, snapshot)
             return [Group(title: "", folders: list, isAuto: false)]
         }
     }
@@ -886,7 +897,7 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
             var result: [PHAsset] = []
             // 열었을 때 안 보이는 앨범(숨김 목록)은 카드에도 안 나오게
             let excluded = options.excludedIDs?() ?? []
-            for album in snapshot.albums(under: folder.id) where !excluded.contains(album.id) {
+            for album in snapshot.albums(under: folder.id, skipping: excluded.union(Prefs.hiddenAlbums)) {
                 if let cover = snapshot.cover(album.id) { result.append(cover) }
                 if result.count == 4 { break }
             }
@@ -898,7 +909,7 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
 
     private func countText(_ folder: Folder, _ snapshot: Snapshot) -> String {
         if folder.isGroup {
-            let excluded = options.excludedIDs?() ?? []
+            let excluded = (options.excludedIDs?() ?? []).union(Prefs.hiddenAlbums)
             return String(snapshot.children[folder.id]?.filter { !excluded.contains($0) }.count ?? 0)
         }
         // 켤 때의 임시 목록(자동 분류)은 장수를 모름: 전체 목록이 온 뒤에 (틀린 숫자를 보이지 않게)
@@ -953,7 +964,8 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
             showMessage("사진을 앨범으로 나눠 보여 주려면 사진 접근 권한이 필요해요.\n설정 › 사진에서 '전체 접근'을 골라 주세요.",
                         button: "설정 열기") { [weak self] in self?.openSettings() }
         case .notDetermined:
-            showMessage("사진 접근을 허용해 주세요.", button: nil, action: nil)
+            // iOS 가 묻는 창이 떠 있는 동안은 아무 말도 하지 않음 (순정)
+            showMessage("", button: nil, action: nil)
         default:
             messageView.isHidden = true
         }
@@ -1117,6 +1129,13 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
         navigationController?.pushViewController(next, animated: true)
     }
 
+    private func indexPath(forFolderID id: String) -> IndexPath? {
+        for (section, group) in groups.enumerated() {
+            if let item = group.folders.firstIndex(where: { $0.id == id }) { return IndexPath(item: item, section: section) }
+        }
+        return nil
+    }
+
     /// 확대 전환이 시작하고 돌아올 자리 (그 앨범 카드)
     private func cardView(forFolderID id: String) -> UIView? {
         for (section, group) in groups.enumerated() {
@@ -1168,12 +1187,12 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
         guard !isPicking, let indexPath = indexPaths.first, let folder = folder(at: indexPath) else { return nil }
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
             guard let self else { return nil }
-            return UIMenu(children: self.menuElements(for: folder, at: indexPath))
+            return UIMenu(children: self.menuElements(for: folder))
         }
     }
 
     /// 순정 iOS 27 의 앨범 카드 메뉴 짜임: [이름 · 사진 추가] / [슬라이드쇼 · 삭제] / 우리 앱만의 [폴더로 이동 · 숨기기]
-    private func menuElements(for folder: Folder, at indexPath: IndexPath) -> [UIMenuElement] {
+    private func menuElements(for folder: Folder) -> [UIMenuElement] {
         if folder.isVirtual {
             // 가상 앨범·폴더: 사진 앱에 없어서 이름 변경·삭제·폴더 이동은 없음. 쓰는 쪽 메뉴만
             return options.extraMenu?(folder) ?? []
@@ -1193,11 +1212,11 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
         if !folder.isGroup {
             if !folder.isAuto, folder.albumID != nil {
                 top.append(UIAction(title: "사진 추가", image: UIImage(systemName: "plus")) { [weak self] _ in
-                    self?.open(at: indexPath, then: .addPhotos)
+                    self?.open(folder.id, then: .addPhotos)
                 })
             }
             middle.append(UIAction(title: "슬라이드쇼 시작", image: UIImage(systemName: "play.rectangle")) { [weak self] _ in
-                self?.open(at: indexPath, then: .slideshow)
+                self?.open(folder.id, then: .slideshow)
             })
         }
         if !folder.isAuto {
@@ -1217,7 +1236,11 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
                     Library.shared.moveCollection(folder.id, into: Snapshot.top)
                 })
             }
-            let lists = snapshot.nodes.values.filter { $0.isGroup && !$0.isVirtual && $0.id != folder.id && $0.id != parent }
+            // 숨긴 폴더 이름은 여기 나오지 않게 (숨긴 앨범 화면에서는 이미 Face ID 를 거쳤으니 그대로)
+            let hidden = mode == .hidden ? [] : snapshot.hiddenIDs
+            let lists = snapshot.nodes.values.filter {
+                $0.isGroup && !$0.isVirtual && $0.id != folder.id && $0.id != parent && !hidden.contains($0.id)
+            }
                 .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
             for list in lists {
                 targets.append(UIAction(title: list.title, image: UIImage(systemName: "folder")) { [weak self] _ in
@@ -1258,11 +1281,11 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
     /// 메뉴에서 고른 동작을 앨범을 연 뒤에 실행
     private var pendingOpenAction: GridViewController.OpenAction?
 
-    private func open(at indexPath: IndexPath, then action: GridViewController.OpenAction) {
-        pendingOpenAction = action
-        // 메뉴가 다 닫힌 뒤 카드에서 열리게
+    private func open(_ folderID: String, then action: GridViewController.OpenAction) {
+        // 메뉴가 다 닫힌 뒤 카드에서 열리게. 그사이 목록이 바뀌었을 수 있어 자리는 그때 찾음
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            guard let self else { return }
+            guard let self, let indexPath = self.indexPath(forFolderID: folderID) else { return }
+            self.pendingOpenAction = action
             self.collectionView(self.collectionView, didSelectItemAt: indexPath)
         }
     }
@@ -1475,7 +1498,8 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
             items.append(UIBarButtonItem(image: UIImage(systemName: "plus"), menu: UIMenu(children: [newAlbum, newFolder])))
         }
         // 아이패드: 오른쪽 끝에 검색 (순정 모음 화면 [⋯][검색])
-        if traitCollection.isWide, mode == .top {
+        // (좁은 창에서도: 아이패드에는 검색 탭이 없음)
+        if traitCollection.userInterfaceIdiom == .pad, mode == .top {
             items.insert(UIBarButtonItem(image: UIImage(systemName: "magnifyingglass"), primaryAction: UIAction { [weak self] _ in
                 guard let self else { return }
                 let search = SearchViewController()
@@ -1484,6 +1508,7 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
                     self.navigationController?.pushViewController(GridViewController(folder: folder), animated: true)
                 }
                 let nav = UINavigationController(rootViewController: search)
+                nav.delegate = PhotoNavigationDelegate.shared
                 nav.modalPresentationStyle = .fullScreen
                 self.present(nav, animated: true)
             }), at: 0)

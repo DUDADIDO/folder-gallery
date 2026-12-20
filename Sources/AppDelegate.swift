@@ -46,7 +46,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
             nav.delegate = PhotoNavigationDelegate.shared
         }
 
+        Prefs.keepsViewed = true
         let tabs = UITabBarController()
+        self.mainNavs = [libraryNav, albumsNav, unsortedNav]
         if #available(iOS 26.0, *) {
             // 순정 iOS 27 처럼 탭 막대 오른쪽에 따로 떨어진 둥근 검색 버튼 (search 역할 탭)
             func tab(_ nav: UINavigationController, _ id: String) -> UITab {
@@ -57,6 +59,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
                 controller.onOpenFolder = { id in self?.openFolder(id) }
                 let nav = TopStyledNavigationController(rootViewController: controller)
                 nav.navigationBar.prefersLargeTitles = true
+                nav.delegate = PhotoNavigationDelegate.shared
                 return nav
             }
             search.automaticallyActivatesSearch = true
@@ -84,15 +87,78 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
         }
         // 순정: 마지막에 보던 탭으로 (처음이면 보관함)
         let saved = UserDefaults.standard.object(forKey: "lastSelectedTab") as? Int ?? 0
-        tabs.selectedIndex = min(max(0, saved), 2)
+        let start = min(max(0, saved), 2)
+        if #available(iOS 26.0, *), tabs.tabs.indices.contains(start) {
+            tabs.selectedTab = tabs.tabs[start]
+        } else {
+            tabs.selectedIndex = start
+        }
         tabs.delegate = self
         self.tabs = tabs
-        self.mainNavs = [libraryNav, albumsNav, unsortedNav]
         self.libraryGrid = library
         window.rootViewController = tabs
         window.makeKeyAndVisible()
         self.window = window
         Library.shared.start()
+        reopenLastPhoto()
+    }
+
+    // MARK: 끄기 전에 보던 사진 (순정 iOS 27: 사진을 연 채 앱이 꺼졌으면 그 사진으로. 사진을 안 열었으면 첫 화면)
+
+    /// 뒤로 갈 때마다 지금 보는 사진을 적어 둠. 사진을 안 열었으면 지움
+    private func rememberOpenPhoto() {
+        Prefs.lastOpenPhoto = nil
+        guard let nav = mainNavs.first(where: { $0.viewControllers.last is ViewerViewController && $0.viewIfLoaded?.window != nil }),
+              let viewer = nav.viewControllers.last as? ViewerViewController, !viewer.visibleAssetID.isEmpty else { return }
+        // 숨긴 앨범 안에서 보던 사진은 남기지 않음
+        let screens = nav.viewControllers
+        if screens.contains(where: { ($0 as? FoldersViewController)?.showsUnlockedHidden == true }) { return }
+        let folder = (screens.dropLast().last as? GridViewController)?.folderID ?? "all"
+        guard !Library.shared.snapshot.hiddenIDs.contains(folder) else { return }
+        Prefs.lastOpenPhoto = [folder, viewer.visibleAssetID, String(Date().timeIntervalSince1970)]
+    }
+
+    private var reopenToken: NSObjectProtocol?
+
+    private func reopenLastPhoto() {
+        guard let saved = Prefs.lastOpenPhoto, saved.count == 3 else { return }
+        Prefs.lastOpenPhoto = nil
+        // 순정: 8분 넘게 지났으면 첫 화면 (아래 sceneWillEnterForeground 와 같은 기준)
+        guard let at = TimeInterval(saved[2]), Date().timeIntervalSince1970 - at <= 480 else { return }
+        let folderID = saved[0], photo = saved[1]
+        let tried = Date()
+        let attempt: () -> Bool = { [weak self] in
+            guard let self, let tabs = self.tabs, self.mainNavs.count == 3 else { return true }
+            // 그 사이 다른 화면을 열었거나 너무 늦었으면 그만둠
+            if Date().timeIntervalSince(tried) > 10 { return true }
+            if self.mainNavs.contains(where: { $0.viewControllers.count > 1 && !(($0.topViewController as? GridViewController)?.folderID == folderID) }) { return true }
+            let snapshot = Library.shared.snapshot
+            if let root = [self.mainNavs[0], self.mainNavs[2]].first(where: { ($0.viewControllers.first as? GridViewController)?.folderID == folderID }),
+               let grid = root.viewControllers.first as? GridViewController {
+                guard grid.isListReady else { grid.loadViewIfNeeded(); return false }
+                tabs.select(navigation: root)
+                _ = grid.reopen(assetID: photo)
+                return true
+            }
+            guard !snapshot.hiddenIDs.contains(folderID) else { return true }
+            guard let folder = snapshot.folders.first(where: { $0.id == folderID }), !snapshot.isProvisional(folderID) else { return false }
+            let albums = self.mainNavs[1]
+            tabs.select(navigation: albums)
+            let grid = GridViewController(folder: folder)
+            albums.pushViewController(grid, animated: false)
+            albums.view.layoutIfNeeded()
+            _ = grid.reopen(assetID: photo)
+            return true
+        }
+        if attempt() { return }
+        reopenToken = NotificationCenter.default.addObserver(forName: Library.didChange, object: nil, queue: .main) { [weak self] _ in
+            // 격자가 같은 알림으로 목록을 먼저 받게 한 박자 뒤
+            DispatchQueue.main.async {
+                guard let self, let token = self.reopenToken, attempt() else { return }
+                NotificationCenter.default.removeObserver(token)
+                self.reopenToken = nil
+            }
+        }
     }
 
     private weak var tabs: UITabBarController?
@@ -105,10 +171,48 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
         if let index = mainNavs.firstIndex(where: { $0 === viewController }) {
             UserDefaults.standard.set(index, forKey: "lastSelectedTab")
         }
+        lockHidden(except: viewController)
+    }
+
+    /// UITab 으로 꾸린 탭 막대(iOS 18+)는 위가 아니라 이쪽이 불림
+    @available(iOS 18.0, *)
+    func tabBarController(_ tabBarController: UITabBarController, didSelectTab selectedTab: UITab, previousTab: UITab?) {
+        let ids = ["library", "albums", "unsorted"]
+        if let index = ids.firstIndex(of: selectedTab.identifier) {
+            UserDefaults.standard.set(index, forKey: "lastSelectedTab")
+        }
+        lockHidden(except: ids.firstIndex(of: selectedTab.identifier).map { mainNavs[$0] })
+    }
+
+    /// 다른 탭으로 가면 열려 있던 숨긴 앨범을 닫고 다시 잠금
+    private func lockHidden(except current: UIViewController?) {
+        for nav in mainNavs where nav !== current {
+            for screen in nav.viewControllers { (screen as? FoldersViewController)?.lock() }
+        }
+    }
+
+    // MARK: 앱 전환 화면 가리개 (숨긴 앨범이 열려 있을 때만)
+
+    private var shield: UIView?
+
+    func sceneWillResignActive(_ scene: UIScene) {
+        let open = mainNavs.contains { $0.viewControllers.contains { ($0 as? FoldersViewController)?.showsUnlockedHidden == true } }
+        guard open, shield == nil, let window else { return }
+        let cover = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterial))
+        cover.frame = window.bounds
+        cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        window.addSubview(cover)
+        shield = cover
+    }
+
+    func sceneDidBecomeActive(_ scene: UIScene) {
+        shield?.removeFromSuperview()
+        shield = nil
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {
         backgroundedAt = Date()
+        rememberOpenPhoto()
     }
 
     /// 순정 PXKitSettings.viewResetTimeoutDuration: 백그라운드에 8분(480초) 넘게 있다 돌아오면
@@ -157,8 +261,8 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
 
     private func refreshSidebarAlbums() {
         guard #available(iOS 26.0, *), let tabs = sidebarTabs else { return }
-        let folders = Library.shared.snapshot.folders.filter { !$0.isGroup && !Prefs.hiddenAlbums.contains($0.id) }
-        let ids = folders.map(\.id)
+        let folders = Library.shared.snapshot.folders.filter { !$0.isGroup && !Library.shared.snapshot.hiddenIDs.contains($0.id) }
+        let ids = folders.map { $0.id + "|" + $0.title }
         guard ids != sidebarIDs else { return }
         sidebarIDs = ids
         // 앨범 묶음은 비어 있으면 넣지 않음 (빈 묶음은 UIKit 이 받지 않음)
@@ -184,14 +288,11 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
 
     private func openFolder(_ id: String) {
         guard let folder = Library.shared.snapshot.folders.first(where: { $0.id == id }),
-              let tabs = window?.rootViewController as? UITabBarController,
-              let albums = tabs.viewControllers?.compactMap({ $0 as? UINavigationController })
-                .first(where: { $0.viewControllers.first is FoldersViewController }) else { return }
-        if #available(iOS 18.0, *), let albumsTab = tabs.tabs.first(where: { $0.identifier == "albums" }) {
-            tabs.selectedTab = albumsTab
-        } else if let index = tabs.viewControllers?.firstIndex(where: { $0 === albums }) {
-            tabs.selectedIndex = index
-        }
+              !Library.shared.snapshot.hiddenIDs.contains(id),
+              let tabs, mainNavs.count > 1 else { return }
+        // UITab 으로 꾸리면 tabs.viewControllers 가 비어 있으므로 우리가 들고 있는 것을 씀
+        let albums = mainNavs[1]
+        tabs.select(navigation: albums)
         albums.popToRootViewController(animated: false)
         albums.pushViewController(GridViewController(folder: folder), animated: true)
     }

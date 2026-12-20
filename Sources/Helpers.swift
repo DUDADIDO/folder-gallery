@@ -115,6 +115,19 @@ enum Prefs {
         set { defaults.set(newValue, forKey: "libraryShowsScreenshots") }
     }
 
+    /// 보관함을 '추가됨'(보관함에 들어온 순) 으로 볼지. 꺼져 있으면 '캡처됨'(찍은 날짜 순)
+    static var libraryByAdded: Bool {
+        get { defaults.bool(forKey: "libraryByAdded") }
+        set { defaults.set(newValue, forKey: "libraryByAdded") }
+    }
+
+    /// 최근 확인한 사진의 ID (새것이 앞). 켠 앱(갤러리)에서만 기록
+    static var keepsViewed = false
+    static var viewed: [String] {
+        get { defaults.stringArray(forKey: "viewedAssets") ?? [] }
+        set { defaults.set(Array(newValue.prefix(100)), forKey: "viewedAssets") }
+    }
+
     static var gridColumns: Int {
         get { defaults.integer(forKey: "gridColumns") }
         set { defaults.set(newValue, forKey: "gridColumns") }
@@ -127,6 +140,12 @@ enum Prefs {
             return value > 0 ? value : (UIDevice.current.userInterfaceIdiom == .pad ? 5 : 3)   // 순정 iOS 27 앨범 기본 3칸 (아이패드 5칸)
         }
         set { defaults.set(newValue, forKey: "albumGridColumns") }
+    }
+
+    /// 끄기 전에 열려 있던 사진: [폴더 ID, 사진 ID, 시각]
+    static var lastOpenPhoto: [String]? {
+        get { defaults.stringArray(forKey: "lastOpenPhoto") }
+        set { defaults.set(newValue, forKey: "lastOpenPhoto") }
     }
 
     /// 최신 항목 순으로 보는 앨범 ID (나머지는 순정처럼 오래된 항목 순)
@@ -450,13 +469,18 @@ enum Sharer {
         let options = PHAssetResourceRequestOptions()
         options.isNetworkAccessAllowed = true
         let ok = Flag()
+        let moved = Flag()
         let done = DispatchSemaphore(value: 0)
+        options.progressHandler = { _ in moved.on = true }
         PHAssetResourceManager.default().writeData(for: resource, toFile: url, options: options) { error in
             ok.on = (error == nil)
             done.signal()
         }
-        // iCloud 에만 있는 원본을 못 받아 오면 끝없이 기다리지 않게
-        if done.wait(timeout: .now() + 120) == .timedOut { return nil }
+        // iCloud 에만 있는 원본을 못 받아 오면 끝없이 기다리지 않게: 2분 동안 조금도 못 받았을 때만 포기 (큰 영상은 오래 걸림)
+        while done.wait(timeout: .now() + 120) == .timedOut {
+            guard moved.on else { return nil }
+            moved.on = false
+        }
         return ok.on ? url : nil
     }
 }
@@ -592,6 +616,27 @@ final class AddToAlbumActivity: UIActivity {
         // 공유 시트가 다 닫힌 뒤 앨범 고르기를 띄움
         let action = self.action
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { action() }
+    }
+}
+
+extension UITabBarController {
+    /// 탭마다의 내비게이션. iOS 18 부터 UITab 으로 꾸리면 viewControllers 가 비어 있어서 탭에서 꺼냄
+    var tabNavigations: [UINavigationController] {
+        if #available(iOS 18.0, *), !tabs.isEmpty {
+            return tabs.filter { !($0 is UISearchTab) && !($0 is UITabGroup) }.compactMap { $0.viewController as? UINavigationController }
+        }
+        return (viewControllers ?? []).compactMap { $0 as? UINavigationController }
+    }
+
+    /// 그 내비게이션이 든 탭으로
+    func select(navigation: UINavigationController) {
+        if #available(iOS 18.0, *), let tab = tabs.first(where: {
+            !($0 is UISearchTab) && !($0 is UITabGroup) && $0.viewController === navigation
+        }) {
+            selectedTab = tab
+        } else if let index = viewControllers?.firstIndex(where: { $0 === navigation }) {
+            selectedIndex = index
+        }
     }
 }
 

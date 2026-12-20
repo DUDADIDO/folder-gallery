@@ -61,13 +61,23 @@ struct Snapshot {
         covers[id] ?? items[id]?.first
     }
 
-    /// 폴더 안(하위 폴더 포함)의 앨범들
-    func albums(under id: String) -> [Folder] {
+    /// 숨긴 앨범과, 숨긴 폴더 안에 든 것 모두 (검색·메뉴·사이드바처럼 Face ID 를 거치지 않는 곳에서 뺌)
+    var hiddenIDs: Set<String> {
+        var result = Prefs.hiddenAlbums
+        var queue = Array(result)
+        while let id = queue.popLast() {
+            for child in children[id] ?? [] where result.insert(child).inserted { queue.append(child) }
+        }
+        return result
+    }
+
+    /// 폴더 안(하위 폴더 포함)의 앨범들. skipping 에 든 앨범·폴더는 그 안까지 건너뜀
+    func albums(under id: String, skipping: Set<String> = []) -> [Folder] {
         var result: [Folder] = []
-        for child in children[id] ?? [] {
+        for child in children[id] ?? [] where !skipping.contains(child) {
             guard let node = nodes[child] else { continue }
             if node.isGroup {
-                result.append(contentsOf: albums(under: child))
+                result.append(contentsOf: albums(under: child, skipping: skipping))
             } else {
                 result.append(node)
             }
@@ -626,7 +636,7 @@ final class Library: NSObject, PHPhotoLibraryChangeObserver {
         add("saved", "저장한 사진", "square.and.arrow.down", AssetList.make(saved))
         add("recordings", "화면 녹화", "record.circle", AssetList.make(recordings), always: false)
         // 동영상·즐겨찾기는 사진 앱에서 바로 (예전처럼 앨범에 넣었는지와 상관없이 전부)
-        add("videos", "동영상", "video", system.videos, always: false)
+        add("videos", "비디오", "video", system.videos, always: false)
         add("favorites", "즐겨찾기", "heart", system.favorites, always: false)
         items["all"] = system.all.list                // 보관함 탭
         items["unsorted"] = AssetList.make(unsorted)  // 미분류 탭
@@ -720,9 +730,11 @@ final class Library: NSObject, PHPhotoLibraryChangeObserver {
 
     /// 옮기기 — 대상 앨범에 넣고, 앨범에서 온 거면 원래 앨범에서 뺌(사진은 안 지워짐)
     func move(_ assets: [PHAsset], to album: PHAssetCollection, from source: PHAssetCollection?, completion: ((Bool) -> Void)? = nil) {
+        // 컴퓨터에서 동기화한 앨범 등은 iOS 가 받지 않음 (그냥 넣으면 앱이 죽음)
+        guard album.canPerform(.addContent) else { completion?(false); return }
         change({
             PHAssetCollectionChangeRequest(for: album)?.addAssets(assets as NSArray)
-            if let source, source.localIdentifier != album.localIdentifier {
+            if let source, source.canPerform(.removeContent), source.localIdentifier != album.localIdentifier {
                 PHAssetCollectionChangeRequest(for: source)?.removeAssets(assets as NSArray)
             }
         }, completion: completion)
@@ -730,6 +742,7 @@ final class Library: NSObject, PHPhotoLibraryChangeObserver {
 
     /// 복사 — 원래 자리는 그대로 두고 대상 앨범에도 넣음 (파일이 늘지는 않음)
     func copy(_ assets: [PHAsset], to album: PHAssetCollection, completion: ((Bool) -> Void)? = nil) {
+        guard album.canPerform(.addContent) else { completion?(false); return }
         change({ PHAssetCollectionChangeRequest(for: album)?.addAssets(assets as NSArray) }, completion: completion)
     }
 
@@ -745,6 +758,15 @@ final class Library: NSObject, PHPhotoLibraryChangeObserver {
     /// 찍은 날짜·시간 바꾸기 (정보 화면의 '조정'). iOS 가 확인 창을 한 번 띄움
     func setCreationDate(_ asset: PHAsset, _ date: Date, completion: ((Bool) -> Void)? = nil) {
         change({ PHAssetChangeRequest(for: asset).creationDate = date }, completion: completion)
+    }
+
+    /// 여러 장의 날짜를 같은 만큼 옮김. 날짜가 없던 사진은 missing 으로
+    func shiftCreationDates(_ assets: [PHAsset], by delta: TimeInterval, missing: Date, completion: ((Bool) -> Void)? = nil) {
+        change({
+            for asset in assets {
+                PHAssetChangeRequest(for: asset).creationDate = asset.creationDate?.addingTimeInterval(delta) ?? missing
+            }
+        }, completion: completion)
     }
 
     /// 가리기 (순정의 "가리기": 가려진 항목으로 옮겨져 보관함에서 안 보임)
@@ -817,6 +839,10 @@ final class Library: NSObject, PHPhotoLibraryChangeObserver {
         change({ PHAssetChangeRequest(for: asset).location = location }, completion: completion)
     }
 
+    func setLocation(_ assets: [PHAsset], _ location: CLLocation, completion: ((Bool) -> Void)? = nil) {
+        change({ for asset in assets { PHAssetChangeRequest(for: asset).location = location } }, completion: completion)
+    }
+
     /// 앨범 만들기. container 가 폴더면 그 안에 만듦
     func createAlbum(title: String, in container: String = Snapshot.top, adding assets: [PHAsset] = [],
                      from source: PHAssetCollection? = nil, completion: ((Bool) -> Void)? = nil) {
@@ -869,6 +895,7 @@ final class Library: NSObject, PHPhotoLibraryChangeObserver {
 
     /// 앨범에서만 빼기 (사진은 남음)
     func remove(_ assets: [PHAsset], from album: PHAssetCollection, completion: ((Bool) -> Void)? = nil) {
+        guard album.canPerform(.removeContent) else { completion?(false); return }
         change({ PHAssetCollectionChangeRequest(for: album)?.removeAssets(assets as NSArray) }, completion: completion)
     }
 
@@ -1338,9 +1365,19 @@ final class ThumbTable {
     }
 
     /// 칸의 그림이 새로 적힘 (뒤 스레드에서 부름)
-    var onWrite: ((Int) -> Void)?
-    /// 지워진 사진의 칸이 다른 사진에 다시 쓰임 (뒤 스레드에서 부름). 그 칸 번호로 기억해 둔 것은 다른 사진임
-    var onReuse: ((Int) -> Void)?
+    /// 격자마다 하나씩 있으므로 모두에게 (하나만 기억하면 나중에 연 앨범 격자가 보관함 격자의 알림을 가로챔)
+    private let viewers = NSHashTable<GridMetalView>.weakObjects()   // 메인 스레드만
+    func add(_ viewer: GridMetalView) { viewers.add(viewer) }
+
+    /// 칸이 새로 적힘. reused 면 지워진 사진의 칸이 다른 사진에 다시 쓰인 것 (그 번호로 기억해 둔 것은 다른 사진임)
+    private func tellViewers(_ slot: Int, reused: Bool) {
+        DispatchQueue.main.async {
+            for viewer in self.viewers.allObjects {
+                viewer.slotWritten(slot)
+                if reused { viewer.slotReused(slot) }
+            }
+        }
+    }
 
     /// 바로 그릴 수 있는 그림 (없으면 nil). 메인 스레드에서
     func image(_ name: String) -> UIImage? {
@@ -1429,13 +1466,14 @@ final class ThumbTable {
                 lock.unlock()
             }
         }
-        onWrite?(slot)
-        if reusedSlot { onReuse?(slot) }
+        // 적는 사이 메인이 옛 화소로 만든 그림이 있으면 버림
+        images.removeObject(forKey: NSNumber(value: slot))
         lock.lock()
         slots[name] = slot
         unsaved += 1
         let saveNow = unsaved >= 500
         lock.unlock()
+        tellViewers(slot, reused: reusedSlot)
         if saveNow { save() }
     }
 
@@ -1656,7 +1694,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
     private var stockMissing = Set<Int>()   // 표에 없던 것 (다시 읽지 않음)
     private var stockQueued = Set<Int>()
     private let stockSyncLimit = 60   // 한 장 0.3ms 안팎 → 한 프레임 약 18ms 까지
-    private func fillStockSync(_ tiles: [Tile], scale: Float, device: MTLDevice) {
+    private func fillStockSync(_ tiles: [Tile], scale: Float, device: MTLDevice, limit: Int) {
         guard let assetAt, !StockThumbs.shared.sides.isEmpty else { return }
         var bySide: [Int: [(slot: Int, asset: PHAsset)]] = [:]
         var seen = Set<Int>()
@@ -1671,7 +1709,7 @@ final class GridMetalView: MTKView, MTKViewDelegate {
             guard let asset = assetAt(Int(tile.index)) else { continue }
             bySide[side, default: []].append((slot, asset))
         }
-        var budget = stockSyncLimit
+        var budget = limit
         for (side, items) in bySide {
             let now = Array(items.prefix(budget))
             let later = Array(items.dropFirst(now.count))
@@ -1821,34 +1859,30 @@ final class GridMetalView: MTKView, MTKViewDelegate {
         delegate = self
         // 칸 셀이 빠지고 들어오는 것과 같은 프레임에 나오게 (안 그러면 한 프레임 하얗게 번쩍임)
         (layer as? CAMetalLayer)?.presentsWithTransaction = true
-        // 그림이 새로 적힌 칸은 다시 올림
-        ThumbTable.shared.onWrite = { [weak self] slot in
-            DispatchQueue.main.async {
-                guard let self, slot < self.uploaded.count else { return }
-                self.uploaded[slot] = false
-            }
-        }
-        // 칸이 다른 사진에 다시 쓰이면 그 칸 번호로 올려 둔 큰 그림들도 버림 (안 그러면 옛 사진이 보임)
-        ThumbTable.shared.onReuse = { [weak self] slot in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.hi.forget(slot)
-                self.big.forget(slot)
-                self.full.forget(slot)
-                self.stockTiers.values.forEach { $0.forget(slot) }
-                for side in StockThumbs.shared.sides { self.stockMissing.remove(slot &* 4096 &+ side) }
-                self.fullAspect[slot] = nil
-                // 뒤에서 표를 만들며 칸이 한꺼번에 수천 번 다시 쓰일 수 있음 → 다시 그리기는 한 번만
-                // (칸마다 화면 전체를 다시 그리면 메인 스레드가 그것만 하다 멈춘 것처럼 됨)
-                guard !self.slotReusedQueued else { return }
-                self.slotReusedQueued = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                    self.slotReusedQueued = false
-                    self.onSlotReused?()
-                }
-            }
-        }
+        ThumbTable.shared.add(self)
         return true
+    }
+
+    /// 그림이 새로 적힌 칸은 다시 올림
+    func slotWritten(_ slot: Int) {
+        if slot < uploaded.count { uploaded[slot] = false }
+    }
+
+    /// 칸이 다른 사진에 다시 쓰이면 그 칸 번호로 올려 둔 큰 그림들도 버림 (안 그러면 옛 사진이 보임)
+    func slotReused(_ slot: Int) {
+        hi.forget(slot)
+        big.forget(slot)
+        full.forget(slot)
+        stockTiers.values.forEach { $0.forget(slot) }
+        for side in StockThumbs.shared.sides { stockMissing.remove(slot &* 4096 &+ side) }
+        fullAspect[slot] = nil
+        // 뒤에서 표를 만들며 칸이 한꺼번에 수천 번 다시 쓰일 수 있음 → 다시 그리기는 한 번만
+        guard !slotReusedQueued else { return }
+        slotReusedQueued = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            self?.slotReusedQueued = false
+            self?.onSlotReused?()
+        }
     }
 
     /// 그 칸의 40화소 그림을 텍스처에 올려 둠 (이미 올렸으면 아무 일 없음). 올릴 수 없으면 false
@@ -1924,7 +1958,8 @@ final class GridMetalView: MTKView, MTKViewDelegate {
         #if DEBUG
         let fillStart = CACurrentMediaTime()
         #endif
-        fillStockSync(tiles, scale: Float(contentScaleFactor), device: device)
+        // 칸 크기를 바꾸는 중에는 밑 배치가 비쳐 보이므로 한 프레임에 적게 읽음 (60장이면 13ms 안팎이라 프레임을 놓침)
+        fillStockSync(tiles, scale: Float(contentScaleFactor), device: device, limit: emptyClear ? 30 : stockSyncLimit)
         #if DEBUG
         let fillTime = CACurrentMediaTime() - fillStart
         if fillTime > 0.008 { NSLog("GALDBG fill %.1fms tiles %d", fillTime * 1000, tiles.count) }
