@@ -168,6 +168,11 @@ final class Classifier {
                 let mine = Classifier.ownName
                 kept = saved.filter { $0.value.cat != .saved || ($0.value.app != nil && $0.value.app != mine) }
             }
+            // 촬영 정보가 없는 그림까지 카메라로 나눴던 것: 카메라로 나눈 것만 한 번 다시 확인
+            if !UserDefaults.standard.bool(forKey: "classifyFixV4") {
+                UserDefaults.standard.set(true, forKey: "classifyFixV4")
+                kept = kept.filter { $0.value.cat != .camera }
+            }
             cache = kept.merging(cache) { _, new in new }
         }
     }
@@ -292,6 +297,11 @@ final class Classifier {
                 }
             }
             if let by = info.by, by == 1 || by == 2 {
+                // 카메라 표시가 그림에 붙어 있을 때가 있음 → 찍은 흔적이 전혀 없으면 카메라가 아님
+                if !isVideo, let primary, shot(primary) == .nothing {
+                    note("import:by=\(by) no-exif")
+                    return Entry(cat: .saved, app: nil)
+                }
                 return Entry(cat: .camera, app: nil)
             }
             // 3: 다른 앱이 사진 보관함에 직접 저장한 것 (앱 이름이 안 남을 때가 있음). 카메라가 아님
@@ -316,49 +326,59 @@ final class Classifier {
             return Entry(cat: .saved, app: nil)
         }
 
-        if resources.contains(where: { $0.type == .pairedVideo }) {
-            note("rule:live")
+        guard let res = primary else {
+            note("rule:no-file")
+            return Entry(cat: .saved, app: nil)
+        }
+        if let type = UTType(uti), type.conforms(to: .rawImage) {
+            note("rule:raw")
             return Entry(cat: .camera, app: nil)
         }
-        let sub = asset.mediaSubtypes
-        if sub.contains(.photoLive) || sub.contains(.photoHDR) || sub.contains(.photoPanorama) || sub.contains(.photoDepthEffect) {
-            note("rule:photo-subtype")
+        // HEIC·JPEG 는 앱이 저장해도 생기고, Live·HDR·파노라마 표시도 그림에 붙을 수 있음 → 아이폰으로 찍은 정보가 있는지 확인
+        let live = resources.contains { $0.type == .pairedVideo }
+        let kind = live ? "live" : "photo"
+        switch shot(res) {
+        case .iPhone:
+            note("rule:\(kind)-shot")
             return Entry(cat: .camera, app: nil)
+        case .some:
+            note("rule:\(kind)-noshot")
+            return Entry(cat: .saved, app: nil)
+        case nil:
+            // 원본이 기기에 없음(iCloud) → Live 이거나 위치 정보가 있으면 찍은 사진으로 봄
+            note("rule:\(kind)-unread")
+            return Entry(cat: live || asset.location != nil ? .camera : .saved, app: nil)
         }
-        if let type = UTType(uti) {
-            if type.conforms(to: .rawImage) {
-                note("rule:raw")
-                return Entry(cat: .camera, app: nil)
-            }
-            // HEIC 도 앱이 저장하면 생김 (UIImage 로 저장하면 iOS 가 HEIC 로 바꿈) → 촬영 기기가 Apple 인지 확인
-            if type.conforms(to: .heic) || type.conforms(to: .heif), let res = primary {
-                if let apple = jpegMadeByApple(res) {
-                    note(apple ? "rule:heic-apple" : "rule:heic-other")
-                    return Entry(cat: apple ? .camera : .saved, app: nil)
-                }
-                note("rule:heic-unread")
-                return Entry(cat: asset.location != nil ? .camera : .saved, app: nil)
-            }
-            if type.conforms(to: .jpeg), let res = primary {
-                if let apple = jpegMadeByApple(res) {
-                    note(apple ? "rule:jpeg-apple" : "rule:jpeg-other")
-                    return Entry(cat: apple ? .camera : .saved, app: nil)
-                }
-                // 원본이 기기에 없음(iCloud) → 위치 정보가 있으면 찍은 사진으로 봄
-                note("rule:jpeg-unread")
-                return Entry(cat: asset.location != nil ? .camera : .saved, app: nil)
-            }
-        }
-        note("rule:other-saved")
-        return Entry(cat: .saved, app: nil)
     }
 
-    /// JPEG·HEIC 앞부분만 읽어 촬영 기기 제조사가 Apple 인지 확인. 못 읽으면 nil
-    private func jpegMadeByApple(_ resource: PHAssetResource) -> Bool? {
+    /// 파일에 남은 촬영 흔적
+    private enum Shot {
+        case iPhone    // Apple 기기 + 노출·렌즈 정보
+        case partial   // 둘 중 하나만 (다른 카메라, 기기 이름만 남은 그림)
+        case nothing   // 아무것도 없음 (그림·저장한 사진)
+    }
+
+    /// 사진 파일에서 촬영 흔적을 찾음. 원본이 기기에 없어 못 읽으면 nil
+    private func shot(_ resource: PHAssetResource) -> Shot? {
+        // 아이폰 카메라는 HEIC·JPEG·RAW 로만 저장함 (PNG·GIF·WebP 는 그림)
+        if let type = UTType(resource.uniformTypeIdentifier), type.conforms(to: .image) {
+            if type.conforms(to: .rawImage) { return .iPhone }
+            guard type.conforms(to: .jpeg) || type.conforms(to: .heic) || type.conforms(to: .heif) else { return .nothing }
+        }
+        // 보통은 앞부분이면 충분함. 못 찾았는데 뒤가 더 있으면 끝까지 읽음 (정보가 뒤쪽에 있는 파일)
+        let head = read(resource, limit: 256 * 1024)
+        if let found = head.shot, found == .iPhone || head.whole { return found }
+        guard !head.whole else { return nil }
+        let all = read(resource, limit: 64 * 1024 * 1024)
+        return all.whole ? all.shot : nil
+    }
+
+    /// whole: 파일을 끝까지 다 읽었음
+    private func read(_ resource: PHAssetResource, limit: Int) -> (shot: Shot?, whole: Bool) {
         let options = PHAssetResourceRequestOptions()
         options.isNetworkAccessAllowed = false
-        let limit = 256 * 1024
         let buffer = Box(Data())
+        let whole = Box(false)
         let bufferLock = NSLock()
         let done = DispatchSemaphore(value: 0)
 
@@ -369,7 +389,11 @@ final class Classifier {
             let reached = before < limit && buffer.value.count >= limit
             bufferLock.unlock()
             if reached { done.signal() }
-        }, completionHandler: { _ in
+        }, completionHandler: { error in
+            bufferLock.lock()
+            // 한도를 넘겨 버린 조각이 없을 때만 다 읽은 것
+            whole.value = error == nil && buffer.value.count < limit
+            bufferLock.unlock()
             done.signal()
         })
         _ = done.wait(timeout: .now() + 4)
@@ -377,12 +401,17 @@ final class Classifier {
 
         bufferLock.lock()
         let data = buffer.value
+        let finished = whole.value
         bufferLock.unlock()
         guard !data.isEmpty,
               let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return nil }
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return (nil, finished) }
         let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
         let make = (tiff?[kCGImagePropertyTIFFMake] as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
-        return make.caseInsensitiveCompare("Apple") == .orderedSame
+        let apple = make.caseInsensitiveCompare("Apple") == .orderedSame
+        let exposed = [kCGImagePropertyExifExposureTime, kCGImagePropertyExifFNumber, kCGImagePropertyExifISOSpeedRatings,
+                       kCGImagePropertyExifLensModel].contains { exif?[$0] != nil }
+        return (apple && exposed ? .iPhone : apple || exposed ? .partial : .nothing, finished)
     }
 }
