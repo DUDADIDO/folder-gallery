@@ -533,6 +533,8 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
 
     private var titleInBar = false
     private var titleFills = false
+    /// 제목을 막대에 넣기 전에 왼쪽에 있던 단추들
+    private var ownLeftItems: [UIBarButtonItem]?
     /// 창이 화면 폭을 꽉 채움 (왼쪽 위에 창 조절 단추가 없음)
     private var fillsScreen: Bool {
         guard let window = view.window, let screen = window.windowScene?.screen else { return titleFills }
@@ -573,9 +575,12 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
             holder.heightAnchor.constraint(equalToConstant: holder.bounds.height).isActive = true
             let item = UIBarButtonItem(customView: holder)
             item.hidesSharedBackground = true
-            navigationItem.leftBarButtonItem = item
+            // 쓰는 앱이 왼쪽에 둔 단추(사진 정리의 설정)는 제목 옆에 그대로
+            if ownLeftItems == nil { ownLeftItems = navigationItem.leftBarButtonItems ?? [] }
+            navigationItem.leftBarButtonItems = [item] + (ownLeftItems ?? [])
         } else {
-            navigationItem.leftBarButtonItem = nil
+            navigationItem.leftBarButtonItems = ownLeftItems
+            ownLeftItems = nil
         }
         // 큰 제목 자리가 생기거나 없어지므로 맨 위에 있었으면 맨 위에 그대로
         guard let collectionView, collectionView.contentOffset.y <= -collectionView.adjustedContentInset.top + 1 else { return }
