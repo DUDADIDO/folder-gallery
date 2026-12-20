@@ -161,6 +161,189 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
     /// 앨범 결과를 누름 (그 앨범을 엶)
     var onOpenFolder: ((String) -> Void)?
 
+    // MARK: 아이패드 (순정: 지금 화면 위 오른쪽에 검색창만 펼쳐지고, 글자를 치면 결과 화면)
+
+    /// 뒤 화면의 막대를 숨기거나(true) 되돌림
+    var onCover: ((Bool) -> Void)?
+    /// 뒤 화면의 상태 막대 글자색
+    var homeStatusStyle: UIStatusBarStyle = .default
+    /// 글자가 없을 때 검색창 너비 (뒤 화면의 탭 막대와 겹치지 않게)
+    var homeFieldWidth: CGFloat = 309
+    private var phoneLayout: [NSLayoutConstraint] = []
+    private var padLayout: [NSLayoutConstraint] = []
+    private var fieldWidth: NSLayoutConstraint!
+    private var panelWidth: NSLayoutConstraint!
+    private var titleLeading: NSLayoutConstraint!
+    private var selectTrailing: NSLayoutConstraint!
+    /// 창 왼쪽 위 조절 단추가 차지하는 폭 (막대 높이의 빈 뷰로 잼)
+    private let topStrip = UIView()
+    private var controlsInset: CGFloat = 0
+    private let selectButton = UIButton(type: .system)
+    private var selecting = false
+    private lazy var shareItem: UIBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "square.and.arrow.up"), primaryAction: UIAction { [weak self] _ in
+        guard let self, let assets = self.resultsGrid?.selectedAssets, !assets.isEmpty else { return }
+        Sharer.share(assets, from: self, barButtonItem: self.shareItem)
+    })
+    private lazy var countItem = UIBarButtonItem(title: "항목 선택", style: .plain, target: nil, action: nil)
+    private lazy var deleteItem = UIBarButtonItem(image: UIImage(systemName: "trash"), primaryAction: UIAction { [weak self] _ in
+        guard let self, let assets = self.resultsGrid?.selectedAssets, !assets.isEmpty else { return }
+        Library.shared.delete(assets) { [weak self] ok in
+            if ok { self?.setSelecting(false) } else { self?.toastFailure("삭제하지 못했어요") }
+        }
+    })
+    private let outside = UIControl()
+    private let panel = SearchPanel()
+    private let emptyLabel = UILabel()
+    private var floats: Bool {
+        onCover != nil && traitCollection.userInterfaceIdiom == .pad
+    }
+
+    /// 검색 화면을 띄움. 아이패드는 지금 화면을 남긴 채 위에 겹침
+    static func present(_ search: SearchViewController, from host: UIViewController) {
+        let nav = UINavigationController(rootViewController: search)
+        nav.delegate = PhotoNavigationDelegate.shared
+        if search.onCover != nil {
+            nav.modalPresentationStyle = .overFullScreen
+            nav.modalTransitionStyle = .crossDissolve
+            nav.modalPresentationCapturesStatusBarAppearance = true
+            nav.view.backgroundColor = .clear
+            search.onCover?(true)
+        } else {
+            nav.modalPresentationStyle = .fullScreen
+        }
+        host.present(nav, animated: true)
+    }
+
+    override var preferredStatusBarStyle: UIStatusBarStyle { floats && showingRecent ? homeStatusStyle : .default }
+
+    /// 좁은 창 / 넓은 화면 배치를 바꿈
+    private func applyLayout() {
+        let pad = floats
+        NSLayoutConstraint.deactivate(pad ? phoneLayout : padLayout)
+        NSLayoutConstraint.activate(pad ? padLayout : phoneLayout)
+        closeButton.isHidden = pad
+        applyResultMode()
+    }
+
+    /// 글자가 없으면 검색창과 최근 항목 판만, 있으면 흰 바탕의 결과 화면
+    private func applyFloating() {
+        let home = floats && showingRecent
+        view.backgroundColor = home ? .clear : .systemBackground
+        bigTitle.isHidden = home
+        outside.isHidden = !home
+        // 좁은 창: 글자가 없으면 창 단추 옆부터 끝까지, 결과 화면은 제목과 [선택]을 뺀 나머지
+        let width = view.bounds.width
+        let narrow = !traitCollection.isWide
+        let field = home ? (narrow ? min(homeFieldWidth, width - 125) : homeFieldWidth) : (narrow ? min(309, width - 230) : 309)
+        fieldWidth.constant = max(120, field) + 16
+        panelWidth.constant = min(292, field - 16)
+        titleLeading.constant = traitCollection.isWide ? 20 : 16 + controlsInset
+        updateSelectButton()
+        if home {
+            tableView.isHidden = true
+            var rows: [SearchPanel.Row] = []
+            if !viewed.isEmpty { rows.append(.init(title: "최근 확인한 항목", icon: "clock.arrow.circlepath") { [weak self] in self?.openViewed() }) }
+            for text in PhotoSearch.recent.prefix(6) {
+                rows.append(.init(title: text, icon: "clock.arrow.circlepath") { [weak self] in self?.pick(text) })
+            }
+            let clears = !rows.isEmpty
+            for text in panelSuggestions {
+                rows.append(.init(title: text, icon: "magnifyingglass") { [weak self] in self?.pick(text) })
+            }
+            panel.configure(rows: rows, onClear: clears ? { [weak self] in
+                PhotoSearch.recent = []
+                Prefs.viewed = []
+                self?.refreshHome()
+            } : nil)
+            panel.isHidden = rows.isEmpty
+        } else {
+            panel.isHidden = true
+        }
+        setNeedsStatusBarAppearanceUpdate()
+    }
+
+    // MARK: 결과에서 고르기 (순정 [선택])
+
+    private func updateSelectButton() {
+        let photos = !showingRecent && segment.selectedSegmentIndex == 0
+        selectButton.isHidden = !photos
+        selectButton.isEnabled = selecting || resultsGrid?.isEmpty == false
+        var config = selectButton.configuration ?? .plain()
+        config.attributedTitle = selecting ? nil : AttributedString("선택", attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 17, weight: .medium)]))
+        let side: CGFloat = selecting ? 11 : 15
+        config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: side, bottom: 0, trailing: side)
+        // 아이패드: 고르는 중에는 검색창이 비운 오른쪽 끝으로
+        selectTrailing.constant = selecting ? fieldWidth.constant - 8 : -2
+        config.image = selecting ? UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .medium)) : nil
+        selectButton.configuration = config
+        selectButton.accessibilityLabel = selecting ? "완료" : "선택"
+    }
+
+    /// 고르는 동안 (아이폰): 검색창이 숨은 자리까지 결과를 넓힘
+    private var resultsToBottom: NSLayoutConstraint?
+
+    private func setSelecting(_ on: Bool) {
+        guard selecting != on else { return }
+        selecting = on
+        if on { searchBar.resignFirstResponder() }
+        resultsGrid?.setSelecting(on)
+        // 고르는 중에는 검색창 대신 아래 막대 [공유 | 개수 | 휴지통]
+        searchBar.isHidden = on
+        closeButton.isHidden = on || floats
+        segment.isEnabled = !on
+        toolbarItems = [shareItem, .flexibleSpace(), countItem, .flexibleSpace(), deleteItem]
+        updateSelectionBar()
+        if !floats {
+            // 아래 탭 막대가 선택 막대를 덮지 않게
+            resultsToBottom?.isActive = on
+            if #available(iOS 18.0, *) { tabBarController?.setTabBarHidden(on, animated: true) }
+        }
+        navigationController?.setToolbarHidden(!on, animated: true)
+        updateSelectButton()
+    }
+
+    private func updateSelectionBar() {
+        let count = resultsGrid?.selectedAssets.count ?? 0
+        countItem.title = count == 0 ? "항목 선택" : "\(count.formatted())개 선택됨"
+        countItem.tintColor = .label
+        shareItem.isEnabled = count > 0
+        deleteItem.isEnabled = count > 0
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        guard #available(iOS 26.0, *), traitCollection.userInterfaceIdiom == .pad else { return }
+        topStrip.frame = CGRect(x: 0, y: view.safeAreaInsets.top, width: view.bounds.width, height: 54)
+        let clear = topStrip.edgeInsets(for: .safeArea(cornerAdaptation: .horizontal)).left - view.safeAreaInsets.left
+        let inset = clear > 20 ? clear - 4 : 0
+        if abs(inset - controlsInset) > 1 || laidOutWidth != view.bounds.width {
+            controlsInset = inset
+            laidOutWidth = view.bounds.width
+            applyFloating()
+        }
+    }
+    private var laidOutWidth: CGFloat = 0
+
+    private var panelSuggestions: [String] = []
+
+    private func pick(_ text: String) {
+        searchBar.text = text
+        searchBar(searchBar, textDidChange: text)
+    }
+
+    private func openViewed() {
+        searchBar.resignFirstResponder()
+        navigationController?.pushViewController(SearchResultsViewController(title: "최근 확인한 항목", assets: viewed), animated: true)
+    }
+
+    override func traitCollectionDidChange(_ previous: UITraitCollection?) {
+        super.traitCollectionDidChange(previous)
+        if previous?.horizontalSizeClass != traitCollection.horizontalSizeClass {
+            applyLayout()
+            refreshHome()
+        }
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
@@ -169,7 +352,28 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
         bigTitle.text = "검색"
         bigTitle.font = .systemFont(ofSize: 34, weight: .bold)
         bigTitle.translatesAutoresizingMaskIntoConstraints = false
+        outside.frame = view.bounds
+        outside.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        outside.isHidden = true
+        outside.accessibilityLabel = "검색 닫기"
+        outside.addAction(UIAction { [weak self] _ in self?.endSearch() }, for: .touchUpInside)
+        topStrip.isUserInteractionEnabled = false
+        topStrip.backgroundColor = .clear
+        view.addSubview(topStrip)
+        view.addSubview(outside)
         view.addSubview(bigTitle)
+        var select = UIButton.Configuration.plain()
+        if #available(iOS 26.0, *) { select = .glass() }
+        select.cornerStyle = .capsule
+        select.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 15, bottom: 0, trailing: 15)
+        selectButton.configuration = select
+        selectButton.tintColor = .label
+        selectButton.translatesAutoresizingMaskIntoConstraints = false
+        selectButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.setSelecting(!self.selecting)
+        }, for: .primaryActionTriggered)
+        view.addSubview(selectButton)
         segment.translatesAutoresizingMaskIntoConstraints = false
         segment.selectedSegmentIndex = 0
         segment.isHidden = true
@@ -189,6 +393,11 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
         searchBar.placeholder = "보관함 검색…"
         searchBar.searchBarStyle = .minimal
         searchBar.delegate = self
+        // 순정 아이패드 검색 자판에는 위쪽 줄(실행 취소·붙여넣기)이 없음
+        searchBar.searchTextField.inputAssistantItem.leadingBarButtonGroups = []
+        searchBar.searchTextField.inputAssistantItem.trailingBarButtonGroups = []
+        searchBar.autocorrectionType = .no
+        searchBar.spellCheckingType = .no
         searchBar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(searchBar)
         // 검색창 옆 X (순정): 검색을 끝냄
@@ -204,30 +413,75 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
         resultsContainer.translatesAutoresizingMaskIntoConstraints = false
         resultsContainer.isHidden = true
         view.addSubview(resultsContainer)
+        emptyLabel.numberOfLines = 0
+        emptyLabel.textAlignment = .center
+        let emptyText = NSMutableAttributedString(string: "결과 없음\n", attributes: [.font: UIFont.systemFont(ofSize: 22, weight: .bold), .foregroundColor: UIColor.label])
+        emptyText.append(NSAttributedString(string: "새로운 검색을 시도하십시오.", attributes: [.font: UIFont.systemFont(ofSize: 15), .foregroundColor: UIColor.secondaryLabel]))
+        emptyLabel.attributedText = emptyText
+        emptyLabel.isHidden = true
+        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(emptyLabel)
+        panel.isHidden = true
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(panel)
         tableTop = tableView.topAnchor.constraint(equalTo: bigTitle.bottomAnchor, constant: 4)
+        selectTrailing = selectButton.trailingAnchor.constraint(equalTo: searchBar.leadingAnchor, constant: -2)
+        panelWidth = panel.widthAnchor.constraint(equalToConstant: 292)
+        titleLeading = bigTitle.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20)
+        fieldWidth = searchBar.widthAnchor.constraint(equalToConstant: 325)
         NSLayoutConstraint.activate([
-            bigTitle.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 2),
-            bigTitle.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
-            segment.topAnchor.constraint(equalTo: bigTitle.bottomAnchor, constant: 14),
-            segment.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
-            segment.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            segment.heightAnchor.constraint(equalToConstant: 44),
+            emptyLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            emptyLabel.topAnchor.constraint(greaterThanOrEqualTo: segment.bottomAnchor, constant: 16),
+            emptyLabel.centerYAnchor.constraint(equalTo: resultsContainer.centerYAnchor).priority(.defaultHigh),
+            panel.topAnchor.constraint(equalTo: searchBar.bottomAnchor, constant: 2),
+            panel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -22),
+            panelWidth,
+            selectButton.centerYAnchor.constraint(equalTo: bigTitle.centerYAnchor),
+            selectButton.heightAnchor.constraint(equalToConstant: 44),
+            selectButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            panel.bottomAnchor.constraint(lessThanOrEqualTo: view.keyboardLayoutGuide.topAnchor, constant: -8),
             tableTop,
             tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            tableView.bottomAnchor.constraint(equalTo: searchBar.topAnchor),
             resultsContainer.topAnchor.constraint(equalTo: segment.bottomAnchor, constant: 10),
             resultsContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             resultsContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            resultsContainer.bottomAnchor.constraint(equalTo: searchBar.topAnchor),
-            searchBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 4),
-            searchBar.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: 0),
-            searchBar.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: 2),
+            segment.heightAnchor.constraint(equalToConstant: 44),
             closeButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
             closeButton.centerYAnchor.constraint(equalTo: searchBar.centerYAnchor),
             closeButton.widthAnchor.constraint(equalToConstant: 48),
             closeButton.heightAnchor.constraint(equalToConstant: 48),
         ])
+        padLayout = [
+            searchBar.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 22.5),
+            searchBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -2),
+            fieldWidth,
+            bigTitle.centerYAnchor.constraint(equalTo: searchBar.centerYAnchor),
+            titleLeading,
+            selectTrailing,
+            segment.topAnchor.constraint(equalTo: searchBar.centerYAnchor, constant: 59),
+            segment.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            segment.widthAnchor.constraint(equalToConstant: 240),
+            tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            resultsContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ]
+        let resultsAboveField = resultsContainer.bottomAnchor.constraint(equalTo: searchBar.topAnchor)
+        resultsAboveField.priority = .defaultHigh
+        resultsToBottom = resultsContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        phoneLayout = [
+            bigTitle.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 2),
+            bigTitle.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            selectButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            segment.topAnchor.constraint(equalTo: bigTitle.bottomAnchor, constant: 14),
+            segment.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            segment.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            tableView.bottomAnchor.constraint(equalTo: searchBar.topAnchor),
+            resultsAboveField,
+            searchBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 4),
+            searchBar.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: 0),
+            searchBar.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: 2),
+        ]
+        applyLayout()
 
         loadAssets()
         NotificationCenter.default.addObserver(self, selector: #selector(libraryChanged), name: Library.didChange, object: nil)
@@ -265,8 +519,10 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        if navigationController?.isBeingDismissed == true { onCover?(false) }
         // 결과 사진을 열 때는 보기 화면이 제 막대를 씀
         navigationController?.setNavigationBarHidden(false, animated: animated)
+        if selecting { setSelecting(false) }
         returningFromChild = navigationController?.topViewController !== self && navigationController?.viewControllers.contains(self) == true
         if returningFromChild { searchBar.resignFirstResponder() }
     }
@@ -316,6 +572,7 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
             return
         }
         let grid = SearchResultsViewController(title: searchBar.text ?? "", assets: photos)
+        grid.onSelectionChange = { [weak self] in self?.updateSelectionBar() }
         grid.onOpen = { [weak self] in
             guard let self, let text = self.searchBar.text?.trimmingCharacters(in: .whitespaces), !text.isEmpty else { return }
             PhotoSearch.remember(text)
@@ -334,6 +591,8 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
         let photos = searching && segment.selectedSegmentIndex == 0
         resultsContainer.isHidden = !photos
         tableView.isHidden = photos
+        emptyLabel.isHidden = !photos || resultsGrid?.isEmpty == false
+        applyFloating()
     }
 
     // MARK: 첫 화면 (순정: 최근 항목 사진 카드 + 추천 칩)
@@ -378,6 +637,8 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
                 let width = self.tableView.bounds.width
                 self.homeHeader.frame = CGRect(x: 0, y: 0, width: width, height: self.homeHeader.preferredHeight)
                 self.tableView.tableHeaderView = self.homeHeader
+                self.panelSuggestions = hasSuggestion ? [suggestion] : []
+                self.applyFloating()
             }
         }
     }
@@ -387,8 +648,11 @@ final class SearchViewController: UIViewController, UITableViewDataSource, UITab
     func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
         if searchText.trimmingCharacters(in: .whitespaces).isEmpty {
             refreshHome()
+            segment.isHidden = floats || segment.isHidden
+            if floats { applyResultMode() }
         } else {
             tableView.tableHeaderView = nil
+            applyFloating()
         }
         runSearch(after: 0.12)
     }
@@ -501,6 +765,21 @@ final class SearchResultsViewController: UIViewController, UICollectionViewDataS
     private var collectionView: UICollectionView!
     /// 사진을 열 때 (최근 검색에 남기기)
     var onOpen: (() -> Void)?
+    /// 고른 것이 바뀔 때
+    var onSelectionChange: (() -> Void)?
+    private var selecting = false
+
+    var selectedAssets: [PHAsset] {
+        guard isViewLoaded else { return [] }
+        return (collectionView.indexPathsForSelectedItems ?? []).sorted().compactMap { $0.item < assets.count ? assets[$0.item] : nil }
+    }
+
+    func setSelecting(_ on: Bool) {
+        selecting = on
+        for path in collectionView.indexPathsForSelectedItems ?? [] { collectionView.deselectItem(at: path, animated: false) }
+        collectionView.allowsMultipleSelection = on
+        for case let cell as AssetCell in collectionView.visibleCells { cell.selecting = on }
+    }
 
     init(title: String, assets: [PHAsset]) {
         self.assets = assets
@@ -516,6 +795,7 @@ final class SearchResultsViewController: UIViewController, UICollectionViewDataS
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
         navigationItem.largeTitleDisplayMode = .never
+        if traitCollection.userInterfaceIdiom == .pad { navigationItem.style = .browser }
         let layout = UICollectionViewFlowLayout()
         layout.minimumInteritemSpacing = 2
         layout.minimumLineSpacing = 2
@@ -530,8 +810,11 @@ final class SearchResultsViewController: UIViewController, UICollectionViewDataS
         NotificationCenter.default.addObserver(self, selector: #selector(libraryChanged), name: Library.didChange, object: nil)
     }
 
+    var isEmpty: Bool { assets.isEmpty }
+
     /// 결과를 바꿈. 같은 사진들이면 새 값만 받고 다시 그리지 않음 (스크롤이 튀지 않게)
     func update(_ fresh: [PHAsset]) {
+        let selectedIDs = selectedAssets.map(\.localIdentifier)
         let same = fresh.count == assets.count && zip(fresh, assets).allSatisfy { $0.localIdentifier == $1.localIdentifier }
         assets = fresh
         guard isViewLoaded else { return }
@@ -540,7 +823,15 @@ final class SearchResultsViewController: UIViewController, UICollectionViewDataS
                 (collectionView.cellForItem(at: path) as? AssetCell)?.setFavorite(fresh[path.item].isFavorite)
             }
         } else {
+            // 고르던 것은 사진으로 기억해 다시 골라 둠
+            let kept = Set(selecting ? selectedIDs : [])
             collectionView.reloadData()
+            if !kept.isEmpty {
+                for (item, asset) in fresh.enumerated() where kept.contains(asset.localIdentifier) {
+                    collectionView.selectItem(at: IndexPath(item: item, section: 0), animated: false, scrollPosition: [])
+                }
+            }
+            if selecting { onSelectionChange?() }
         }
     }
 
@@ -577,6 +868,7 @@ final class SearchResultsViewController: UIViewController, UICollectionViewDataS
         cell.assetID = id
         cell.spokenAsset = asset
         cell.imageView.image = nil
+        cell.selecting = selecting
         cell.setDuration(asset.mediaType == .video ? asset.duration : nil)
         cell.setFavorite(asset.isFavorite)
         let scale = traitCollection.displayScale
@@ -589,7 +881,12 @@ final class SearchResultsViewController: UIViewController, UICollectionViewDataS
         return cell
     }
 
+    func collectionView(_ collectionView: UICollectionView, didDeselectItemAt indexPath: IndexPath) {
+        onSelectionChange?()
+    }
+
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+        if selecting { onSelectionChange?(); return }
         let viewer = ViewerViewController(list: AssetList.make(assets), index: indexPath.item, folderID: "search",
                                           newestFirst: false, sourceAlbumID: nil)
         onOpen?()
@@ -601,7 +898,7 @@ final class SearchResultsViewController: UIViewController, UICollectionViewDataS
             PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil).enumerateObjects { asset, _, _ in found[asset.localIdentifier] = asset }
             return AssetList.make(ids.compactMap { found[$0] })
         }
-        navigationController?.pushViewController(viewer, animated: true)
+        PhotoNavigationDelegate.push(viewer, on: navigationController, animated: true)
     }
 }
 
@@ -631,6 +928,79 @@ extension SearchViewController: PhotoGridSource {
     func transitionSource(forAssetID id: String, near hint: Int?, reveal: Bool) -> (view: UIView, image: UIImage?)? {
         guard !resultsContainer.isHidden else { return nil }
         return resultsGrid?.transitionSource(forAssetID: id, near: hint, reveal: reveal)
+    }
+}
+
+/// 아이패드 검색창 밑에 뜨는 최근 항목 판 (순정과 같은 유리 판)
+final class SearchPanel: UIView {
+    struct Row { let title: String, icon: String, action: () -> Void }
+    private let stack = UIStackView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        let plate: UIVisualEffectView
+        if #available(iOS 26.0, *) {
+            plate = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
+            plate.cornerConfiguration = .corners(radius: 24)
+        } else {
+            plate = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
+            plate.layer.cornerRadius = 24
+            plate.clipsToBounds = true
+        }
+        plate.frame = bounds
+        plate.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(plate)
+        stack.axis = .vertical
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        plate.contentView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(rows: [Row], onClear: (() -> Void)?) {
+        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let head = UIStackView()
+        let label = UILabel()
+        label.text = "최근 항목"
+        label.font = .systemFont(ofSize: 15, weight: .medium)
+        label.textColor = .secondaryLabel
+        head.addArrangedSubview(label)
+        if let onClear {
+            let clear = UIButton(type: .system, primaryAction: UIAction(title: "지우기") { _ in onClear() })
+            clear.titleLabel?.font = .systemFont(ofSize: 15)
+            clear.setContentHuggingPriority(.required, for: .horizontal)
+            head.addArrangedSubview(clear)
+        }
+        head.heightAnchor.constraint(equalToConstant: 33).isActive = true
+        stack.addArrangedSubview(head)
+        for row in rows {
+            var config = UIButton.Configuration.plain()
+            config.image = UIImage(systemName: row.icon, withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .regular))
+            config.imagePadding = 8
+            config.contentInsets = .zero
+            config.baseForegroundColor = .label
+            config.attributedTitle = AttributedString(row.title, attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 17)]))
+            config.titleLineBreakMode = .byTruncatingTail
+            let button = UIButton(configuration: config, primaryAction: UIAction { _ in row.action() })
+            button.contentHorizontalAlignment = .leading
+            button.heightAnchor.constraint(equalToConstant: 33).isActive = true
+            stack.addArrangedSubview(button)
+        }
+    }
+}
+
+private extension NSLayoutConstraint {
+    func priority(_ value: UILayoutPriority) -> NSLayoutConstraint {
+        priority = value
+        return self
     }
 }
 

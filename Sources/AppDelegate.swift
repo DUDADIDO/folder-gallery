@@ -47,6 +47,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
         }
 
         Prefs.keepsViewed = true
+        PhotoNavigationDelegate.attachesOnDemand = true
         let tabs = UITabBarController()
         self.mainNavs = [libraryNav, albumsNav, unsortedNav]
         if #available(iOS 26.0, *) {
@@ -67,8 +68,20 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
                 // 아이패드 (순정 iOS 27): 위 탭 막대 + 왼쪽 사이드바 단추. 검색은 탭이 아니라 각 화면 오른쪽 위 단추
                 tabs.tabs = [tab(libraryNav, "library"), tab(albumsNav, "albums"), tab(unsortedNav, "unsorted")]
                 tabs.mode = .tabSidebar
+                tabs.sidebar.delegate = self
                 self.sidebarTabs = tabs
                 refreshSidebarAlbums()
+                // 좁은 창에서는 사이드바가 없어 앨범 묶음이 아래 탭으로 나오므로 뺐다가 넓어지면 다시 넣음
+                tabs.registerForTraitChanges([UITraitHorizontalSizeClass.self]) { [weak self] (tabs: UITabBarController, _: UITraitCollection) in
+                    guard let self else { return }
+                    let selected = tabs.selectedTab?.identifier ?? ""
+                    self.sidebarIDs = []
+                    self.refreshSidebarAlbums()
+                    // 묶음 안의 앨범을 보고 있었으면 앨범 탭에서 이어 보임
+                    if tabs.traitCollection.horizontalSizeClass != .regular, selected.hasPrefix("folder:") {
+                        self.openFolder(String(selected.dropFirst("folder:".count)))
+                    }
+                }
                 NotificationCenter.default.addObserver(forName: Library.didChange, object: nil, queue: .main) { [weak self] _ in
                     self?.refreshSidebarAlbums()
                 }
@@ -229,6 +242,14 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
     /// UITab 으로 꾸린 탭 막대(iOS 18+)는 이쪽으로 옴
     @available(iOS 18.0, *)
     func tabBarController(_ tabBarController: UITabBarController, shouldSelectTab tab: UITab) -> Bool {
+        // 순정 아이패드: 사이드바에서 앨범을 고르면 모음(앨범) 탭 안에서 뒤로 단추와 함께 열림
+        if tab.identifier.hasPrefix("folder:") {
+            openFolder(String(tab.identifier.dropFirst("folder:".count)), animated: false)
+            UserDefaults.standard.set(1, forKey: "lastSelectedTab")
+            // 세로에서는 사이드바가 위에 겹쳐 있으므로 닫음
+            if tabBarController.view.bounds.width < tabBarController.view.bounds.height { tabBarController.sidebar.isHidden = true }
+            return false
+        }
         if tab === tabBarController.selectedTab, let vc = tab.viewController {
             reselect(vc)
         }
@@ -262,12 +283,12 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
     private func refreshSidebarAlbums() {
         guard #available(iOS 26.0, *), let tabs = sidebarTabs else { return }
         let folders = Library.shared.snapshot.folders.filter { !$0.isGroup && !Library.shared.snapshot.hiddenIDs.contains($0.id) }
-        let ids = folders.map { $0.id + "|" + $0.title }
+        let ids = folders.map { $0.id + "|" + $0.title } + [tabs.traitCollection.horizontalSizeClass == .regular ? "wide" : "narrow"]
         guard ids != sidebarIDs else { return }
         sidebarIDs = ids
         // 앨범 묶음은 비어 있으면 넣지 않음 (빈 묶음은 UIKit 이 받지 않음)
         var list = tabs.tabs.filter { $0.identifier != "albumGroup" }
-        if !folders.isEmpty {
+        if !folders.isEmpty, tabs.traitCollection.horizontalSizeClass == .regular {
             let children = folders.map { folder -> UITab in
                 // 그 앨범 격자를 오른쪽 넓은 자리에 (순정 사이드바의 앨범처럼)
                 let tab = UITab(title: folder.title, image: UIImage(systemName: folder.isUser ? "rectangle.stack" : folder.symbol),
@@ -286,7 +307,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
         tabs.setTabs(list, animated: false)
     }
 
-    private func openFolder(_ id: String) {
+    private func openFolder(_ id: String, animated: Bool = true) {
         guard let folder = Library.shared.snapshot.folders.first(where: { $0.id == id }),
               !Library.shared.snapshot.hiddenIDs.contains(id),
               let tabs, mainNavs.count > 1 else { return }
@@ -294,7 +315,27 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
         let albums = mainNavs[1]
         tabs.select(navigation: albums)
         albums.popToRootViewController(animated: false)
-        albums.pushViewController(GridViewController(folder: folder), animated: true)
+        albums.pushViewController(GridViewController(folder: folder), animated: animated)
+    }
+}
+
+@available(iOS 18.0, *)
+extension SceneDelegate: UITabBarController.Sidebar.Delegate {
+    /// 순정 사진 앱 사이드바: 줄 높이 47, 그림은 시스템 기본보다 조금 작게
+    func tabBarController(_ tabBarController: UITabBarController, sidebar: UITabBarController.Sidebar,
+                          itemFor request: UITabSidebarItem.Request) -> UITabSidebarItem {
+        let item = UITabSidebarItem(request: request)
+        if case .tab(let tab) = request.content, !(tab is UITabGroup) {
+            var content = item.defaultContentConfiguration()
+            content.imageProperties.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 16.5)
+            content.imageProperties.reservedLayoutSize = CGSize(width: 24, height: 0)
+            content.imageToTextPadding = 11
+            // 돌린 뒤에는 시스템 기본 여백이 달라져서 값을 정해 둠
+            content.directionalLayoutMargins.top = 12.5
+            content.directionalLayoutMargins.bottom = 12.5
+            item.contentConfiguration = content
+        }
+        return item
     }
 }
 

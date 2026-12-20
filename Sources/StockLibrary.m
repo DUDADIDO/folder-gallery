@@ -139,7 +139,7 @@ static id managerFor(NSInteger level) {
     return out;
 }
 
-+ (NSArray<NSArray<NSValue *> *> *)monthCardRectsForWeights:(NSArray<NSArray<NSNumber *> *> *)weights size:(CGSize)size inset:(CGFloat)inset {
++ (NSArray<NSArray<NSValue *> *> *)monthCardRectsForWeights:(NSArray<NSArray<NSNumber *> *> *)weights size:(CGSize)size inset:(CGFloat)inset gap:(CGFloat)gap regular:(BOOL)regular {
     dlopen("/System/Library/PrivateFrameworks/PhotosUICore.framework/PhotosUICore", RTLD_NOW);
     Class generatorClass = NSClassFromString(@"PXMonthsLayoutGenerator"), metricsClass = NSClassFromString(@"PXMonthsLayoutMetrics");
     SEL update = NSSelectorFromString(@"updateContentSize:itemRects:itemKinds:zPositions:");
@@ -166,11 +166,12 @@ static id managerFor(NSInteger level) {
         id metrics = [metricsClass new];
         [metrics setValue:[NSValue valueWithCGSize:size] forKey:@"referenceSize"];
         // 1 = 좁음·세로, 2 = 넓음·가로. 배치 방식 1 이라야 세로 iPhone 에서도 크고 작은 카드로 나뉨
-        [metrics setValue:MIN(size.width, size.height) >= 600 ? @2 : @1 forKey:@"sizeClass"];
+        [metrics setValue:regular ? @2 : @1 forKey:@"sizeClass"];
         [metrics setValue:size.width > size.height ? @2 : @1 forKey:@"orientation"];
         [metrics setValue:@1 forKey:@"layoutStyle"];
-        [metrics setValue:@6 forKey:@"interitemSpacing"];
-        [metrics setValue:@1.5 forKey:@"defaultSectionAspectRatio"];
+        [metrics setValue:@(gap) forKey:@"interitemSpacing"];
+        // 하루뿐인 달의 카드: 3:2. 아이패드 가로는 16:9
+        [metrics setValue:@(regular && size.width > size.height ? 16.0 / 9.0 : 1.5) forKey:@"defaultSectionAspectRatio"];
         [metrics setValue:[NSValue valueWithUIEdgeInsets:UIEdgeInsetsMake(0, inset, 0, inset)] forKey:@"padding"];
         [metrics setValue:@26 forKey:@"chapterHeaderHeight"];
         id generator = ((id (*)(id, SEL, id))objc_msgSend)([generatorClass alloc], NSSelectorFromString(@"initWithMetrics:"), metrics);

@@ -23,6 +23,13 @@ enum Geo {
         return CGRect(x: rect.midX - width / 2, y: rect.midY - height / 2, width: width, height: height)
     }
 
+    /// 화면에 놓는 자리. 순정: 1.1배까지만 키우면 화면이 꽉 차는 사진은 채우고(가장자리 조금 잘림), 아니면 다 보이게
+    /// (아이패드 시뮬레이터에서 비율을 바꿔 가며 확인: 1.095배는 채우고 1.105배는 안 채움)
+    static func screen(_ size: CGSize, in rect: CGRect) -> CGRect {
+        let whole = fit(size, in: rect), full = fill(size, in: rect)
+        return whole.width > 0 && full.width / whole.width <= 1.1 ? full : whole
+    }
+
     static func lerp(_ a: CGRect, _ b: CGRect, _ t: CGFloat) -> CGRect {
         CGRect(x: a.minX + (b.minX - a.minX) * t,
                y: a.minY + (b.minY - a.minY) * t,
@@ -49,6 +56,8 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
     var onZoomOut: (() -> Void)?
     /// 정보 카드 안의 버튼·줄을 눌렀을 때
     var onInfoAction: ((InfoAction) -> Void)?
+    /// 같은 사진의 값이 바뀌었을 때 (날짜 조정 등)
+    var onAssetReplaced: ((PHAsset) -> Void)?
     /// 정보를 연 채 맨 위에서 아래로 당겼을 때 (정보 닫기)
     var onInfoPullDown: (() -> Void)?
     /// 영상 상태가 바뀜 (불러옴 · 재생 · 멈춤 · 끝)
@@ -313,7 +322,7 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
         if !isZoomed {
             if progress <= 0 {
                 // 순정: 사진 자체만 확대 대상 (검은 여백으로 끌려 들어가지 않게). 가운데 맞춤은 여백(inset)으로
-                let fit = Geo.fit(mediaSize, in: clipBounds)
+                let fit = Geo.screen(mediaSize, in: clipBounds)
                 mediaView.frame = CGRect(origin: .zero, size: fit.size)
                 zoomScroll.contentSize = fit.size
                 updateMaximumZoom(fit: fit.size)
@@ -321,7 +330,7 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
             } else {
                 zoomScroll.contentInset = .zero
                 // 화면에 맞춘 크기(aspect fit)에서 위쪽을 꽉 채운 크기(aspect fill)로
-                let fit = Geo.fit(mediaSize, in: bounds)
+                let fit = Geo.screen(mediaSize, in: bounds)
                 let fill = Geo.fill(mediaSize, in: top)
                 mediaView.frame = Geo.lerp(fit, fill, progress).offsetBy(dx: -clip.minX, dy: -clip.minY)
                 zoomScroll.contentSize = clipBounds.size
@@ -400,6 +409,7 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
     func replaceAsset(_ fresh: PHAsset) {
         guard fresh.localIdentifier == asset.localIdentifier else { return }
         asset = fresh
+        onAssetReplaced?(fresh)
         if isViewLoaded { zoomScroll.accessibilityLabel = AssetCell.spoken(fresh) }
         infoPanel?.update(asset: fresh)
     }
@@ -770,7 +780,9 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
     /// 사진이 화면보다 작은 쪽은 여백으로 가운데에 (확대해도 사진 밖으로 끌려가지 않음)
     private func centerZoomContent(resetOffset: Bool) {
         let bounds = zoomScroll.bounds.size, content = zoomScroll.contentSize
-        let x = max(0, (bounds.width - content.width) / 2), y = max(0, (bounds.height - content.height) / 2)
+        // 확대하지 않았으면 넘친 만큼(화면을 채운 사진)도 여백을 빼서 끌리지 않게
+        let low: CGFloat = zoomScroll.zoomScale > 1.001 ? 0 : -.greatestFiniteMagnitude
+        let x = max(low, (bounds.width - content.width) / 2), y = max(low, (bounds.height - content.height) / 2)
         let inset = UIEdgeInsets(top: y, left: x, bottom: y, right: x)
         if zoomScroll.contentInset != inset { zoomScroll.contentInset = inset }
         if resetOffset { zoomScroll.contentOffset = CGPoint(x: -x, y: -y) }
@@ -813,8 +825,11 @@ final class AssetPageViewController: UIViewController, UIScrollViewDelegate {
             // 최대 확대에 묶이지 않음
             let bounds = zoomScroll.bounds
             let fit = mediaView.bounds
-            let fillScale = fit.width > 0 && fit.height > 0 ? max(bounds.width / fit.width, bounds.height / fit.height) : 2
-            let targetScale = fillScale <= 1.01 ? 2.5 : (fillScale < 2 ? 2 : fillScale)
+            // 배율은 다 보이는 크기를 기준으로 셈 (화면을 채워 둔 사진은 이미 조금 커져 있음)
+            let whole = Geo.fit(mediaSize, in: bounds)
+            let fillScale = whole.width > 0 && whole.height > 0 ? max(bounds.width / whole.width, bounds.height / whole.height) : 2
+            let base = fit.width > 0 ? whole.width / fit.width : 1
+            let targetScale = (fillScale <= 1.01 ? 2.5 : (fillScale < 2 ? 2 : fillScale)) * base
             if targetScale > zoomScroll.maximumZoomScale { zoomScroll.maximumZoomScale = targetScale }
             onZoomIn?()
             let width = zoomScroll.bounds.width / targetScale
@@ -1224,7 +1239,7 @@ final class VideoControlsView: UIView {
         background.translatesAutoresizingMaskIntoConstraints = false
         addSubview(background)
 
-        let symbol = UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
+        let symbol = UIImage.SymbolConfiguration(pointSize: 20, weight: .semibold)
         playButton.setPreferredSymbolConfiguration(symbol, forImageIn: .normal)
         playButton.setImage(UIImage(systemName: "play.fill"), for: .normal)
         playButton.tintColor = .label
@@ -1455,6 +1470,9 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
     private var titlePillWidth: NSLayoutConstraint?
     private var stripSides: [NSLayoutConstraint] = []
     /// 썸네일 줄 양옆 여백 (순정: 세로 4, 가로 아이폰 20)
+    private var videoControlsBottom: NSLayoutConstraint?
+    private lazy var topBlur = FadingBlurView(radius: 12)
+    private var videoGap: CGFloat { traitCollection.userInterfaceIdiom == .pad && traitCollection.isWide ? -41 : -21 }
     private var stripInset: CGFloat { traitCollection.verticalSizeClass == .compact ? 20 : 4 }
     private let titleBottomLabel = UILabel()
     /// 위 막대 가운데의 제목 알약 (줄·배지와 같이 옅어짐)
@@ -1548,6 +1566,8 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         scrubber.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(scrubber)
 
+        // 순정: 사진이 맨 위까지 닿으면 상태 막대 밑이 흐려짐
+        view.addSubview(topBlur)
         videoControls.isHidden = true
         videoControls.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(videoControls)
@@ -1569,14 +1589,20 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         let stripLeading = scrubber.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: stripInset)
         let stripTrailing = scrubber.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -stripInset)
         stripSides = [stripLeading, stripTrailing]
+        // 순정 아이패드: 폭은 625pt 까지만, 썸네일 줄에서 41 위
+        let videoBottom = videoControls.bottomAnchor.constraint(equalTo: scrubber.topAnchor, constant: videoGap)
+        videoControlsBottom = videoBottom
+        let videoLeading = videoControls.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 28)
+        videoLeading.priority = .defaultHigh
         NSLayoutConstraint.activate([
             stripBottom,
             stripLeading, stripTrailing,
             scrubber.heightAnchor.constraint(equalToConstant: 30),
             // 순정 iOS 27: 영상 막대는 썸네일 줄 바로 위, 양옆 28
-            videoControls.bottomAnchor.constraint(equalTo: scrubber.topAnchor, constant: -21),
-            videoControls.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 28),
-            videoControls.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -28),
+            videoBottom,
+            videoControls.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
+            videoLeading,
+            videoControls.widthAnchor.constraint(lessThanOrEqualToConstant: traitCollection.userInterfaceIdiom == .pad ? 625 : 10000),
             videoControls.heightAnchor.constraint(equalToConstant: 48),
             // 순정 배지 줄: 위 12, 옆 최소 20
             liveBadge.topAnchor.constraint(equalTo: guide.topAnchor, constant: 12),
@@ -1745,6 +1771,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             let bars: CGFloat = on || self.chromeHidden ? 0 : 1
             self.scrubber.alpha = on ? 0 : self.chromeAlpha
             self.titlePill.alpha = bars
+            self.topBlur.alpha = bars
             self.bottomBar.alpha = bars
             self.navigationController?.navigationBar.alpha = on ? 0 : 1
         }
@@ -1769,6 +1796,11 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
                 hidSidebarWidth = tabs.view.bounds.width
                 tabs.sidebar.isHidden = true
             }
+            // 순정: 보는 동안 왼쪽 위 사이드바 단추도 없음
+            if let tabs = tabBarController, tabs.mode == .tabSidebar {
+                hidSidebarButton = true
+                tabs.mode = .tabBar
+            }
         }
     }
 
@@ -1787,6 +1819,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             tabs.setTabBarHidden(true, animated: false)
         }
         observePaging()
+        returnBarItems()
         // 닫다가 취소했을 때 남은 변형을 지움
         if !infoShown { currentPage?.setDismissDrag(.identity) }
         backdrop.alpha = 1
@@ -1806,6 +1839,11 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         // 떠날 때는 언제나 아래 탭 막대를 다시 보임 (닫힘·이 위에 앨범을 엶·코드로 탭을 바꿈 — showInLibrary).
         // 이 위에 다른 화면을 열었다 돌아오거나 닫기를 취소하면 viewWillAppear 가 다시 숨김
         if #available(iOS 18.0, *), let tabs = tabBarController {
+            let restoresMode = hidSidebarButton
+            hidSidebarButton = false
+            // 끌어 닫기에서는 탭 막대를 보인 다음에 되돌림 (먼저 되돌리면 왼쪽 위에 사이드바 단추가 따로 뜸)
+            let interactive = transitionCoordinator.map { $0.isInteractive && closesWithPhotoTransition($0) } ?? false
+            if restoresMode, !interactive { tabs.mode = .tabSidebar }
             if hidSidebar {
                 hidSidebar = false
                 // 보는 중에 돌렸으면(가로→세로) 펴지 않음. 세로에서는 순정도 사이드바를 닫아 둠
@@ -1816,12 +1854,25 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
                 // 전환을 시작하는 이 순간에 보이면 막대가 전환에 묶여 유리 바탕이 없고 안 눌리므로 바로 다음 차례에
                 tabs.tabBar.alpha = 0
                 DispatchQueue.main.async { [weak self, weak tabs] in
-                    guard let self, let tabs, tabs.isTabBarHidden, self.navigationController?.topViewController !== self else { return }
+                    guard let self, let tabs else { return }
+                    guard self.navigationController?.topViewController !== self else {
+                        // 벌써 닫기를 취소했으면 다음에 닫을 때 되돌리게 기억
+                        if restoresMode { self.hidSidebarButton = true }
+                        return
+                    }
+                    guard tabs.isTabBarHidden else {
+                        // 보는 중에 돌렸으면 탭 막대가 이미 보이는 상태일 수 있음. 사이드바 단추만 되돌림
+                        if restoresMode { tabs.mode = .tabSidebar }
+                        return
+                    }
                     // 보이면서 투명도가 1로 돌아가 깜빡이므로, 손가락을 따라가던 값을 그대로 둠
                     let alpha = tabs.tabBar.alpha
                     UIView.performWithoutAnimation {
                         tabs.setTabBarHidden(false, animated: false)
+                        if restoresMode { tabs.mode = .tabSidebar }
                         tabs.tabBar.alpha = alpha
+                        ((self.navigationController ?? tabs.selectedViewController as? UINavigationController)?
+                            .topViewController as? GridViewController)?.restyleBars()
                     }
                 }
             } else {
@@ -1861,6 +1912,12 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         layoutBottomBar()
+        let blurHeight = traitCollection.userInterfaceIdiom == .pad ? 40 : view.window?.safeAreaInsets.top ?? 0
+        topBlur.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: blurHeight)
+        if let info = floatingInfo {
+            // 창이 좁아지면 판을 닫음 (좁은 창은 아이폰처럼 사진 밑에)
+            if traitCollection.isWide { info.place(in: view.bounds, bottomInset: view.window?.safeAreaInsets.bottom ?? 0) } else { closeFloatingInfo(animated: false) }
+        }
     }
 
     /// 아래 막대를 내비게이션의 아래 막대가 있던 자리(홈 막대 바로 위)에 놓고,
@@ -1887,6 +1944,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
     private lazy var moreItem = UIBarButtonItem(image: UIImage(systemName: "ellipsis"), menu: makeMoreMenu())
     /// 보는 동안 우리가 접은 사이드바 (떠날 때 다시 폄)
     private var hidSidebar = false
+    private var hidSidebarButton = false
     private var hidSidebarWidth: CGFloat = 0
     private var usesTopBar = false
 
@@ -1905,6 +1963,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         // 순정: 가로로 돌린 아이폰도 아이패드처럼 단추가 모두 위로 감
         usesTopBar = traitCollection.isWide || traitCollection.verticalSizeClass == .compact
         scrubberBottom?.constant = stripOffset
+        videoControlsBottom?.constant = videoGap
         titlePillWidth?.constant = usesTopBar ? 148 : 160
         if stripSides.count == 2 {
             stripSides[0].constant = stripInset
@@ -2022,10 +2081,76 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             if rect.width > 1, rect.height > 1 { return rect }
         }
         guard let asset = currentAsset, asset.pixelWidth > 0, asset.pixelHeight > 0 else { return bounds }
-        return Geo.fit(CGSize(width: asset.pixelWidth, height: asset.pixelHeight), in: bounds)
+        return Geo.screen(CGSize(width: asset.pixelWidth, height: asset.pixelHeight), in: bounds).intersection(bounds)
     }
 
     // MARK: - 격자 ↔ 보기 화면 사진 전환 (PhotoTransitionAnimator 가 부름)
+
+    /// 지금 사진의 잘리지 않은 작은 그림 (기기에 있는 것만, 바로)
+    func quickWholeImage() -> UIImage? {
+        guard let asset = currentAsset else { return nil }
+        let options = PHImageRequestOptions()
+        options.isSynchronous = true
+        options.deliveryMode = .highQualityFormat
+        options.resizeMode = .fast
+        options.isNetworkAccessAllowed = false
+        var result: UIImage?
+        PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 480, height: 480), contentMode: .aspectFit,
+                                              options: options) { image, _ in result = image }
+        return result
+    }
+
+    /// 끌어 닫는 동안 위 막대 대신 보이는, 격자의 단추를 흉내 낸 막대
+    private var borrowedBar: UINavigationBar?
+
+    /// 아이패드에서 끌어 닫는 동안: 위 단추를 격자의 것과 같은 모양으로 (순정은 끌기 시작하면 바로 바뀜).
+    /// 진짜 막대는 손을 뗄 때까지 옛 단추를 남겨 두므로 잠깐 감추고 같은 모양의 막대를 얹음
+    func borrowBarItems(from grid: UIViewController?) {
+        guard borrowedBar == nil, usesTopBar, traitCollection.userInterfaceIdiom == .pad, !chromeHidden,
+              let grid, let navigation = navigationController ?? grid.navigationController else { return }
+        let real = navigation.navigationBar
+        let bar = UINavigationBar(frame: real.frame)
+        let clear = UINavigationBarAppearance()
+        clear.configureWithTransparentBackground()
+        bar.standardAppearance = clear
+        bar.scrollEdgeAppearance = clear
+        bar.overrideUserInterfaceStyle = real.overrideUserInterfaceStyle
+        bar.tintColor = real.tintColor
+        bar.isUserInteractionEnabled = false
+        let item = UINavigationItem()
+        item.rightBarButtonItems = (grid.navigationItem.rightBarButtonItems ?? []).filter { !$0.isHidden }.map { item in
+            if item.title == nil, item.image == nil { return UIBarButtonItem.fixedSpace(8) }
+            let copy = item.title?.isEmpty == false && item.image == nil ? UIBarButtonItem(title: item.title, style: .plain, target: nil, action: nil)
+                : UIBarButtonItem(image: item.image, style: .plain, target: nil, action: nil)
+            copy.tintColor = item.tintColor
+            if #available(iOS 26.0, *) {
+                copy.sharesBackground = item.sharesBackground
+                copy.hidesSharedBackground = item.hidesSharedBackground
+            }
+            return copy
+        }
+        // 앨범 안이면 뒤로 단추도
+        if grid.navigationController?.viewControllers.first !== grid {
+            item.leftBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "chevron.backward"), style: .plain, target: nil, action: nil)
+        }
+        bar.items = [item]
+        navigation.view.insertSubview(bar, aboveSubview: real)
+        bar.layoutIfNeeded()
+        bar.alpha = 0
+        borrowedBar = bar
+        UIView.animate(withDuration: 0.15, delay: 0, options: [.allowUserInteraction]) {
+            bar.alpha = 1
+            real.alpha = 0
+        }
+    }
+
+    /// 진짜 막대로 되돌림 (끌기를 되돌렸거나 전환이 끝남)
+    func returnBarItems() {
+        guard let bar = borrowedBar else { return }
+        borrowedBar = nil
+        (bar.superview?.subviews.first { $0 is UINavigationBar && $0 !== bar })?.alpha = 1
+        bar.removeFromSuperview()
+    }
 
     /// 지금 사진의 원래 크기 (날아가는 사진의 비율)
     var transitionMediaSize: CGSize {
@@ -2082,6 +2207,10 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
             guard let self, let page else { return }
             self.handleInfoAction(action, page: page)
         }
+        page.onAssetReplaced = { [weak self, weak page] fresh in
+            guard let self, let page, page === self.currentPage else { return }
+            self.floatingInfo?.show(fresh)
+        }
         // 정보를 연 채 넘기는 중이면 옆 사진도 정보가 열린 모양으로
         if infoShown { prepare(page, infoShown: true) }
         return page
@@ -2113,6 +2242,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         updateTitle()
         updateLiveBadge()
         attachVideoControls()
+        if let page = currentPage { floatingInfo?.show(page.asset) }
         if !list.isEmpty { scrubber.setFocus(CGFloat(currentIndex), animated: animated) }
         applyChromeAlpha()
     }
@@ -2282,6 +2412,8 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         // 아래 막대와 제목은 정보를 열어도 그대로 (예전 내비게이션 막대처럼)
         let bars = (chromeHidden ? 0 : 1) * fade
         titlePill.alpha = bars
+        topBlur.alpha = bars
+        floatingInfo?.alpha = bars
         bottomBar.alpha = bars
         syncBottomBarHidden(bars)
     }
@@ -2355,6 +2487,8 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
     }
 
     private func toggleChrome() {
+        // 순정 아이패드: 정보 판이 떠 있는 동안은 눌러도 단추가 사라지지 않음
+        guard floatingInfo == nil else { return }
         setChromeHidden(!chromeHidden, animated: true)
         scheduleChromeAutoHide()
     }
@@ -2365,9 +2499,9 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         chromeAutoHide?.cancel()
         chromeAutoHide = nil
         // VoiceOver 를 쓰는 동안은 단추가 저절로 사라지지 않게
-        guard let page = videoPage, page.isPlaying, !chromeHidden, !infoShown, !UIAccessibility.isVoiceOverRunning else { return }
+        guard let page = videoPage, page.isPlaying, !chromeHidden, !infoShown, floatingInfo == nil, !UIAccessibility.isVoiceOverRunning else { return }
         let work = DispatchWorkItem { [weak self, weak page] in
-            guard let self, let page, page === self.videoPage, page.isPlaying, !self.scrubbingVideo, !self.infoShown else { return }
+            guard let self, let page, page === self.videoPage, page.isPlaying, !self.scrubbingVideo, !self.infoShown, self.floatingInfo == nil else { return }
             self.setChromeHidden(true, animated: true)
         }
         chromeAutoHide = work
@@ -2428,7 +2562,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
     }
 
     @objc private func toggleInfo() {
-        if infoAsPopover { presentInfoPopover() } else { setInfo(!infoShown, animated: true) }
+        if floatingInfo != nil { closeFloatingInfo(animated: true) } else if infoAsPopover { openFloatingInfo() } else { setInfo(!infoShown, animated: true) }
     }
 
     /// 순정 아이패드: 정보가 사진을 밀어 올리지 않고 ⓘ 아래 작은 창으로 뜸 (좁은 창은 아이폰처럼)
@@ -2436,18 +2570,38 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         traitCollection.userInterfaceIdiom == .pad && traitCollection.isWide && !chromeHidden
     }
 
-    private func presentInfoPopover() {
-        guard presentedViewController == nil, let page = currentPage else { return }
-        let info = InfoPopoverController(asset: page.asset)
-        info.modalPresentationStyle = .popover
-        info.popoverPresentationController?.barButtonItem = infoItem
-        info.onAction = { [weak self, weak page] action in
-            self?.dismiss(animated: true) {
-                guard let self, let page else { return }
-                self.handleInfoAction(action, page: page)
+    /// 떠 있는 정보 판 (아이패드). 열어 둔 채 사진을 넘길 수 있음
+    private var floatingInfo: FloatingInfoPanel?
+
+    private func openFloatingInfo() {
+        guard floatingInfo == nil, let page = currentPage else { return }
+        let info = FloatingInfoPanel(asset: page.asset)
+        info.onClose = { [weak self] in self?.closeFloatingInfo(animated: true) }
+        info.onAction = { [weak self] action in
+            guard let self, let page = self.currentPage else { return }
+            switch action {
+            case .adjustDate, .addLocation, .openPlace: break
+            case .openSource, .showInLibrary: self.closeFloatingInfo(animated: false)
             }
+            self.handleInfoAction(action, page: page)
         }
-        present(info, animated: true)
+        view.addSubview(info)
+        floatingInfo = info
+        infoItem.image = UIImage(systemName: "info.circle.fill")
+        info.place(in: view.bounds, bottomInset: view.window?.safeAreaInsets.bottom ?? 0)
+        info.alpha = 0
+        UIView.animate(withDuration: 0.2) { info.alpha = 1 }
+    }
+
+    private func closeFloatingInfo(animated: Bool) {
+        guard let info = floatingInfo else { return }
+        floatingInfo = nil
+        infoItem.image = UIImage(systemName: "info.circle")
+        guard animated else {
+            info.removeFromSuperview()
+            return
+        }
+        UIView.animate(withDuration: 0.2, animations: { info.alpha = 0 }, completion: { _ in info.removeFromSuperview() })
     }
 
     // MARK: - 세로로 끌기 (위: 정보 열기. 아래: 닫기 — 사진이 손가락을 따라가다 썸네일로)
@@ -2459,6 +2613,12 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
         let move = gesture.translation(in: view)
         switch gesture.state {
         case .began:
+            // 순정 아이패드: 정보 판이 떠 있으면 아래로 쓸 때 판만 닫힘
+            if floatingInfo != nil {
+                if gesture.velocity(in: view).y > 0 { closeFloatingInfo(animated: true) }
+                gesture.state = .cancelled
+                return
+            }
             pannedPage = currentPage
             panDismissing = gesture.velocity(in: view).y > 0
             panLastY = 0
@@ -2522,12 +2682,13 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
                 let open = (-move.y > 60 && speed < 400) || speed < -600
                 if infoAsPopover {
                     pagingScrollView?.isScrollEnabled = true
-                    if open { presentInfoPopover() }
+                    if open { openFloatingInfo() }
                 } else {
                     setInfo(open, animated: true)
                 }
             }
         case .cancelled, .failed:
+            guard pannedPage != nil else { return }
             let page = pannedPage
             pannedPage = nil
             if panDismissing, let driver = dismissDriver {

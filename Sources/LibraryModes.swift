@@ -456,7 +456,7 @@ final class MomentsBackdropView: UIImageView {
 final class MomentsViewController: UIViewController, UICollectionViewDataSource, UICollectionViewDelegate {
     private(set) var mode: LibraryMode
     private var data = MomentsData()
-    private var collectionView: UICollectionView!
+    private(set) var collectionView: UICollectionView!
 
     /// 연도 카드를 누름 → 그해 첫 달로 월 보기
     var onPickYear: ((Int) -> Void)?
@@ -494,7 +494,10 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
     /// 스크롤될 때마다 (아래 막대의 밝기를 맞춤)
     var onScroll: (() -> Void)?
 
-    func scrollViewDidScroll(_ scrollView: UIScrollView) { onScroll?() }
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        notePosition()
+        onScroll?()
+    }
 
     /// 이 높이(이 화면 좌표)에 카드 사진이 있는지
     func hasCard(atY y: CGFloat) -> Bool {
@@ -525,7 +528,11 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
         return collectionView.visibleCells.compactMap { cell -> (String, CGRect, MomentCell)? in
             guard let cell = cell as? MomentCell, let id = cell.assetID else { return nil }
             return (id, cell.convert(cell.bounds, to: view), cell)
-        }.min { hypot($0.1.midX - mid.x, $0.1.midY - mid.y) < hypot($1.1.midX - mid.x, $1.1.midY - mid.y) }
+        }.min { a, b in
+            // 똑같이 가까우면 앞의 것 (아이패드 년 보기는 두 칸이라 늘 생김)
+            let p = hypot(a.1.midX - mid.x, a.1.midY - mid.y), q = hypot(b.1.midX - mid.x, b.1.midY - mid.y)
+            return abs(p - q) > 2 ? p < q : (a.1.minY, a.1.minX) < (b.1.minY, b.1.minX)
+        }
             .map { (id: $0.0, frame: $0.1, cell: $0.2) }
     }
 
@@ -611,6 +618,82 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
                                 withReuseIdentifier: MonthHeaderView.reuse)
         view.addSubview(collectionView)
         setContentScrollView(collectionView, for: [.top, .bottom])
+        if #available(iOS 26.0, *), traitCollection.userInterfaceIdiom == .pad {
+            // 순정 아이패드: 위 탭 막대 밑까지 카드가 흐려짐. 흐림은 안에 든 요소 자리를 따르므로 안 보이는 글자를 하나 둠
+            topEdge.isUserInteractionEnabled = false
+            topEdge.accessibilityElementsHidden = true
+            let filler = UILabel(frame: topEdge.bounds)
+            filler.text = " "
+            filler.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            topEdge.addSubview(filler)
+            let interaction = UIScrollEdgeElementContainerInteraction()
+            interaction.scrollView = collectionView
+            interaction.edge = .top
+            collectionView.topEdgeEffect.style = .soft
+            topEdge.addInteraction(interaction)
+            // 시스템 흐림만으로는 순정보다 옅어, 보관함 격자와 같은 흐림을 밑에 한 겹 더
+            view.addSubview(topBlur)
+            view.addSubview(topEdge)
+        }
+    }
+
+    private lazy var topBlur = FadingBlurView()
+    private var laidSize: CGSize = .zero
+    /// 회전·창 크기·사이드바로 폭이 바뀌면 카드 배치를 다시. 맨 아래였으면 맨 아래, 아니면 가운데 카드를 그대로 가운데에
+    private func relayoutForSize() {
+        let size = CGSize(width: view.bounds.width - view.safeAreaInsets.left - view.safeAreaInsets.right, height: view.bounds.height)
+        guard size != laidSize else { return }
+        let first = laidSize == .zero
+        let wasTall = collectionView.contentSize.height
+        laidSize = size
+        guard !first, wasTall > 0 else { return }
+        let keep = lastCenter
+        let atEnd = lastAtEnd
+        if isPadWide { collectionView.contentInset.bottom = 80 - view.safeAreaInsets.bottom }
+        else { collectionView.contentInset.bottom = mode == .months ? 49 + 10 : 49 }
+        collectionView.setCollectionViewLayout(makeLayout(), animated: false)
+        collectionView.reloadData()
+        collectionView.layoutIfNeeded()
+        let inset = collectionView.adjustedContentInset
+        let maxY = max(-inset.top, collectionView.contentSize.height + inset.bottom - collectionView.bounds.height)
+        if atEnd {
+            collectionView.contentOffset = CGPoint(x: 0, y: maxY)
+        } else if let keep, let attributes = collectionView.layoutAttributesForItem(at: keep) {
+            collectionView.contentOffset = CGPoint(x: 0, y: min(maxY, max(-inset.top, attributes.frame.midY - collectionView.bounds.height / 2)))
+        }
+        lastCenter = keep
+        lastAtEnd = atEnd
+    }
+
+    /// 마지막으로 멈춰 있던 자리 (크기가 바뀐 뒤에는 잴 수 없어 스크롤할 때마다 적어 둠)
+    private var lastCenter: IndexPath?
+    private var lastAtEnd = false
+    private func notePosition() {
+        guard collectionView != nil, collectionView.bounds.size.height == laidSize.height, laidSize.width > 0,
+              abs(collectionView.bounds.width - view.safeAreaInsets.left - view.safeAreaInsets.right - laidSize.width) < 1 else { return }
+        let offset = collectionView.contentOffset.y, height = collectionView.bounds.height
+        lastAtEnd = offset + height >= collectionView.contentSize.height + collectionView.adjustedContentInset.bottom - 4
+        let mid = offset + height / 2
+        var best: (path: IndexPath, gap: CGFloat)?
+        // 보이는 칸 목록은 스크롤 뒤 한 박자 늦게 바뀌므로 배치에 직접 물음
+        let shown = collectionView.collectionViewLayout.layoutAttributesForElements(in: CGRect(origin: collectionView.contentOffset, size: collectionView.bounds.size)) ?? []
+        for item in shown.filter({ $0.representedElementCategory == .cell }).sorted(by: { $0.indexPath < $1.indexPath }) {
+            let gap = abs(item.frame.midY - mid)
+            if best == nil || gap < best!.gap - 2 { best = (item.indexPath, gap) }
+        }
+        lastCenter = best?.path
+    }
+
+    private let topEdge = UIView(frame: CGRect(x: 0, y: 0, width: 100, height: 60))
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        relayoutForSize()
+        guard topEdge.superview != nil else { return }
+        topEdge.isHidden = !traitCollection.isWide
+        topEdge.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: 104)
+        topBlur.isHidden = topEdge.isHidden
+        topBlur.frame = topEdge.frame
     }
 
     /// 뒤에서 순정 대표 사진을 다 찾음: 배치는 그대로, 카드 사진만 바꿈
@@ -632,6 +715,7 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
         loadViewIfNeeded()
         // 순정: 마지막 카드가 아래 막대(탭 막대 49) 위에서 끝남. 월은 아래 패딩 10 (PXMonthsLayoutMetrics padding.bottom)
         collectionView.contentInset.bottom = mode == .months ? 49 + 10 : 49
+        if isPadWide { collectionView.contentInset.bottom = 80 - view.safeAreaInsets.bottom }   // 순정 아이패드: 화면 끝에서 80
         collectionView.setCollectionViewLayout(makeLayout(), animated: false)
         collectionView.reloadData()
         collectionView.layoutIfNeeded()
@@ -673,10 +757,11 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
     /// 순정 계산기에 물은 날 카드 자리 (달마다). 폭이나 자료가 바뀌면 다시
     private var cardRects: [[CGRect]]?
     private var cardRectsSize: CGSize = .zero
-    private func stockRects(section: Int, size: CGSize, inset: CGFloat) -> [CGRect]? {
+    private func stockRects(section: Int, size: CGSize, inset: CGFloat, gap: CGFloat) -> [CGRect]? {
         if cardRectsSize != size {
             cardRectsSize = size
-            cardRects = StockLibrary.monthCardRects(forWeights: data.months.map { $0.days.map { NSNumber(value: $0.weight) } }, size: size, inset: inset)?
+            cardRects = StockLibrary.monthCardRects(forWeights: data.months.map { $0.days.map { NSNumber(value: $0.weight) } }, size: size, inset: inset, gap: gap,
+                                                      regular: isPadWide)?
                 .map { $0.map(\.cgRectValue) }
         }
         guard let rects = cardRects, rects.indices.contains(section), data.months.indices.contains(section),
@@ -684,15 +769,47 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
         return rects[section]
     }
 
+    private var isPadWide: Bool { traitCollection.userInterfaceIdiom == .pad && traitCollection.isWide }
+
+    /// 카드 양옆 여백. 아이패드는 순정 11인치에서 잼 (세로 834 → 46.3, 가로 1194 → 38.1, 사이드바 뺀 914 → 63.5, 창 729 → 65.4, 좁은 창 → 58)
+    private func sideInset(width: CGFloat, phone: CGFloat) -> CGFloat {
+        guard traitCollection.userInterfaceIdiom == .pad else { return phone }
+        guard traitCollection.isWide else { return 58 }
+        if width >= 1100 { return 38 }
+        if abs(width - view.bounds.width) < 1, width >= 800 { return 46.3 }
+        return 64
+    }
+
     private func makeLayout() -> UICollectionViewLayout {
         let mode = self.mode
+        let padWide = isPadWide
         cardRectsSize = .zero
         return UICollectionViewCompositionalLayout { [weak self] section, environment in
             let width = environment.container.effectiveContentSize.width
             if mode == .years {
                 // 연도 카드 (순정 PXCuratedLibraryLayout 아이폰 세로): 양옆 17.85, 4:3, 사이 30, 위 8 · 아래 10,
                 // 높이는 화면 높이의 80% 까지
-                let side: CGFloat = 17.85
+                let side = self?.sideInset(width: width, phone: 17.85) ?? 17.85
+                if padWide {
+                    // 아이패드: 정사각형 카드. 세로 두 칸·가로 세 칸, 사이 36.3. 모자라는 자리는 첫 줄 앞에 비워 최신이 오른쪽 아래에 옴
+                    let gap: CGFloat = 36.3
+                    let columns = width > environment.container.contentSize.height ? 3 : 2
+                    let card = (width - side * 2 - gap * CGFloat(columns - 1)) / CGFloat(columns)
+                    let total = max(1, self?.data.years.count ?? 1)
+                    let lead = (columns - total % columns) % columns
+                    let rows = (total + lead) / columns
+                    let group = NSCollectionLayoutGroup.custom(layoutSize: .init(widthDimension: .absolute(width),
+                        heightDimension: .absolute(CGFloat(rows) * (card + gap) - gap))) { _ in
+                        (0..<total).map { index in
+                            let slot = index + lead
+                            return NSCollectionLayoutGroupCustomItem(frame: CGRect(x: side + CGFloat(slot % columns) * (card + gap),
+                                                                                   y: CGFloat(slot / columns) * (card + gap), width: card, height: card))
+                        }
+                    }
+                    let layout = NSCollectionLayoutSection(group: group)
+                    layout.contentInsets.top = 60
+                    return layout
+                }
                 let cardWidth = width - side * 2
                 let screenHeight = environment.container.contentSize.height
                 let cardHeight = min((cardWidth * 0.75).rounded(), (screenHeight * 0.8).rounded())
@@ -708,8 +825,8 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
             // 월 (순정 PXMonthsLayoutGenerator, 메모 screens.md + 순정 화면 측정):
             //  사이 6, 양옆 17.846, W = 너비 − 양옆, 작은 칸 t = (W − 12)/3, 큰 칸 2t + 6
             //  1날: W × W/1.5 / 2날: (W−6)/2 × W/1.5 두 장 / 3날: 왼쪽 큰 정사각형 + 오른쪽 작은 정사각형 2장 세로
-            let gap: CGFloat = 6
-            let inset: CGFloat = 20.1   // 순정 iOS 27 화면에서 잼
+            let gap: CGFloat = padWide ? 24.3 : 6
+            let inset = self?.sideInset(width: width, phone: 20.1) ?? 20.1   // 순정 iOS 27 화면에서 잼
             let full = width - inset * 2
             let third = (full - gap * 2) / 3
             let big = third * 2 + gap
@@ -751,7 +868,8 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
             }
             let total = groups.reduce(CGFloat(0)) { $0 + $1.layoutSize.heightDimension.dimension } + CGFloat(max(0, groups.count - 1)) * gap
             // 순정 계산기가 준 자리가 있으면 그대로 (큰 카드는 그 달의 가장 중요한 날, 달마다 좌우가 번갈아 바뀜)
-            let stock = self?.stockRects(section: section, size: environment.container.contentSize, inset: inset)
+            let stock = self?.stockRects(section: section, size: CGSize(width: width, height: environment.container.contentSize.height),
+                                         inset: inset, gap: gap)
             let whole = stock.map { rects in
                 NSCollectionLayoutGroup.custom(layoutSize: .init(widthDimension: .absolute(full),
                                                                  heightDimension: .absolute(max(1, rects.map(\.maxY).max() ?? 1)))) { _ in
@@ -784,13 +902,13 @@ final class MomentsViewController: UIViewController, UICollectionViewDataSource,
         let scale = traitCollection.displayScale
         if mode == .years {
             let year = data.years[indexPath.item]
-            cell.configure(asset: year.cover, title: "\(year.year)년", subtitle: nil, large: true,
+            cell.configure(asset: year.cover, title: "\(year.year)년", subtitle: nil, large: true, pad: traitCollection.userInterfaceIdiom == .pad,
                            size: CGSize(width: collectionView.bounds.width * scale, height: collectionView.bounds.width * 0.7 * scale))
         } else {
             let day = data.months[indexPath.section].days[indexPath.item]
             let shown = collectionView.layoutAttributesForItem(at: indexPath)?.size ?? .zero
             let side = max(collectionView.bounds.width * 0.34, shown.width, shown.height)
-            cell.configure(asset: day.cover, title: "\(day.day)일", subtitle: nil, large: false,
+            cell.configure(asset: day.cover, title: "\(day.day)일", subtitle: nil, large: false, pad: traitCollection.userInterfaceIdiom == .pad,
                            size: CGSize(width: side * scale, height: side * scale))
         }
         return cell
@@ -839,6 +957,8 @@ final class MomentCell: UICollectionViewCell {
     private let subtitleLabel = UILabel()
     private var requestID: PHImageRequestID = PHInvalidImageRequestID
     private(set) var assetID: String?
+    private var large = false
+    private var pad = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -882,20 +1002,38 @@ final class MomentCell: UICollectionViewCell {
     }()
 
     /// 지금 보이는 그림 (넘어가는 애니메이션이 이어 씀)
-    var image: UIImage? { imageView.image }
+    var image: UIImage? {
+        guard zoomed, let image = imageView.image, let cg = image.cgImage else { return imageView.image }
+        // 당겨 자른 카드는 보이는 부분만 (날아가는 그림이 커졌다 작아지지 않게)
+        let side = CGFloat(min(cg.width, cg.height)) / 1.195
+        let rect = CGRect(x: (CGFloat(cg.width) - side) / 2, y: (CGFloat(cg.height) - side) / 2, width: side, height: side)
+        return cg.cropping(to: rect).map { UIImage(cgImage: $0, scale: image.scale, orientation: image.imageOrientation) } ?? image
+    }
+    private var zoomed: Bool { pad && large && abs(contentView.bounds.width - contentView.bounds.height) < 1 }
 
     /// 넘어오는 애니메이션: 받기 전에 앞 화면의 같은 사진을 미리 (회색 칸이 보이지 않게)
     func prefill(_ image: UIImage?) {
         if imageView.image == nil { imageView.image = image }
     }
 
-    func configure(asset: PHAsset, title: String, subtitle: String?, large: Bool, size: CGSize) {
+    func configure(asset: PHAsset, title: String, subtitle: String?, large: Bool, pad: Bool = false, size: CGSize) {
         titleLabel.text = title
-        titleLabel.font = .systemFont(ofSize: large ? 22 : 16, weight: .bold)
+        self.large = large
+        self.pad = pad
+        titleLabel.font = pad ? .systemFont(ofSize: large ? 28 : 17, weight: large ? .bold : .semibold) : .systemFont(ofSize: large ? 22 : 16, weight: .bold)
+        if pad {
+            // 순정 아이패드: 위쪽이 고르게 어둡다가 풀림. 카드 밑에 옅은 그림자
+            shade.colors = [0.42, 0.4, 0.18, 0].map { UIColor.black.withAlphaComponent($0).cgColor }
+            shade.locations = [0, 0.34, 0.62, 1]
+            layer.shadowColor = UIColor.black.cgColor
+            layer.shadowOpacity = 0.14
+            layer.shadowRadius = 14
+            layer.shadowOffset = CGSize(width: 0, height: 8)
+        }
         subtitleLabel.text = subtitle
         subtitleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
         subtitleLabel.isHidden = subtitle == nil
-        contentView.layer.cornerRadius = large ? 26 : 10
+        contentView.layer.cornerRadius = pad ? 11.5 : (large ? 26 : 10)
         let id = asset.localIdentifier
         guard assetID != id else { return }
         assetID = id
@@ -928,12 +1066,19 @@ final class MomentCell: UICollectionViewCell {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        imageView.frame = contentView.bounds
+        // 순정 아이패드: 년 보기의 정사각형 카드는 사진을 1.2배로 당겨 자름
+        imageView.frame = zoomed
+            ? contentView.bounds.insetBy(dx: -contentView.bounds.width * 0.0975, dy: -contentView.bounds.height * 0.0975) : contentView.bounds
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        shade.frame = CGRect(x: 0, y: 0, width: contentView.bounds.width, height: min(90, contentView.bounds.height * 0.5))
+        shade.frame = CGRect(x: 0, y: 0, width: contentView.bounds.width, height: self.pad ? (large ? 88 : 74) : min(90, contentView.bounds.height * 0.5))
+        if self.pad { layer.shadowPath = UIBezierPath(roundedRect: contentView.bounds, cornerRadius: 11.5).cgPath }
         CATransaction.commit()
-        let large = contentView.layer.cornerRadius > 20
+        if self.pad {
+            titleLabel.sizeToFit()
+            titleLabel.frame.origin = large ? CGPoint(x: 23, y: 18) : CGPoint(x: 11, y: 8)
+            return
+        }
         let pad: CGFloat = large ? 20 : 10
         titleLabel.sizeToFit()
         titleLabel.frame.origin = CGPoint(x: pad, y: pad - (large ? 2 : 3))

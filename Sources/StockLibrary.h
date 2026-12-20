@@ -19,6 +19,6 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSArray<PHAsset *> *)yearKeyAssets;
 /// 순정 달 화면 배치 (PXMonthsLayoutGenerator). weights 는 달마다 날 카드의 중요도.
 /// 돌려주는 값은 달마다 카드 자리 (그 달 첫 줄 위가 0, 양옆 여백 포함). 못 쓰면 nil
-+ (nullable NSArray<NSArray<NSValue *> *> *)monthCardRectsForWeights:(NSArray<NSArray<NSNumber *> *> *)weights size:(CGSize)size inset:(CGFloat)inset;
++ (nullable NSArray<NSArray<NSValue *> *> *)monthCardRectsForWeights:(NSArray<NSArray<NSNumber *> *> *)weights size:(CGSize)size inset:(CGFloat)inset gap:(CGFloat)gap regular:(BOOL)regular;
 @end
 NS_ASSUME_NONNULL_END

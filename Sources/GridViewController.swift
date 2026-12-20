@@ -53,7 +53,7 @@ final class AssetCell: UICollectionViewCell {
         if let dimView { return dimView }
         let v = UIView()
         // 순정 iOS 27: 고른 칸은 살짝 밝아짐 (어두워지지 않음)
-        v.backgroundColor = UIColor.white.withAlphaComponent(0.3)
+        v.backgroundColor = UIColor.white.withAlphaComponent(UIDevice.current.userInterfaceIdiom == .pad ? 0.25 : 0.3)
         v.frame = contentView.bounds
         v.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         v.isHidden = true
@@ -71,15 +71,28 @@ final class AssetCell: UICollectionViewCell {
         return v
     }
 
+    private var durationShade: CAGradientLayer?
+
+    static func makeDurationShade() -> CAGradientLayer {
+        let shade = CAGradientLayer()
+        shade.type = .radial
+        shade.startPoint = CGPoint(x: 1, y: 1)
+        shade.endPoint = .zero
+        shade.colors = [0.373, 0.369, 0.349, 0.314, 0.25, 0.161, 0.075, 0.024, 0].map { UIColor(white: 0, alpha: $0).cgColor }
+        shade.locations = [0, 0.13, 0.27, 0.4, 0.53, 0.67, 0.8, 0.93, 1]
+        shade.actions = ["bounds": NSNull(), "position": NSNull(), "hidden": NSNull()]
+        return shade
+    }
+
     private var durationLabel: UILabel {
         if let durationView { return durationView }
         let v = UILabel()
         v.font = .systemFont(ofSize: 12, weight: .semibold)
         v.textColor = .white
-        v.layer.shadowColor = UIColor.black.cgColor
-        v.layer.shadowOpacity = 0.8
-        v.layer.shadowRadius = 2
-        v.layer.shadowOffset = .zero
+        // 순정: 글자 그림자 대신 오른쪽 아래 구석만 둥글게 어두움 (캡처를 재서 맞춤)
+        let shade = AssetCell.makeDurationShade()
+        imageView.layer.addSublayer(shade)
+        durationShade = shade
         thumbView.addSubview(v)
         durationView = v
         return v
@@ -154,6 +167,14 @@ final class AssetCell: UICollectionViewCell {
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
         if thumbView.bounds != size { thumbView.bounds = size }
         if thumbView.center != center { thumbView.center = center }
+        // 순정 아이패드: 화면 왼쪽·오른쪽 끝에 닿는 모서리는 둥글지 않음
+        if imageView.layer.cornerRadius > 0, photoRatio == nil, traitCollection.userInterfaceIdiom == .pad, let width = superview?.bounds.width {
+            var corners: CACornerMask = []
+            if frame.minX > 0.5 { corners.formUnion([.layerMinXMinYCorner, .layerMinXMaxYCorner]) }
+            if frame.maxX < width - 0.5 { corners.formUnion([.layerMaxXMinYCorner, .layerMaxXMaxYCorner]) }
+            if imageView.layer.maskedCorners != corners { imageView.layer.maskedCorners = corners }
+            dimView?.layer.maskedCorners = corners
+        }
         if let dimView {
             if dimView.frame != bounds { dimView.frame = bounds }
             dimView.layer.cornerRadius = imageView.layer.cornerRadius
@@ -161,7 +182,10 @@ final class AssetCell: UICollectionViewCell {
         // 길이(오른쪽 아래)·하트(왼쪽 아래)·체크(오른쪽 아래, 순정)
         if let durationLabel = durationView, durationLabel.text != nil {
             let fit = durationLabel.sizeThatFits(CGSize(width: 200, height: 40))
-            durationLabel.frame = CGRect(x: size.width - 5 - fit.width, y: size.height - 4 - fit.height, width: fit.width, height: fit.height)
+            durationLabel.frame = CGRect(x: size.width - 6 - fit.width, y: size.height - 4 - fit.height, width: fit.width, height: fit.height)
+            let shadeSize = CGSize(width: fit.width + 34, height: 37)
+            durationShade?.frame = CGRect(x: size.width - shadeSize.width, y: size.height - shadeSize.height,
+                                          width: shadeSize.width, height: shadeSize.height)
         }
         if let heart = heartView, !heart.isHidden {
             heart.frame.origin = CGPoint(x: 5, y: size.height - 5 - heart.bounds.height)
@@ -169,7 +193,7 @@ final class AssetCell: UICollectionViewCell {
         if let badge = badgeView, !badge.isHidden {
             // 칸이 작으면 체크도 작게 (순정: 15·31칸에서는 칸 크기에 맞춰 줄어듦)
             let side = min(21.67, max(10, (bounds.width * 0.55).rounded()))
-            let margin: CGFloat = side < 21.67 ? 2 : (photoRatio == nil ? 4 : 7)
+            let margin: CGFloat = side < 21.67 ? 2 : (photoRatio == nil ? (traitCollection.userInterfaceIdiom == .pad ? 6 : 4) : 7)
             badge.frame = CGRect(x: bounds.maxX - margin - side, y: bounds.maxY - margin - side, width: side, height: side)
             badge.layer.cornerRadius = side / 2
         }
@@ -219,9 +243,11 @@ final class AssetCell: UICollectionViewCell {
     func setDuration(_ seconds: TimeInterval?) {
         guard let seconds else {
             durationView?.text = nil
+            durationShade?.isHidden = true
             return
         }
         setNeedsLayout()
+        durationShade?.isHidden = false
         let total = Int(seconds.rounded())
         let h = total / 3600, m = (total % 3600) / 60, s = total % 60
         durationLabel.text = h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
@@ -253,6 +279,7 @@ final class AssetCell: UICollectionViewCell {
         if on { setNeedsLayout() }
         // 순정: 고른 비디오는 길이 대신 체크만
         durationView?.alpha = on ? 0 : 1
+        durationShade?.opacity = on ? 0 : 1
         guard on else { return }
         badge.image = AssetCell.selectedBadge
         badge.backgroundColor = .clear
@@ -385,7 +412,15 @@ final class HeroHeaderView: UICollectionReusableView {
         CATransaction.commit()
         // 순정 iOS 27 화면에서 잰 값: 왼쪽 16, 이름 34pt 굵게, 그 아래 앨범 모양 + 장수 15pt, 오른쪽 아래 지름 41 재생 버튼.
         // 가로 화면에서는 카메라 구멍을 피해 안전 영역만큼 들어옴
-        let left = safeAreaInsets.left + 16, right = safeAreaInsets.right + 16
+        // 순정 아이패드: 왼쪽 20, 글자는 5.5 위로, 재생 버튼은 지름 40 에 오른쪽·아래 25
+        let pad = traitCollection.userInterfaceIdiom == .pad
+        let left = safeAreaInsets.left + (pad && traitCollection.isWide ? 20 : 16), right = safeAreaInsets.right + 16
+        defer {
+            if pad {
+                for label in [glyph, countLabel, titleLabel] { label.frame.origin.y -= 5.5 }
+                playButton.frame = CGRect(x: bounds.width - safeAreaInsets.right - 65.5, y: height - 64.5, width: 40, height: 40)
+            }
+        }
         glyph.frame = CGRect(x: left, y: height - 35.5, width: 16, height: 16)
         countLabel.frame = CGRect(x: left + 20.5, y: height - 37.5, width: bounds.width - left - right - 80, height: 20)
         titleLabel.frame = CGRect(x: left, y: height - 78, width: bounds.width - left - right - 60, height: 42)
@@ -411,6 +446,7 @@ final class CompactAlbumTitle: UIView {
     private let shade = CAGradientLayer()
     private let shadeView = UIView()
     private let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+    private let fading: FadingBlurView? = UIDevice.current.userInterfaceIdiom == .pad ? FadingBlurView() : nil
     private let blurMask = CAGradientLayer()
     private let blurMaskView = UIView()
     /// 글자와 어두운 띠는 따로 나타남 (핀치를 시작하면 띠가 먼저, 사진이 막대 밑으로 들어오면 글자)
@@ -422,6 +458,8 @@ final class CompactAlbumTitle: UIView {
     var centered = false { didSet { if centered != oldValue { setNeedsLayout() } } }
     /// 위쪽 막대 단추들의 세로 가운데, 글자가 쓸 수 있는 가로 범위 (이 뷰 좌표)
     var barCenterY: CGFloat = 0 { didSet { if barCenterY != oldValue { setNeedsLayout() } } }
+    /// 순정 아이패드는 글자가 조금 더 위
+    var raised = false { didSet { if raised != oldValue { setNeedsLayout() } } }
     var textRange: ClosedRange<CGFloat> = 0...0 { didSet { if textRange != oldValue { setNeedsLayout() } } }
 
     override init(frame: CGRect) {
@@ -433,7 +471,11 @@ final class CompactAlbumTitle: UIView {
         blurMask.locations = [0, 0.6, 1]
         blurMaskView.layer.addSublayer(blurMask)
         blur.mask = blurMaskView
-        shadeView.addSubview(blur)
+        // 아이패드는 보관함과 같은, 위로 갈수록 흐려지는 판 (순정 캡처와 비교)
+        if let fading {
+            shadeView.addSubview(fading)
+            shade.colors = [0.6, 0.42, 0].map { UIColor.black.withAlphaComponent($0).cgColor }
+        } else { shadeView.addSubview(blur) }
         shade.locations = [0, 0.6, 1]
         shadeView.layer.addSublayer(shade)
         addSubview(shadeView)
@@ -456,13 +498,14 @@ final class CompactAlbumTitle: UIView {
         shadeView.frame = bounds
         shade.frame = shadeView.bounds
         blur.frame = shadeView.bounds
+        fading?.frame = shadeView.bounds
         blurMaskView.frame = shadeView.bounds
         blurMask.frame = shadeView.bounds
         CATransaction.commit()
         let width = max(0, textRange.upperBound - textRange.lowerBound)
         for label in [titleLabel, countLabel] { label.textAlignment = centered ? .center : .natural }
-        titleLabel.frame = CGRect(x: textRange.lowerBound, y: barCenterY - 18, width: width, height: 20)
-        countLabel.frame = CGRect(x: textRange.lowerBound, y: barCenterY + 2, width: width, height: 16)
+        titleLabel.frame = CGRect(x: textRange.lowerBound, y: barCenterY - (raised ? 21.5 : 18), width: width, height: 20)
+        countLabel.frame = CGRect(x: textRange.lowerBound, y: barCenterY + (raised ? -3 : 2), width: width, height: 16)
     }
 }
 
@@ -526,7 +569,13 @@ final class PhotoGridLayout: UICollectionViewLayout {
     static let coverGap: CGFloat = 2
     /// 표지 높이 ÷ 너비. 아이패드처럼 넓으면 화면을 다 덮지 않게 낮게
     static func coverRatio(_ size: CGSize) -> CGFloat {
-        guard size.width > 600 else { return phoneCoverRatio }
+        guard size.width > 600 else {
+            // 아이패드의 좁은 창: 순정은 창 높이를 따름 (375×804pt 창에 452pt) + 틈 2pt
+            if UIDevice.current.userInterfaceIdiom == .pad, size.width > 0, size.height > 0 {
+                return min(1.6, (size.height * 0.5625 + coverGap) / size.width)
+            }
+            return phoneCoverRatio
+        }
         // 아이폰 가로: 순정은 852pt 너비에 273pt + 틈 2pt
         if UIDevice.current.userInterfaceIdiom == .phone { return 0.3228 }
         // 아이패드: 순정은 화면 높이를 따름 (11인치 세로 1194pt 에 715pt, 가로 834pt 에 457pt) + 틈 2pt
@@ -574,8 +623,10 @@ final class PhotoGridLayout: UICollectionViewLayout {
         let scale = UIScreen.main.scale
         return (1.5 * scale).rounded() / scale
     }()
-    /// 사진 칸 모서리. 순정 settings.cornerRadius 1.5pt 를 화소에 맞춰 내림 (사진 한 장씩 보이는 1·3·5칸만, 15·31칸은 0)
+    /// 사진 칸 모서리. 순정 settings.cornerRadius 1.5pt 를 화소에 맞춰 내림 (사진 한 장씩 보이는 1·3·5칸만, 15·31칸은 0).
+    /// 순정 아이패드 캡처는 3pt
     static let cornerRadius: CGFloat = {
+        if UIDevice.current.userInterfaceIdiom == .pad { return 3 }
         let scale = UIScreen.main.scale
         return (1.5 * scale).rounded(.down) / scale
     }()
@@ -1233,6 +1284,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private var levels: [Int]
     /// 칸 수 단계를 마지막으로 계산한 창 크기
     private var levelsSize: CGSize = .zero
+    private var levelsRegular = true
+    private var levelsPreferred: Int?
     /// 가장 촘촘한 단계 (보관함 아이폰 31, 아이패드는 창 폭에 따라)
     private var densestColumns: Int { levels.last ?? PhotoGridLayout.denseColumns }
 
@@ -1259,7 +1312,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             return n % 2 == 0 ? n + 1 : n
         }
         let pixels = width * scale
-        let first = max(PhotoGridLayout.compactColumns, odd(pixels / 80))
+        // 아이패드는 한 칸 약 44pt 에 가장 가까운 홀수 (순정 11인치: 세로 19, 가로 27)
+        let first = max(PhotoGridLayout.compactColumns, pad && regular ? Int((width / 44 - 1) / 2 + 0.5) * 2 + 1 : odd(pixels / 80))
         let second = max(first + 2, odd(pixels / 40))
         let preferred = regular ? f(176) : (pad && width > height ? 5 : 3)
         return (single + [first, second], preferred)
@@ -1285,6 +1339,22 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             computedLevels = computedLevels.filter { $0 <= limit }
             // 가로 아이폰은 촘촘한 칸이 33칸부터라 다 걸러짐: 정해 둔 칸 수를 그대로 둠
             if PhotoGridLayout.isCompact(limit), computedLevels.last != limit { computedLevels.append(limit) }
+        }
+        // 순정 아이패드: 창이 좁은 폭 ↔ 넓은 폭으로 바뀌면, 기본 칸 수로 보던 격자는 새 폭의 기본 칸 수로 (5칸 ↔ 3칸)
+        let regular = traitCollection.horizontalSizeClass == .regular
+        let flipped = traitCollection.userInterfaceIdiom == .pad && levelsRegular != regular
+            && columns == (levelsPreferred ?? 5) && computedLevels.contains(computed.preferred)
+        levelsRegular = regular
+        levelsPreferred = computed.preferred
+        if flipped, columns != computed.preferred, !selecting, moments == nil {
+            levels = computedLevels
+            finishPinchNow()
+            columns = computed.preferred
+            gridLayout.columns = columns
+            gridLayout.strips = false
+            updateThumbSize()
+            reloadKeepingSelection()
+            return
         }
         guard computedLevels != levels else { return }
         levels = computedLevels
@@ -1367,6 +1437,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private var regimeCandidate: (value: Int, count: Int) = (0, 0)
     private var scrollSample: (time: CFTimeInterval, y: CGFloat)?
     private var adjustingRowStart = false
+    /// 위 막대를 눌러 맨 위로 가거나 탭을 눌러 최신으로 가는 중
+    private var scrollingByItself = false
     private var lastTotalCount = -1
 
     /// 맨 위에서 몇 화면 내려왔나
@@ -1377,6 +1449,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     private func updateScrollRegime() {
         guard !adjustingRowStart else { return }
+        // 앱이 스스로 자리를 잡을 때(켤 때·창 크기가 바뀔 때)의 건너뜀은 스크롤 속도로 치지 않음
+        guard collectionView.isTracking || collectionView.isDecelerating || scrollingByItself else {
+            scrollSample = nil
+            return
+        }
         let now = CACurrentMediaTime(), y = collectionView.contentOffset.y
         defer { scrollSample = (now, y) }
         guard let last = scrollSample, now - last.time > 0.001 else { return }
@@ -1566,12 +1643,13 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private var isWideAlbum: Bool {
         !isRoot && traitCollection.userInterfaceIdiom == .pad && traitCollection.isWide
     }
+    private var isPadWide: Bool { traitCollection.userInterfaceIdiom == .pad && traitCollection.isWide }
     /// 앨범 칸 수 (아이패드의 좁은 창은 따로 기억)
     private var savedAlbumColumns: Int {
         get {
             let narrow = traitCollection.userInterfaceIdiom == .pad && !isWideAlbum
             let saved = narrow ? Prefs.narrowAlbumGridColumns : Prefs.albumGridColumns
-            return levels.contains(saved) ? saved : (isWideAlbum ? 5 : 3)
+            return levels.contains(saved) ? saved : (traitCollection.userInterfaceIdiom == .pad ? 5 : 3)   // 순정 아이패드는 좁은 창도 5칸
         }
         set {
             if traitCollection.userInterfaceIdiom == .pad, !isWideAlbum {
@@ -1598,7 +1676,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // 앨범 안에서도 순정처럼 아래 탭 막대를 그대로 둠 (닫히는 확대 전환 끝에서 화면이 덜컥이지 않게)
         var saved = isRoot ? Prefs.gridColumns : Prefs.albumGridColumns
         if saved == 4 { saved = 3 }   // 예전의 4칸은 3칸으로
-        if isRoot && saved == 7 { saved = 5 }   // 예전의 7칸·25칸은 순정 칸 수로
+        let onPad = UIDevice.current.userInterfaceIdiom == .pad
+        if isRoot && saved == 7 && !onPad { saved = 5 }   // 예전의 7칸·25칸은 순정 칸 수로
         if isRoot && saved == 25 { saved = PhotoGridLayout.denseColumns }
         if isRoot {
             // 처음엔 화면 크기로 계산 (창에 붙은 뒤 창 크기로 다시 계산함)
@@ -1607,6 +1686,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             let computed = GridViewController.rootLevels(width: screen.width, height: screen.height, scale: UIScreen.main.scale,
                                                          regular: pad, pad: pad)
             levels = computed.levels.filter { $0 <= (GridViewController.rootLevelLimit ?? .max) }
+            // 순정 아이패드: 촘촘한 칸은 기억하지 않음 (다시 켜면 사진 한 장씩 보이는 칸으로)
+            if pad, PhotoGridLayout.isCompact(saved) { saved = 0 }
             columns = levels.contains(saved) ? saved : computed.preferred
         } else {
             // 순정 iOS 27 은 앨범 3칸이 기본 (아이패드 5칸)
@@ -1779,7 +1860,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         }
         compactTitle.titleLabel.text = Library.shared.snapshot.nodes[folder.id]?.title ?? folder.title
         compactTitle.countLabel.text = "\(list.count.formatted())개의 항목"
-        compactTitle.centered = selecting
+        compactTitle.centered = selecting && !isWideAlbum   // 순정 아이패드는 고르는 중에도 왼쪽
         compactTitle.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: barBottom + 28)
         if let bar = navigationController?.navigationBar {
             compactTitle.barCenterY = view.convert(bar.bounds, from: bar).midY
@@ -1788,7 +1869,12 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let controls = windowControlsInset
         let left = view.safeAreaInsets.left + controls, right = view.bounds.width - view.safeAreaInsets.right
         let side: CGFloat = isWideAlbum ? 225 : 120   // 넓은 화면은 '전체 선택'도 오른쪽에 있음
-        compactTitle.textRange = selecting ? (left + side)...max(left + side, right - side) : besideBackButton...max(besideBackButton, right - 195)
+        var textLeft = besideBackButton - (isWideAlbum ? 7 : 0)
+        // 고르는 중에는 탭 막대가 숨고 사이드바 단추가 왼쪽에 따로 뜸
+        if #available(iOS 18.0, *), isWideAlbum, selecting, let tabs = tabBarController,
+           tabs.mode == .tabSidebar, tabs.sidebar.isHidden { textLeft += 56 }
+        compactTitle.raised = isWideAlbum
+        compactTitle.textRange = selecting && !isWideAlbum ? (left + side)...max(left + side, right - side) : textLeft...max(textLeft, right - (isWideAlbum ? (selecting ? 250 : 560) : 195))
         // 핀치 중에는 띠는 바로, 글자는 사진이 막대 밑에 닿으면 (그리고 있는 배치의 자리로 봄)
         let zooming = stockZoom != nil
         var offset = collectionView.contentOffset.y
@@ -1801,24 +1887,46 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // 띠는 핀치를 시작하면 표지가 사라지는 것과 같이 바로
         let now = !animated || (zooming && shown.shade != compactTitleShown.shade)
         compactTitleShown = shown
+        if isWideAlbum, navigationController?.topViewController === self {
+            styleBarOverCover(true)
+            setNeedsStatusBarAppearanceUpdate()
+        }
         let change = { self.compactTitle.show(shade: shown.shade, text: shown.text) }
         if now { change() } else {
             UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction], animations: change)
         }
     }
 
+    /// 탭 막대가 다시 보일 때 (사진을 끌어 닫는 중) 지금 화면에 맞는 밝기로
+    func restyleBars() {
+        guard isRoot, titleOverlay.dark else { return }
+        styleBarOverCover(true)
+    }
+
     /// 앨범·미분류 화면의 위쪽 단추는 늘 사진 위에 있으므로 어두운 유리에 흰 그림 (순정처럼)
     private func styleBarOverCover(_ on: Bool) {
         guard #available(iOS 26.0, *) else { return }
         let overPhotos = isRoot ? titleOverlay.dark && moments == nil : gridLayout.coverHeight != nil
-        navigationController?.navigationBar.overrideUserInterfaceStyle = on && overPhotos ? .dark : .unspecified
+        let style: UIUserInterfaceStyle = on && overPhotos ? .dark : .unspecified
+        navigationController?.navigationBar.overrideUserInterfaceStyle = style
+        // 순정 아이패드: 위 탭 막대도 보관함 사진 위에서는 어두운 유리. 앨범에서는 표지가 지나간 뒤에만
+        let tabStyle: UIUserInterfaceStyle = isRoot ? style : (on && compactTitleShown.text ? .dark : .unspecified)
+        if isPadWide, navigationController?.topViewController === self || !on {
+            for bar in floatingTabBars() where bar.overrideUserInterfaceStyle != tabStyle { bar.overrideUserInterfaceStyle = tabStyle }
+        }
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         updateLevelsIfNeeded()
+        restoreAfterSidebar()
         updateThumbSize()
         updateBarShade()
+        // 전환 애니메이션(변형) 도중에 화면을 돌려도 년·월 화면이 꽉 차게. 변형이 걸려 있으면 frame 은 어긋남
+        if let cards = moments?.view, cards.bounds.size != view.bounds.size {
+            cards.bounds.size = view.bounds.size
+            cards.center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+        }
         measureWindowControls()
         if !isRoot { updateCompactTitle(animated: false) }
         if isRoot {
@@ -1950,7 +2058,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             if zooming == nil { shownChipsKey = (list.orderVersion, columns, width) }
             shownChips.removeAll()
             // 해 칩 ↔ 달 칩이 바뀔 때만 새로 만듦
-            let monthly = drawn <= PhotoGridLayout.compactColumns
+            let monthly = drawn < densestColumns
             if chipsByMonth != monthly {
                 chipsByMonth = monthly
                 boundaryChips.values.forEach { $0.removeFromSuperview() }
@@ -2140,19 +2248,19 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     private func layoutModeBarFrame() {
         do {
-            let height: CGFloat = traitCollection.isWide ? 56 : 48.4
+            let height: CGFloat = traitCollection.isWide ? 44.5 : 48.4
             // 탭 막대가 떠 있든 아니든 같은 자리 (탭 막대 → 막대로 바뀌는 중에 막대가 위로 떠 있지 않게): 창의 아래 여백 기준
             var safeBottom = view.window?.safeAreaInsets.bottom ?? view.safeAreaInsets.bottom
             // iOS 17 은 탭 막대를 숨길 수 없어 그 위에 놓음
             if #unavailable(iOS 18.0) { safeBottom = view.safeAreaInsets.bottom + 4 }
             let narrowBottom = max(safeBottom, 27.7 + 6) - 6.3   // 홈 막대가 있는 아이폰: 34 → 27.7
-            let bottom = view.bounds.height - (traitCollection.isWide ? max(safeBottom, 20) + 4 : narrowBottom)
+            let bottom = view.bounds.height - (traitCollection.isWide ? 20 : narrowBottom)   // 순정 아이패드: 화면 끝에서 20
             let wide = traitCollection.isWide
             // 아이패드: 사이드바를 뺀 내용 자리 가운데
             let left = wide ? view.safeAreaInsets.left : 0
             let area = view.bounds.width - left - (wide ? view.safeAreaInsets.right : 0)
-            let width = wide ? min(380, area - 32) : view.bounds.width - 27.7 * 2
-            let frame = CGRect(x: left + (area - width) / 2, y: bottom - height - (wide ? 8 : 0), width: width, height: height)
+            let width = wide ? min(340, area - 32) : view.bounds.width - 27.7 * 2
+            let frame = CGRect(x: left + (area - width) / 2, y: bottom - height, width: width, height: height)
             if modeBar.frame != frame { modeBar.frame = frame }
             if view.subviews.last !== modeBar { view.bringSubviewToFront(modeBar) }
         }
@@ -2598,6 +2706,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             })
         }
         fadeNavButtons(hidden: true)
+        if isPadWide { styleBarOverCover(true) }   // 사진 위가 아니므로 위 탭 막대를 밝은 유리로
         updateModeBar()
         let version = list.orderVersion
         if let fromGrid { child.view.alpha = 0 }
@@ -2705,10 +2814,34 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         }
         let search = SearchViewController()
         search.onOpenFolder = { [weak self] id in self?.openFolderFromSearch(id) }
-        let nav = UINavigationController(rootViewController: search)
-        nav.delegate = PhotoNavigationDelegate.shared
-        nav.modalPresentationStyle = .fullScreen
-        present(nav, animated: true)
+        if traitCollection.userInterfaceIdiom == .pad {
+            search.homeStatusStyle = preferredStatusBarStyle
+            search.onCover = { [weak self] on in self?.hideBarsForSearch(on) }
+        }
+        SearchViewController.present(search, from: self)
+    }
+
+    /// 순정 아이패드: 검색창이 펼쳐지면 사진은 그대로 두고 제목·탭 막대·단추만 사라짐
+    private func hideBarsForSearch(_ on: Bool) {
+        UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+            self.navigationController?.navigationBar.alpha = on ? 0 : 1
+            if self.isRoot { self.titleOverlay.alpha = on ? 0 : 1 }
+            self.floatingTabBars().forEach { $0.alpha = on ? 0 : 1 }
+        }
+    }
+
+    /// 아이패드의 떠 있는 탭 막대는 UITabBar 밖에 있어 따로 찾음
+    private func floatingTabBars() -> [UIView] {
+        guard let tabs = tabBarController else { return [] }
+        var queue: [UIView] = tabs.view.subviews, found: [UIView] = []
+        while let next = queue.popLast() {
+            if NSStringFromClass(type(of: next)).contains("FloatingTabBar") {
+                found.append(next)
+            } else if !(next is UICollectionView) {
+                queue += next.subviews
+            }
+        }
+        return found
     }
 
     /// 검색에서 앨범을 고름: 앨범 탭으로 가서 그 앨범을 엶
@@ -3051,6 +3184,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        scrollingByItself = false
         // 칸 바꾸기가 끝나 가는 중에 스크롤하면 고정된 표지 그림을 치움 (진짜 표지만 스크롤을 따라감)
         // (사진 정리 앱) 열리고 아직 스크롤 안 했거나 위쪽 막대에서 시작한 아래로 끌기: 스크롤 대신 앨범 닫기.
         // 확대 전환의 끌어 닫기는 맨 위일 때만 받아서, 맨 아래에서 열린 긴 앨범은 여기서 직접 닫음
@@ -3097,6 +3231,12 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         return isPullToClose(pan)
     }
 
+    /// 보관함 칸 수를 기억. 순정 아이패드는 촘촘한 칸이면 그 전 칸 수를 그대로 둠
+    private func saveRootColumns(_ value: Int) {
+        if traitCollection.userInterfaceIdiom == .pad, PhotoGridLayout.isCompact(value) { return }
+        Prefs.gridColumns = value
+    }
+
     private func setColumnsDirectly(_ value: Int) {
         guard levels.contains(value), value != columns else { return }
         finishPinchNow()
@@ -3105,7 +3245,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let wasAtLatest = isRoot && isAtLatest
         let top = topVisibleItem()
         gridLayout.columns = value
-        if isRoot { Prefs.gridColumns = value } else { savedAlbumColumns = value }
+        if isRoot { saveRootColumns(value) } else { savedAlbumColumns = value }
         updateThumbSize()
         reloadKeepingSelection()
         collectionView.layoutIfNeeded()
@@ -3163,7 +3303,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         startsBelowTitle = top > 0 && collectionView.contentOffset.y < 0
     }
 
-    private var hasBackButton: Bool {
+    var hasBackButton: Bool {
         guard let first = navigationController?.viewControllers.first else { return false }
         return first !== self && first !== parent
     }
@@ -3184,6 +3324,15 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             self.measuringControls = false
             guard !self.transitioning, self.view.window != nil, self.navigationController?.topViewController === self,
                   let bar = self.navigationController?.navigationBar else { return }
+            // 보관함·미분류는 왼쪽에 단추가 없어 막대로는 못 재므로, 창 단추를 비킨 안전 영역으로
+            if #available(iOS 26.0, *), self.isRoot, !self.hasBackButton, !self.isPadWide || !self.selecting {
+                let clear = bar.edgeInsets(for: .safeArea(cornerAdaptation: .horizontal)).left - self.view.safeAreaInsets.left
+                let inset = clear > 20 ? clear - 4 : 0   // 순정 캡처: 좁은 창 제목이 78pt 에서 시작
+                guard abs(inset - self.windowControlsInset) > 1 else { return }
+                self.windowControlsInset = inset
+                self.layoutTitleOverlay()
+                return
+            }
             var first = CGFloat.greatestFiniteMagnitude
             var queue: [UIView] = bar.subviews
             while let next = queue.popLast() {
@@ -3209,14 +3358,14 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         titleOverlay.titleCenterY = barFrame.midY
         // 아이패드: 탭 막대가 숨고(선택 중) 사이드바도 닫히면 사이드바 버튼이 왼쪽 위에 혼자 뜸. 제목을 그 옆으로
         var buttonRoom: CGFloat = 0
-        if #available(iOS 18.0, *), traitCollection.userInterfaceIdiom == .pad,
+        if #available(iOS 18.0, *), isPadWide,
            let tabs = tabBarController, tabs.mode == .tabSidebar, tabs.isTabBarHidden, tabs.sidebar.isHidden {
-            buttonRoom = 56
+            buttonRoom = 46   // 순정 캡처: 제목이 66pt 에서 시작
         }
         // 다른 화면에서 밀고 들어왔으면(사진 정리 앱의 미분류) 뒤로 단추가 있으므로 그 옆에서 시작
-        titleOverlay.leading = hasBackButton && !selecting ? besideBackButton : view.safeAreaInsets.left + 16 + buttonRoom + windowControlsInset
+        titleOverlay.leading = hasBackButton && !selecting ? besideBackButton : view.safeAreaInsets.left + (isPadWide && windowControlsInset == 0 ? 20 : 16) + buttonRoom + windowControlsInset
         // 좁은 창에서 단추 사이에 제목 자리가 없으면 제목은 빼고 개수만 단추 밑에
-        let hideTitle = windowControlsInset > 0 && view.bounds.width - (selecting ? 180 : 245) - titleOverlay.leading < 100
+        let hideTitle = windowControlsInset > 0 && view.bounds.width - (selecting ? 160 : folder.id == "all" ? 187 : 245) - titleOverlay.leading < 100
         titleOverlay.titleHidden = hideTitle
         if hideTitle { titleOverlay.leading = view.safeAreaInsets.left + 16 }
         updateTitleOverlay()
@@ -3304,6 +3453,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let inset = collectionView.adjustedContentInset
         let y = newestFirst ? -inset.top
             : max(-inset.top, collectionView.contentSize.height + inset.bottom - collectionView.bounds.height)
+        if animated, abs(collectionView.contentOffset.y - y) > 1 { scrollingByItself = true }
         collectionView.setContentOffset(CGPoint(x: collectionView.contentOffset.x, y: y), animated: animated)
         updateTitleOverlay()
     }
@@ -3320,7 +3470,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     override var preferredStatusBarStyle: UIStatusBarStyle {
         // 사진 위 어두운 그라데이션에서는 흰 글자 (순정처럼)
         // 년·월 보기는 흰 바탕이라 검은 글자
-        isRoot && titleOverlay.dark && moments == nil ? .lightContent : .default
+        // 순정 아이패드 앨범: 표지 위에서는 검은 글자, 작은 제목이 뜨면 흰 글자
+        if isWideAlbum, gridLayout.coverHeight != nil {
+            return compactTitleShown.text || traitCollection.userInterfaceStyle == .dark ? .lightContent : .darkContent
+        }
+        return isRoot && titleOverlay.dark && moments == nil ? .lightContent : .default
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
@@ -3347,8 +3501,25 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         warmMetal()
     }
 
+    func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
+        scrollingByItself = true
+        return true
+    }
+
+    func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
+        scrollingByItself = false
+        scrollStopped()
+    }
+
+    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        guard scrollView === collectionView, scrollingByItself else { return }
+        scrollingByItself = false
+        scrollStopped()
+    }
+
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         if scrollView === collectionView {
+            noteAnchorSoon()
             stockPreheat()
             updateBarShade()
             if !isRoot, !isPinching { updateCompactTitle(animated: true) }
@@ -4544,7 +4715,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             let grew = newColumns < columns
             columns = newColumns
             if isRoot {
-                Prefs.gridColumns = columns
+                saveRootColumns(columns)
             } else {
                 savedAlbumColumns = columns
             }
@@ -4663,11 +4834,50 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         })
     }
 
+    /// 사이드바가 열리고 닫히면 보던 자리를 되돌림. 알려 올 때는 격자가 이미 새 너비라, 멈출 때마다 적어 둔 자리를 씀
+    private var settledAnchor: (item: IndexPath?, latest: Bool, width: CGFloat)?
+    private var settleToken = 0
+    private func noteAnchorSoon() {
+        guard traitCollection.userInterfaceIdiom == .pad else { return }
+        settleToken += 1
+        let token = settleToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let self, self.settleToken == token, !self.sections.isEmpty, !self.needsScrollToLatest, !self.isPinching else { return }
+            self.settledAnchor = (self.topVisibleItem(), self.isRoot && self.isAtLatest, self.gridLayout.contentWidth)
+        }
+    }
+
+    private func restoreAfterSidebar() {
+        guard traitCollection.userInterfaceIdiom == .pad, !sections.isEmpty else { return }
+        guard let anchor = settledAnchor, abs(anchor.width - gridLayout.contentWidth) > 1 else {
+            if settledAnchor == nil { noteAnchorSoon() }
+            return
+        }
+        settledAnchor = nil
+        // 애니메이션 안이라 contentSize 가 아직 옛 높이일 수 있음 → 배치에 바로 물어 정함
+        gridLayout.invalidateLayout()
+        collectionView.layoutIfNeeded()
+        let inset = collectionView.adjustedContentInset
+        let end = max(-inset.top, gridLayout.collectionViewContentSize.height + inset.bottom - collectionView.bounds.height)
+        var y = newestFirst ? -inset.top : end
+        if !anchor.latest {
+            guard let item = anchor.item, let frame = gridLayout.layoutAttributesForItem(at: item)?.frame else { return }
+            y = min(max(-inset.top, frame.minY - inset.top), end)
+        }
+        collectionView.contentSize = gridLayout.collectionViewContentSize
+        collectionView.contentOffset.y = y
+        updateTitleOverlay()
+        noteAnchorSoon()
+    }
+
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
         guard isViewLoaded, collectionView != nil else { return }
         let wasAtLatest = isRoot && !needsScrollToLatest && isAtLatest
-        collectionView.contentInset.bottom = view.safeAreaInsets.bottom
+        // 순정 아이패드 보관함: 마지막 줄이 화면 끝에 닿음 (선택 중에는 아래 막대 위에서 끝남)
+        collectionView.contentInset.bottom = isRoot && isPadWide && !selecting ? 0 : view.safeAreaInsets.bottom
+        // 순정 아이폰 보관함: 마지막 줄과 탭 막대 사이가 10pt 뜸
+        if isRoot, traitCollection.userInterfaceIdiom == .phone { collectionView.contentInset.bottom += 10 }
         // 아이패드 사이드바가 열리고 닫히면 사진 자리를 다시 잼
         if traitCollection.userInterfaceIdiom == .pad {
             collectionView.collectionViewLayout.invalidateLayout()
@@ -4955,7 +5165,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         guard isViewLoaded, collectionView != nil, let path = indexPath(forAssetID: id, near: hint) else { return nil }
         if reveal, let frame = gridLayout.layoutAttributesForItem(at: path)?.frame {
             collectionView.layoutIfNeeded()
-            let visible = view.bounds.inset(by: view.safeAreaInsets)
+            var visible = view.bounds.inset(by: view.safeAreaInsets)
+            visible.size.height -= max(0, collectionView.contentInset.bottom - view.safeAreaInsets.bottom)   // 마지막 줄 밑 틈
             let rect = collectionView.convert(frame, to: view)
             if !visible.contains(rect) {
                 // 순정: 보일 만큼만 스크롤 (가운데로 옮기지 않음)
@@ -5236,6 +5447,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     // MARK: Metal 로 그릴 때 칸 위 표시 (순정: 길이·하트도 스프라이트로 같은 판에)
     private var badgeLayer: UIView?
     private var durationPool: [UILabel] = []
+    private var shadePool: [CAGradientLayer] = []
     private var heartPool: [UIImageView] = []
 
     private func updateMetalBadges(tiles: [GridMetalView.Tile], indexes: [Int], metal: GridMetalView) {
@@ -5264,22 +5476,25 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                         let v = UILabel()
                         v.font = .systemFont(ofSize: 12, weight: .semibold)
                         v.textColor = .white
-                        v.layer.shadowColor = UIColor.black.cgColor
-                        v.layer.shadowOpacity = 0.8
-                        v.layer.shadowRadius = 2
-                        v.layer.shadowOffset = .zero
+                        // 순정: 글자 그림자 대신 구석만 둥글게 어두움 (칸 셀과 같은 모양)
+                        let shade = AssetCell.makeDurationShade()
+                        layer.layer.addSublayer(shade)
+                        shadePool.append(shade)
                         layer.addSubview(v)
                         durationPool.append(v)
                     }
-                    let label = durationPool[usedDuration]
+                    let label = durationPool[usedDuration], shade = shadePool[usedDuration]
                     usedDuration += 1
                     let total = Int(asset.duration.rounded())
                     let h = total / 3600, m = (total % 3600) / 60, sec = total % 60
                     let text = h > 0 ? String(format: "%d:%02d:%02d", h, m, sec) : String(format: "%d:%02d", m, sec)
                     if label.text != text { label.text = text }
                     let fit = label.sizeThatFits(CGSize(width: 200, height: 40))
-                    label.frame = CGRect(x: frame.maxX - 5 - fit.width, y: frame.maxY - 4 - fit.height, width: fit.width, height: fit.height)
+                    label.frame = CGRect(x: frame.maxX - 6 - fit.width, y: frame.maxY - 4 - fit.height, width: fit.width, height: fit.height)
                     label.isHidden = false
+                    let shadeSize = CGSize(width: min(frame.width, fit.width + 34), height: min(frame.height, 37))
+                    shade.frame = CGRect(x: frame.maxX - shadeSize.width, y: frame.maxY - shadeSize.height, width: shadeSize.width, height: shadeSize.height)
+                    shade.isHidden = false
                 }
                 if asset.isFavorite {
                     if heartPool.count <= usedHeart {
@@ -5301,6 +5516,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             }
         }
         for v in durationPool.dropFirst(usedDuration) where !v.isHidden { v.isHidden = true }
+        for shade in shadePool.dropFirst(usedDuration) where !shade.isHidden { shade.isHidden = true }
         for v in heartPool.dropFirst(usedHeart) where !v.isHidden { v.isHidden = true }
     }
 
@@ -6118,7 +6334,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             // 열고 닫는 전환은 내비게이션 delegate(PhotoNavigationDelegate)의 우리 전환:
             // 사진만 이 칸에서 화면에 맞춘 자리로 커지고, 둘레(바탕·줄)는 제자리에서 서서히 (막대는 시스템이 숨기고 보임).
             // 시스템 확대 전환(preferredTransition = .zoom)은 보기 화면 전체를 카드처럼 키워서 쓰지 않음
-            navigationController?.pushViewController(viewer, animated: animated)
+            PhotoNavigationDelegate.push(viewer, on: navigationController, animated: animated)
         }
     }
 
@@ -6376,6 +6592,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // 순정 아이패드: 넓으면 세 단추가 가운데에 모이고, 좁은 창은 아이폰처럼 벌어짐
         let wide = traitCollection.userInterfaceIdiom == .pad && traitCollection.isWide
         let gap = { wide ? UIBarButtonItem.fixedSpace(20) : UIBarButtonItem.flexibleSpace() }
+        if traitCollection.userInterfaceIdiom == .pad {
+            // 순정 아이패드: 가운데 글자는 15pt 중간 굵기, 고르기 전에도 흐려지지 않음
+            let text: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 15, weight: .medium), .foregroundColor: UIColor.label]
+            for state in [UIControl.State.normal, .highlighted, .disabled] { showSelectedItem.setTitleTextAttributes(text, for: state) }
+        }
         let middle = [shareItem, gap(), showSelectedItem, gap(), deleteItem]
         return wide ? [UIBarButtonItem.flexibleSpace()] + middle + [UIBarButtonItem.flexibleSpace()] : middle
     }
@@ -6451,8 +6672,14 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 right += [UIBarButtonItem.fixedSpace(8), selectAll]
             }
             setRightItems(right)
-            showSelectedItem.title = count == 0 ? "항목 선택" : "선택된 항목 표시(\(count)개)"
-            showSelectedItem.isEnabled = count > 0
+            let title = count == 0 ? "항목 선택" : "선택된 항목 표시(\(count)개)"
+            showSelectedItem.title = title
+            if isPadWide {
+                // 순정 아이패드: 글자 양옆 14.5pt, 짧아도 106pt
+                let text = (title as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: 15, weight: .medium)]).width
+                showSelectedItem.width = max(106, (text + 29).rounded())
+            }
+            showSelectedItem.isEnabled = count > 0 || traitCollection.userInterfaceIdiom == .pad   // 순정 아이패드는 흐려지지 않음 (눌러도 아무 일 없음)
             for item in [shareItem, deleteItem] {
                 item.isEnabled = count > 0
             }
@@ -6498,6 +6725,13 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                     // 보기 화면의 '⋯'(밝은 유리)에서 이어져 변하면 밝은 채로 남으므로 다른 단추로 둠
                     if #available(iOS 26.0, *) { more.identifier = "album.more" }
                     items.append(more)
+                }
+                // 순정 아이패드: 오른쪽 끝에 검색
+                if traitCollection.userInterfaceIdiom == .pad {
+                    let search = UIBarButtonItem(image: UIImage(systemName: "magnifyingglass"), primaryAction: UIAction { [weak self] _ in
+                        self?.presentSearch()
+                    })
+                    items.insert(contentsOf: [search, UIBarButtonItem.fixedSpace(8)], at: 0)
                 }
                 setRightItems(items)
             }
@@ -7136,7 +7370,8 @@ final class LibraryTitleOverlay: UIView {
         // 순정 iOS 27: 제목 뒤 사진이 위로 갈수록 흐려짐 (색은 안 바뀌고 흐리기만, 어두움은 그라데이션이)
         // 순정 iOS 27 보관함과 비교해 맞춘 진하기. 맨 위 근처(검은 제목)에서는 바탕색으로 옅게 덮음
         let shade = dark ? UIColor.black : UIColor.systemBackground.resolvedColor(with: traitCollection)
-        let strength: [CGFloat] = dark ? [0.5, 0.28, 0] : [0.8, 0.55, 0]
+        let pad = traitCollection.userInterfaceIdiom == .pad && traitCollection.isWide
+        let strength: [CGFloat] = dark ? (pad ? [0.6, 0.4, 0] : [0.5, 0.28, 0]) : [0.8, 0.55, 0]
         gradient.colors = strength.map { shade.withAlphaComponent($0).cgColor }
         gradient.locations = [0, 0.55, 1]
         titleLabel.textColor = dark ? .white : .label
@@ -7159,9 +7394,9 @@ final class LibraryTitleOverlay: UIView {
         titleLabel.sizeToFit()
         subtitleLabel.sizeToFit()
         let maxWidth = bounds.width - leading - 140   // 오른쪽 버튼 자리는 비움
-        titleLabel.frame = CGRect(x: leading, y: titleCenterY - 3.8 - titleLabel.bounds.height / 2,
+        titleLabel.frame = CGRect(x: leading, y: titleCenterY - 5.1 - titleLabel.bounds.height / 2,
                                   width: min(titleLabel.bounds.width, maxWidth), height: titleLabel.bounds.height)
-        subtitleLabel.frame = CGRect(x: leading, y: titleLabel.frame.maxY - 1,
+        subtitleLabel.frame = CGRect(x: leading, y: titleLabel.frame.maxY + 0.3,
                                      width: min(subtitleLabel.bounds.width, bounds.width - leading * 2),
                                      height: subtitleLabel.bounds.height)
     }

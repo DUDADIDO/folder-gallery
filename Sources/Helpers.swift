@@ -147,11 +147,11 @@ enum Prefs {
         }
         set { defaults.set(newValue, forKey: "albumGridColumns") }
     }
-    /// 아이패드의 좁은 창에서 앨범 칸 수 (순정: 아이폰처럼 3칸. 넓은 창의 칸 수와 따로 기억)
+    /// 아이패드의 좁은 창에서 앨범 칸 수 (순정 캡처: 5칸. 넓은 창의 칸 수와 따로 기억)
     static var narrowAlbumGridColumns: Int {
         get {
             let value = defaults.integer(forKey: "narrowAlbumGridColumns")
-            return value > 0 ? value : 3
+            return value > 0 ? value : 5
         }
         set { defaults.set(newValue, forKey: "narrowAlbumGridColumns") }
     }

@@ -46,6 +46,22 @@ final class PhotoNavigationDelegate: NSObject, UINavigationControllerDelegate {
     /// 내비게이션의 delegate 는 약하게 잡히므로 여기서 붙잡아 둠
     static let shared = PhotoNavigationDelegate()
 
+    /// 사진을 열고 닫을 때만 내비게이션에 붙어 있을지. 전환을 정하는 delegate 가 붙어 있으면
+    /// 시스템이 '쓸어서 뒤로'(가장자리·가운데)를 아예 시작하지 않아서, 폴더·앨범에서 막힘
+    static var attachesOnDemand = false
+
+    /// 보기 화면을 엶 (우리 전환이 쓰이게 먼저 붙임)
+    static func push(_ viewer: ViewerViewController, on nav: UINavigationController?, animated: Bool) {
+        nav?.delegate = shared
+        nav?.pushViewController(viewer, animated: animated)
+    }
+
+    func navigationController(_ navigationController: UINavigationController, didShow viewController: UIViewController, animated: Bool) {
+        guard Self.attachesOnDemand, navigationController.delegate === self,
+              !navigationController.viewControllers.contains(where: { $0 is ViewerViewController }) else { return }
+        navigationController.delegate = nil
+    }
+
     /// 끌어서 닫기를 시작하며 pop 을 부르는 사이에만 들고 있는 전환
     private var pendingInteractive: PhotoTransitionAnimator?
 
@@ -269,13 +285,17 @@ final class PhotoTransitionAnimator: NSObject, UIViewControllerAnimatedTransitio
         placeFlight(moved, cropped: false)
         let chrome = 1 - min(1, down / 100)
         apply(backdrop: 1 - progress, chrome: chrome)
+        if chrome < 0.5 { viewer?.borrowBarItems(from: grid) } else { viewer?.returnBarItems() }
         // 탭 막대는 보기 화면의 막대와 반대로 손가락을 따라 나타남 (순정처럼). 애니메이션 없이 바로
         if let bar = tabBar {
             UIView.performWithoutAnimation { bar.alpha = 1 - chrome }
         }
-        barAnimator?.fractionComplete = progress
+        // 아이패드: 위 단추들이 격자의 것으로 바로 바뀜 (순정). 화면 버튼이 사라지는 것과 같은 빠르기로
+        let pad = viewer?.traitCollection.userInterfaceIdiom == .pad && viewer?.traitCollection.isWide == true
+        let bars = pad ? 1 - chrome : progress
+        barAnimator?.fractionComplete = bars
         lastProgress = progress
-        context.updateInteractiveTransition(progress)
+        context.updateInteractiveTransition(bars)
     }
 
     /// 손을 뗌: finish 면 썸네일로 줄어들며 닫히고, 아니면 제자리로 돌아감.
@@ -369,7 +389,9 @@ final class PhotoTransitionAnimator: NSObject, UIViewControllerAnimatedTransitio
                 sourceView = source.view
             }
         }
-        let image = opening ? (source?.image ?? viewer.transitionImage) : (viewer.transitionImage ?? source?.image)
+        var image = opening ? (source?.image ?? viewer.transitionImage) : (viewer.transitionImage ?? source?.image)
+        // 켠 직후의 칸에는 정사각형으로 잘린 작은 그림만 있음: 그대로 쓰면 원래 비율로 늘어나 보이므로 온전한 작은 그림으로
+        if let square = image, !hasMediaRatio(square) { image = viewer.quickWholeImage() ?? square }
 
         // 열 때 썸네일이 없으면 날아갈 사진 없이 보기 화면 전체가 서서히 (닫을 때는 사진이 그 자리에서 사라짐)
         if let image, fittedRect.width > 1, fittedRect.height > 1, !(opening && thumbRect == nil) {
@@ -401,16 +423,29 @@ final class PhotoTransitionAnimator: NSObject, UIViewControllerAnimatedTransitio
         if flight == nil { viewer.view.alpha = backdrop }
     }
 
+    /// 그림의 비율이 사진의 비율과 같은지 (잘린 썸네일이 아닌지)
+    private func hasMediaRatio(_ image: UIImage) -> Bool {
+        guard image.size.width > 0, image.size.height > 0, mediaSize.width > 0, mediaSize.height > 0 else { return true }
+        let ratio = (image.size.width / image.size.height) / (mediaSize.width / mediaSize.height)
+        return abs(ratio - 1) < 0.05
+    }
+
     /// 날아가는 사진을 rect 에. cropped 면 정사각형 썸네일처럼 가운데를 꽉 채워 자르고, 아니면 사진 전체
     private func placeFlight(_ rect: CGRect, cropped: Bool) {
         guard let flight, let flightImage else { return }
         flight.frame = rect
         let bounds = CGRect(origin: .zero, size: rect.size)
-        flightImage.frame = cropped ? Geo.fill(mediaSize, in: bounds) : Geo.fit(mediaSize, in: bounds)
+        // 온전한 그림을 못 구했으면(잘린 썸네일) 늘이지 않고 꽉 채움
+        if let image = flightImage.image, !hasMediaRatio(image) {
+            flightImage.frame = Geo.fill(image.size, in: bounds)
+            return
+        }
+        flightImage.frame = cropped ? Geo.fill(mediaSize, in: bounds) : Geo.screen(mediaSize, in: bounds)
     }
 
     private func finish(completed: Bool) {
         viewerStays = opening == completed
+        viewer?.returnBarItems()
         land()
         complete(completed)
     }

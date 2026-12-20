@@ -580,12 +580,16 @@ final class InfoPanelView: UIView {
     static let cornerRadius: CGFloat = 24
     private static let mapHeight: CGFloat = 160
 
-    init(asset: PHAsset) {
+    /// 아이패드의 떠 있는 판: 글자가 조금 작고 카드는 비치는 회색 (순정)
+    private let floating: Bool
+
+    init(asset: PHAsset, floating: Bool = false) {
         self.asset = asset
+        self.floating = floating
         super.init(frame: .zero)
         backgroundColor = .clear
         stack.axis = .vertical
-        stack.spacing = InfoPanelView.cardSpacing
+        stack.spacing = floating ? 16.5 : InfoPanelView.cardSpacing
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         NSLayoutConstraint.activate([
@@ -732,10 +736,12 @@ final class InfoPanelView: UIView {
             .scaledFont(for: .systemFont(ofSize: size, weight: weight))
     }
 
+    private func bodySize(_ size: CGFloat) -> CGFloat { floating && size == 17 ? 15 : size }
+
     private func label(_ text: String, size: CGFloat = 17, weight: UIFont.Weight = .regular, color: UIColor = .label) -> UILabel {
         let label = UILabel()
         label.text = text
-        label.font = InfoPanelView.font(size, weight)
+        label.font = InfoPanelView.font(bodySize(size), weight)
         label.adjustsFontForContentSizeCategory = true
         label.textColor = color
         label.numberOfLines = 0
@@ -777,7 +783,7 @@ final class InfoPanelView: UIView {
             if index > 0 && separators { column.addArrangedSubview(separator()) }
             column.addArrangedSubview(row)
         }
-        column.backgroundColor = .secondarySystemBackground
+        column.backgroundColor = floating ? .tertiarySystemFill : .secondarySystemBackground
         column.layer.cornerRadius = InfoPanelView.cornerRadius
         column.layer.cornerCurve = .continuous
         column.clipsToBounds = true
@@ -787,16 +793,16 @@ final class InfoPanelView: UIView {
     /// 한 줄짜리 카드 (모든 사진에서 보기 · 저장한 앱 · 앨범)
     private func singleRowCard(_ content: UIView, action: (() -> Void)?) -> UIView {
         if let action {
-            return card([TapRow(content: content, vertical: 15, action: action)])
+            return card([TapRow(content: content, vertical: floating ? 17 : 15, action: action)])
         }
-        return card([padded(content, vertical: 15)])
+        return card([padded(content, vertical: floating ? 17 : 15)])
     }
 
     /// 파란 글자 버튼 ("조정")
     private func adjustButton(_ action: @escaping () -> Void) -> UIButton {
         let button = UIButton(type: .system)
         button.setTitle("조정", for: .normal)
-        button.titleLabel?.font = InfoPanelView.font(17)
+        button.titleLabel?.font = InfoPanelView.font(bodySize(17))
         button.titleLabel?.adjustsFontForContentSizeCategory = true
         button.tintColor = .systemBlue
         button.contentHorizontalAlignment = .trailing
@@ -930,8 +936,8 @@ final class InfoPanelView: UIView {
         image.backgroundColor = .tertiarySystemFill
         image.layer.cornerRadius = 6
         image.layer.cornerCurve = .continuous
-        image.widthAnchor.constraint(equalToConstant: 36).isActive = true
-        image.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        image.widthAnchor.constraint(equalToConstant: floating ? 32 : 36).isActive = true
+        image.heightAnchor.constraint(equalToConstant: floating ? 32 : 36).isActive = true
         if let cover {
             Thumbs.manager.requestImage(for: cover, targetSize: CGSize(width: 120, height: 120), contentMode: .aspectFill,
                                         options: Thumbs.options) { [weak image] got, _ in if let got { image?.image = got } }
@@ -968,7 +974,7 @@ final class InfoPanelView: UIView {
 
         let header = UIStackView()
         header.axis = .vertical
-        header.spacing = 2
+        header.spacing = floating ? -1 : 2
         let dateText = asset.creationDate.map { DateText.long($0) } ?? "날짜 없음"
         let dateLabel = label(dateText)
         let dateLine = UIStackView(arrangedSubviews: [dateLabel])
@@ -988,7 +994,7 @@ final class InfoPanelView: UIView {
         header.translatesAutoresizingMaskIntoConstraints = false
         headerBox.addSubview(header)
         NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: headerBox.topAnchor, constant: 14),
+            header.topAnchor.constraint(equalTo: headerBox.topAnchor, constant: floating ? 15 : 14),
             header.bottomAnchor.constraint(equalTo: headerBox.bottomAnchor, constant: -15),
             header.leadingAnchor.constraint(equalTo: headerBox.leadingAnchor, constant: InfoPanelView.textInset),
             header.trailingAnchor.constraint(equalTo: headerBox.trailingAnchor, constant: -InfoPanelView.textInset),
@@ -1017,7 +1023,7 @@ final class InfoPanelView: UIView {
         cameraRow.spacing = 6
         if !format.isEmpty { cameraRow.addArrangedSubview(badge(format)) }
         if isLive { cameraRow.addArrangedSubview(liveBadge()) }
-        rows.append(padded(cameraRow, vertical: 12))
+        rows.append(padded(cameraRow, vertical: floating ? 10.5 : 12))
 
         let pixels = Double(asset.pixelWidth * asset.pixelHeight) / 1_000_000
         var sizeParts = [pixels >= 1 ? "\(Int(pixels.rounded()))MP" : String(format: "%.1fMP", pixels),
@@ -1081,10 +1087,10 @@ final class InfoPanelView: UIView {
         // 3) 어디서 저장됐는지: "[앱 이름(굵게)]에서 저장됨 ›" (앱 아이콘은 공개 API 로 못 얻어서 뺌)
         if let app = entry?.app {
             let text = NSMutableAttributedString(string: app, attributes: [
-                .font: InfoPanelView.font(17, .semibold), .foregroundColor: UIColor.label,
+                .font: InfoPanelView.font(bodySize(17), .semibold), .foregroundColor: UIColor.label,
             ])
             text.append(NSAttributedString(string: "에서 저장됨", attributes: [
-                .font: InfoPanelView.font(17), .foregroundColor: UIColor.secondaryLabel,
+                .font: InfoPanelView.font(bodySize(17)), .foregroundColor: UIColor.secondaryLabel,
             ]))
             let sourceLabel = UILabel()
             sourceLabel.attributedText = text
@@ -1125,7 +1131,7 @@ final class InfoPanelView: UIView {
         if let albums, !(albums.isEmpty && extra.isEmpty) {
             var rows: [UIView] = extra.map { padded(label($0), vertical: 15) }
             rows += albums.map { album in
-                TapRow(content: albumRow(album.title, cover: album.cover), vertical: 10) { [weak self] in self?.onAction?(.openSource(album.id)) }
+                TapRow(content: albumRow(album.title, cover: album.cover), vertical: floating ? 16 : 10) { [weak self] in self?.onAction?(.openSource(album.id)) }
             }
             stack.addArrangedSubview(card(rows))
         } else {
@@ -1137,70 +1143,195 @@ final class InfoPanelView: UIView {
     }
 }
 
-// MARK: - 아이패드 정보 창 (순정: ⓘ 아래에 뜨는 폭 375pt 창. 제목과 닫기 + 같은 정보 카드)
+// MARK: - 아이패드 정보 창 (순정 iOS 27: 사진 위에 떠 있는 폭 375pt 판)
 
-final class InfoPopoverController: UIViewController {
+/// 제목 줄을 끌면 옮기고 놓으면 가까운 모서리로, 아래 손잡이를 끌면 높이를 바꿈. 열어 둔 채 사진을 넘기면 내용만 바뀜
+final class FloatingInfoPanel: UIView, UIGestureRecognizerDelegate {
     var onAction: ((InfoAction) -> Void)?
-    private let panel: InfoPanelView
+    var onClose: (() -> Void)?
+
+    private var panel: InfoPanelView
     private let scroll = UIScrollView()
+    private let header = UIView()
+    private let footer = UIView()
+    private let content = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterial))
+    /// 순정 화면에서 잰 값
     private static let width: CGFloat = 375
-    private static let headerHeight: CGFloat = 64
+    private static let headerHeight: CGFloat = 79
+    private static let footerHeight: CGFloat = 21
+    private static let minHeight: CGFloat = 148
+    private static let portraitHeight: CGFloat = 593
+    private static let margin: CGFloat = 20
+    private static let top: CGFloat = 132
+    /// 마지막에 둔 모서리 (앱을 켜 둔 동안 기억)
+    private static var corner = (right: true, bottom: false)
+    /// 손으로 바꾼 높이. nil 이면 내용만큼
+    private var chosenHeight: CGFloat?
+    private var dragStart: CGRect = .zero
+    /// 아래 모서리에서 높이를 바꾸면 위쪽 자리를 그대로 둠 (순정. 다시 옮길 때까지)
+    private var keptTop: CGFloat?
 
     init(asset: PHAsset) {
-        panel = InfoPanelView(asset: asset)
-        super.init(nibName: nil, bundle: nil)
-        preferredContentSize = CGSize(width: InfoPopoverController.width, height: 480)
+        panel = InfoPanelView(asset: asset, floating: true)
+        super.init(frame: .zero)
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.12
+        layer.shadowRadius = 10
+        layer.shadowOffset = .zero
+        content.layer.cornerRadius = 10
+        content.layer.cornerCurve = .continuous
+        content.clipsToBounds = true
+        addSubview(content)
+        let title = UILabel()
+        title.text = "정보"
+        title.font = .systemFont(ofSize: 22, weight: .bold)
+        title.accessibilityTraits = .header
+        let close = UIButton(type: .system, primaryAction: UIAction(image: UIImage(systemName: "xmark")) { [weak self] _ in
+            self?.onClose?()
+        })
+        close.setPreferredSymbolConfiguration(UIImage.SymbolConfiguration(pointSize: 19), forImageIn: .normal)
+        close.tintColor = .label
+        close.accessibilityLabel = "닫기"
+        title.sizeToFit()
+        title.frame.origin = CGPoint(x: InfoPanelView.sideInset, y: 31 - title.bounds.height / 2)
+        close.frame = CGRect(x: FloatingInfoPanel.width - 49, y: 9, width: 44, height: 44)
+        header.addSubview(title)
+        header.addSubview(close)
+        let line = UIView(frame: CGRect(x: 0, y: 0, width: FloatingInfoPanel.width, height: 0.5))
+        line.backgroundColor = .separator
+        let grabber = UIView(frame: CGRect(x: (FloatingInfoPanel.width - 60) / 2, y: 8, width: 60, height: 4))
+        grabber.backgroundColor = .tertiaryLabel
+        grabber.layer.cornerRadius = 2
+        footer.addSubview(line)
+        footer.addSubview(grabber)
+        for part in [scroll, header, footer] { content.contentView.addSubview(part) }
+        let move = UIPanGestureRecognizer(target: self, action: #selector(moved(_:)))
+        header.addGestureRecognizer(move)
+        let resize = UIPanGestureRecognizer(target: self, action: #selector(resized(_:)))
+        footer.addGestureRecognizer(resize)
+        // 판 위의 누름·끌기가 뒤의 사진으로 새지 않게
+        let shieldTap = UITapGestureRecognizer()
+        let shieldPan = UIPanGestureRecognizer()
+        for shield in [shieldTap, shieldPan] as [UIGestureRecognizer] {
+            shield.cancelsTouchesInView = false
+            shield.delegate = self
+            addGestureRecognizer(shield)
+        }
+        attachPanel()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        let title = UILabel()
-        title.text = "정보"
-        title.font = .systemFont(ofSize: 22, weight: .bold)
-        title.accessibilityTraits = .header
-        let close = UIButton(type: .system, primaryAction: UIAction(image: UIImage(systemName: "xmark")) { [weak self] _ in
-            self?.dismiss(animated: true)
-        })
-        close.tintColor = .label
-        close.accessibilityLabel = "닫기"
-        for item in [title, close, scroll] {
-            item.translatesAutoresizingMaskIntoConstraints = false
-            view.addSubview(item)
-        }
-        let guide = view.safeAreaLayoutGuide
-        NSLayoutConstraint.activate([
-            title.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: InfoPanelView.sideInset),
-            title.centerYAnchor.constraint(equalTo: guide.topAnchor, constant: 32),
-            close.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -8),
-            close.centerYAnchor.constraint(equalTo: title.centerYAnchor),
-            close.widthAnchor.constraint(equalToConstant: 44),
-            close.heightAnchor.constraint(equalToConstant: 44),
-            scroll.topAnchor.constraint(equalTo: guide.topAnchor, constant: InfoPopoverController.headerHeight),
-            scroll.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-        ])
+    /// 판 안의 제스처끼리는 같이 (가로막는 것은 뒤의 사진 쪽만)
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        other.view?.isDescendant(of: self) == true
+    }
+
+    private func attachPanel() {
         scroll.addSubview(panel)
-        panel.onContentChange = { [weak self] in self?.view.setNeedsLayout() }
+        panel.onContentChange = { [weak self] in self?.superview?.setNeedsLayout() }
         panel.onAction = { [weak self] action in self?.onAction?(action) }
     }
 
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        let width = scroll.bounds.width
-        guard width > 0 else { return }
-        let height = panel.systemLayoutSizeFitting(CGSize(width: width, height: UIView.layoutFittingCompressedSize.height),
+    /// 지금 사진의 정보로 (같은 사진이면 새 값만)
+    func show(_ asset: PHAsset) {
+        if asset.localIdentifier == panel.asset.localIdentifier {
+            panel.update(asset: asset)
+            return
+        }
+        panel.removeFromSuperview()
+        panel = InfoPanelView(asset: asset, floating: true)
+        attachPanel()
+        superview?.setNeedsLayout()
+    }
+
+    /// 내용이 다 보이는 높이 (화면에 들어가는 만큼)
+    private func maxHeight(in bounds: CGRect) -> CGFloat {
+        let full = FloatingInfoPanel.headerHeight + panel.frame.height + 18 + FloatingInfoPanel.footerHeight
+        let room = bounds.height - FloatingInfoPanel.top - 34
+        let cap = bounds.height > bounds.width ? min(room, FloatingInfoPanel.portraitHeight) : room
+        return max(FloatingInfoPanel.minHeight, min(full, cap))
+    }
+
+    func place(in bounds: CGRect, bottomInset: CGFloat) {
+        guard !dragging else { return }
+        if placedSize != bounds.size {
+            placedSize = bounds.size
+            keptTop = nil
+        }
+        let height = panel.systemLayoutSizeFitting(CGSize(width: FloatingInfoPanel.width, height: UIView.layoutFittingCompressedSize.height),
                                                    withHorizontalFittingPriority: .required,
                                                    verticalFittingPriority: .fittingSizeLevel).height
-        panel.frame = CGRect(x: 0, y: 0, width: width, height: height)
-        scroll.contentSize = CGSize(width: width, height: height + InfoPanelView.cardSpacing)
-        let wanted = CGSize(width: InfoPopoverController.width,
-                            height: InfoPopoverController.headerHeight + height + InfoPanelView.cardSpacing)
-        if preferredContentSize != wanted { preferredContentSize = wanted }
+        panel.frame = CGRect(x: 0, y: 0, width: FloatingInfoPanel.width, height: height)
+        scroll.contentSize = CGSize(width: FloatingInfoPanel.width, height: height + 18)
+        let limit = maxHeight(in: bounds)
+        let size = CGSize(width: FloatingInfoPanel.width, height: min(limit, chosenHeight ?? limit))
+        let corner = FloatingInfoPanel.corner
+        let bottom = bounds.height - bottomInset - FloatingInfoPanel.margin - size.height
+        frame = CGRect(x: corner.right ? bounds.width - FloatingInfoPanel.margin - size.width : FloatingInfoPanel.margin,
+                       y: corner.bottom ? (keptTop ?? max(FloatingInfoPanel.top, bottom)) : FloatingInfoPanel.top, width: size.width, height: size.height)
+        bottomSpace = bottomInset
+        layoutParts()
+    }
+
+    private var bottomSpace: CGFloat = 0
+    private var placedSize: CGSize = .zero
+    private var dragging = false
+
+    private func layoutParts() {
+        content.frame = bounds
+        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: 10).cgPath
+        header.frame = CGRect(x: 0, y: 0, width: bounds.width, height: 64)
+        footer.frame = CGRect(x: 0, y: bounds.height - FloatingInfoPanel.footerHeight, width: bounds.width, height: FloatingInfoPanel.footerHeight)
+        scroll.frame = CGRect(x: 0, y: FloatingInfoPanel.headerHeight, width: bounds.width,
+                              height: max(0, bounds.height - FloatingInfoPanel.headerHeight - FloatingInfoPanel.footerHeight))
+    }
+
+    @objc private func moved(_ gesture: UIPanGestureRecognizer) {
+        guard let host = superview else { return }
+        switch gesture.state {
+        case .began:
+            dragging = true
+            dragStart = frame
+        case .changed:
+            let move = gesture.translation(in: host)
+            frame = dragStart.offsetBy(dx: move.x, dy: move.y)
+        case .ended, .cancelled, .failed:
+            dragging = false
+            keptTop = nil
+            // 놓는 속도까지 보태 가까운 모서리로
+            let speed = gesture.velocity(in: host)
+            let target = CGPoint(x: frame.midX + speed.x * 0.15, y: frame.midY + speed.y * 0.15)
+            FloatingInfoPanel.corner = (target.x > host.bounds.midX, target.y > host.bounds.midY)
+            UIView.animate(springDuration: 0.4, bounce: 0.1, options: [.allowUserInteraction]) {
+                self.place(in: host.bounds, bottomInset: self.bottomSpace)
+            }
+        default:
+            break
+        }
+    }
+
+    @objc private func resized(_ gesture: UIPanGestureRecognizer) {
+        guard let host = superview else { return }
+        switch gesture.state {
+        case .began:
+            dragging = true
+            dragStart = frame
+        case .changed:
+            let limit = maxHeight(in: host.bounds)
+            let height = min(limit, max(FloatingInfoPanel.minHeight, dragStart.height + gesture.translation(in: host).y))
+            chosenHeight = height >= limit - 1 ? nil : height
+            frame.size.height = height
+            layoutParts()
+        case .ended, .cancelled, .failed:
+            dragging = false
+            if FloatingInfoPanel.corner.bottom { keptTop = frame.minY }
+        default:
+            break
+        }
     }
 }
 
