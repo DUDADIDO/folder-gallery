@@ -149,11 +149,15 @@ final class AssetCell: UICollectionViewCell {
     override func layoutSubviews() {
         super.layoutSubviews()
         // 확대 전환 중에는 시스템이 thumbView 에 변형을 걸 수 있어서 frame 대신 크기와 중심만 (같으면 건드리지 않음)
-        let bounds = contentView.bounds
+        let bounds = photoRect
         let size = CGRect(origin: .zero, size: bounds.size)
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
         if thumbView.bounds != size { thumbView.bounds = size }
         if thumbView.center != center { thumbView.center = center }
+        if let dimView {
+            if dimView.frame != bounds { dimView.frame = bounds }
+            dimView.layer.cornerRadius = imageView.layer.cornerRadius
+        }
         // 길이(오른쪽 아래)·하트(왼쪽 아래)·체크(오른쪽 아래, 순정)
         if let durationLabel = durationView, durationLabel.text != nil {
             let fit = durationLabel.sizeThatFits(CGSize(width: 200, height: 40))
@@ -165,8 +169,8 @@ final class AssetCell: UICollectionViewCell {
         if let badge = badgeView, !badge.isHidden {
             // 칸이 작으면 체크도 작게 (순정: 15·31칸에서는 칸 크기에 맞춰 줄어듦)
             let side = min(21.67, max(10, (bounds.width * 0.55).rounded()))
-            let margin: CGFloat = side < 21.67 ? 2 : 4
-            badge.frame = CGRect(x: bounds.width - margin - side, y: bounds.height - margin - side, width: side, height: side)
+            let margin: CGFloat = side < 21.67 ? 2 : (photoRatio == nil ? 4 : 7)
+            badge.frame = CGRect(x: bounds.maxX - margin - side, y: bounds.maxY - margin - side, width: side, height: side)
             badge.layer.cornerRadius = side / 2
         }
     }
@@ -183,9 +187,27 @@ final class AssetCell: UICollectionViewCell {
     var aspectFit = false {
         didSet {
             guard aspectFit != oldValue else { return }
-            imageView.contentMode = aspectFit ? .scaleAspectFit : .scaleAspectFill
+            imageView.contentMode = photoRatio == nil && aspectFit ? .scaleAspectFit : .scaleAspectFill
             imageView.backgroundColor = aspectFit ? .clear : .secondarySystemBackground
         }
+    }
+
+    /// 순정 아이패드 앨범: 칸 대신 사진 모양(너비 ÷ 높이) 그대로 둥근 판. 하트·길이·체크도 사진에 붙음
+    var photoRatio: CGFloat? {
+        didSet {
+            guard photoRatio != oldValue else { return }
+            imageView.contentMode = photoRatio == nil && aspectFit ? .scaleAspectFit : .scaleAspectFill
+            setNeedsLayout()
+        }
+    }
+
+    /// 칸 안에서 사진이 놓이는 자리
+    private var photoRect: CGRect {
+        let bounds = contentView.bounds
+        guard let photoRatio, photoRatio > 0, bounds.width > 0, bounds.height > 0 else { return bounds }
+        var size = bounds.size
+        if photoRatio > size.width / size.height { size.height = size.width / photoRatio } else { size.width = size.height * photoRatio }
+        return CGRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2, width: size.width, height: size.height)
     }
 
     func setFavorite(_ on: Bool) {
@@ -503,11 +525,13 @@ final class PhotoGridLayout: UICollectionViewLayout {
     static let phoneCoverRatio: CGFloat = 1.2265
     static let coverGap: CGFloat = 2
     /// 표지 높이 ÷ 너비. 아이패드처럼 넓으면 화면을 다 덮지 않게 낮게
-    static func coverRatio(width: CGFloat) -> CGFloat {
+    static func coverRatio(_ size: CGSize) -> CGFloat {
+        guard size.width > 600 else { return phoneCoverRatio }
         // 아이폰 가로: 순정은 852pt 너비에 273pt + 틈 2pt
-        if width > 600, UIDevice.current.userInterfaceIdiom == .phone { return 0.3228 }
-        // 아이패드 가로(넓음)에서는 높이를 세로일 때쯤(약 520pt)으로 묶음. 안 묶으면 화면을 거의 다 덮음
-        return width > 600 ? min(0.62, 520 / width) : phoneCoverRatio
+        if UIDevice.current.userInterfaceIdiom == .phone { return 0.3228 }
+        // 아이패드: 순정은 화면 높이를 따름 (11인치 세로 1194pt 에 715pt, 가로 834pt 에 457pt) + 틈 2pt
+        let share: CGFloat = size.height >= size.width ? 0.5988 : 0.5484
+        return (size.height * share + coverGap) / size.width
     }
     /// 칸 크기를 바꾸는 중인 상태: columns 배치의 사진 줄(높이·사이)을 scale 배로. 머리글 높이는 그대로
     struct Zoom {
@@ -534,6 +558,8 @@ final class PhotoGridLayout: UICollectionViewLayout {
         let header: CGFloat
         /// 사진 사이 간격 (촘촘한 칸은 0)
         let spacing: CGFloat
+        /// 왼쪽·오른쪽·맨 위 여백 (넓게 띄운 배치만)
+        let margin: CGFloat
         /// 묶음마다 맨 위(머리글 위). 마지막에 전체 높이가 하나 더 있음
         var tops: [CGFloat] = []
         /// 1칸일 때만: 사진(평평한 차례)마다 위·높이
@@ -553,6 +579,24 @@ final class PhotoGridLayout: UICollectionViewLayout {
         let scale = UIScreen.main.scale
         return (1.5 * scale).rounded(.down) / scale
     }()
+
+    /// 순정 아이패드 앨범의 종횡비 격자: 사진 사이와 가장자리를 넓게 띄움
+    var airy = false {
+        didSet { if airy != oldValue { cache.removeAll(); invalidateLayout() } }
+    }
+    /// 그때의 사진 모서리
+    static let airyCornerRadius: CGFloat = 6
+
+    /// 넓게 띄운 배치의 틈 (순정 11인치: 세로 10pt, 가로 17pt. 칸 수와 상관없음). 아니면 nil
+    private func airyGap(_ columns: Int) -> CGFloat? {
+        guard airy, columns > 1, !PhotoGridLayout.isCompact(columns) else { return nil }
+        return coverSize.height >= width ? 10 : 17
+    }
+
+    /// 그 칸 수에서 사진 사이 간격
+    func spacing(columns: Int) -> CGFloat {
+        PhotoGridLayout.isCompact(columns) ? 0 : (airyGap(columns) ?? PhotoGridLayout.spacing)
+    }
 
     /// 지금 칸 수 (칸 크기를 바꾸는 중이 아닐 때)
     var columns = 5 {
@@ -732,6 +776,7 @@ final class PhotoGridLayout: UICollectionViewLayout {
     private var starts: [Int] = []
     private var cache: [Int: Geometry] = [:]
     private var cachedWidth: CGFloat = -1
+    private var cachedHeight: CGFloat = -1
     private var cachedOriginX: CGFloat = 0
 
     /// 묶음마다 사진 수 (다시 불러올 때마다)
@@ -762,25 +807,29 @@ final class PhotoGridLayout: UICollectionViewLayout {
     }
 
     private var originX: CGFloat { sideInsets.left }
+    /// 표지 높이를 정할 크기 (아이패드는 표지가 화면 높이를 따름)
+    private var coverSize: CGSize { CGSize(width: width, height: collectionView?.bounds.height ?? 0) }
     /// 사진이 놓이는 너비
     var contentWidth: CGFloat { width }
 
     private func geometry(_ columns: Int) -> Geometry {
         let width = self.width
         let originX = self.originX
-        if width != cachedWidth || originX != cachedOriginX {
+        if width != cachedWidth || originX != cachedOriginX || coverSize.height != cachedHeight {
             cache.removeAll()
             cachedWidth = width
+            cachedHeight = coverSize.height
             cachedOriginX = originX
         }
         if let cached = cache[columns] { return cached }
         let perRow = max(1, columns)
-        let spacing = PhotoGridLayout.isCompact(perRow) ? 0 : PhotoGridLayout.spacing
+        let spacing = self.spacing(columns: perRow)
+        let margin = airyGap(perRow) ?? 0
         // 칸 너비는 나눈 값 그대로 (내림하면 25칸에서 오른쪽에 20pt 가까이 빔). 자리는 itemFrame 에서 화소에 맞춤
         let side = perRow == 1 ? width : max(PhotoGridLayout.isCompact(perRow) ? 8 : 20,
-                                             (width - spacing * CGFloat(perRow - 1)) / CGFloat(perRow))
-        let header = headerHeight ?? (width * PhotoGridLayout.coverRatio(width: width)).rounded()
-        var geometry = Geometry(columns: perRow, x: originX, width: width, side: side, header: header, spacing: spacing)
+                                             (width - margin * 2 - spacing * CGFloat(perRow - 1)) / CGFloat(perRow))
+        let header = headerHeight ?? (width * PhotoGridLayout.coverRatio(coverSize)).rounded()
+        var geometry = Geometry(columns: perRow, x: originX, width: width, side: side, header: header, spacing: spacing, margin: margin)
         geometry.tops.reserveCapacity(counts.count + 1)
         var y: CGFloat = 0
         if perRow == 1 {
@@ -804,7 +853,7 @@ final class PhotoGridLayout: UICollectionViewLayout {
                 }
             } else if count > 0 {
                 let rows = rowCount(section, perRow)
-                if rows > 0 { y += CGFloat(rows) * side + CGFloat(rows - 1) * spacing }
+                if rows > 0 { y += margin * 2 + CGFloat(rows) * side + CGFloat(rows - 1) * spacing }
             }
         }
         geometry.tops.append(y)
@@ -881,7 +930,7 @@ final class PhotoGridLayout: UICollectionViewLayout {
     /// 앨범 표지의 높이 (맨 위 묶음의 머리글. 칸 크기를 바꿔도 그대로). 날짜 머리글이면 nil
     var coverHeight: CGFloat? {
         guard headerHeight == nil, !counts.isEmpty else { return nil }
-        return (width * PhotoGridLayout.coverRatio(width: width)).rounded()
+        return (width * PhotoGridLayout.coverRatio(coverSize)).rounded()
     }
 
     /// 사진 줄을 scale 배로 했을 때 묶음 section 의 맨 위 (머리글은 그대로). section 이 묶음 수면 전체 높이
@@ -932,11 +981,13 @@ final class PhotoGridLayout: UICollectionViewLayout {
         let row = PhotoGridLayout.floorDiv(shifted, geometry.columns)
         let column = ((shifted % geometry.columns) + geometry.columns) % geometry.columns
         // 칸 끝을 화소에 맞춤 (칸마다 1화소쯤 다를 수 있지만 사이 간격은 같고 오른쪽 끝까지 꽉 참)
-        let minX = pixel(geometry.x + CGFloat(column) * step)
-        let maxX = column == geometry.columns - 1 ? geometry.x + geometry.width
-            : pixel(geometry.x + CGFloat(column) * step + geometry.side)
-        let minY = pixel(geometry.tops[section] + geometry.header + CGFloat(row) * step)
-        let maxY = pixel(geometry.tops[section] + geometry.header + CGFloat(row) * step + geometry.side)
+        let left = geometry.x + geometry.margin
+        let top = geometry.tops[section] + geometry.header + geometry.margin
+        let minX = pixel(left + CGFloat(column) * step)
+        let maxX = column == geometry.columns - 1 ? geometry.x + geometry.width - geometry.margin
+            : pixel(left + CGFloat(column) * step + geometry.side)
+        let minY = pixel(top + CGFloat(row) * step)
+        let maxY = pixel(top + CGFloat(row) * step + geometry.side)
         return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
@@ -978,7 +1029,7 @@ final class PhotoGridLayout: UICollectionViewLayout {
                         flat += 1
                     }
                 } else {
-                    let top = geometry.tops[section] + geometry.header
+                    let top = geometry.tops[section] + geometry.header + geometry.margin
                     let lead = self.lead(section, geometry.columns)
                     let rows = rowCount(section, geometry.columns)
                     let firstRow = max(0, Int(floor((rect.minY - top) / step)))
@@ -1001,9 +1052,10 @@ final class PhotoGridLayout: UICollectionViewLayout {
     override func prepare() {
         super.prepare()
         defer { onPrepare?() }
-        if width != cachedWidth || originX != cachedOriginX {
+        if width != cachedWidth || originX != cachedOriginX || coverSize.height != cachedHeight {
             cache.removeAll()
             cachedWidth = width
+            cachedHeight = coverSize.height
             cachedOriginX = originX
         }
     }
@@ -1159,6 +1211,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     /// 앨범: 표지가 지나간 뒤 뜨는 작은 제목
     private lazy var compactTitle = CompactAlbumTitle()
     private var compactTitleShown = (shade: false, text: false)
+    private var windowControlsInset: CGFloat = 0
+    private var measuringControls = false
     /// 보관함 아래 [년 | 월 | 전체] (끝까지 오므렸거나 년·월 보기일 때)
     private let modeBar = LibraryModeBar()
     private var moments: MomentsViewController?
@@ -1241,7 +1295,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         columns = target
         gridLayout.columns = target
         gridLayout.strips = isRoot && PhotoGridLayout.isCompact(target) && metalView != nil && moments == nil && !selecting
-            && !Prefs.aspectGrid && !GridViewController.oldThumbPath
+            && !aspectGrid && !GridViewController.oldThumbPath
         updateThumbSize()
         reloadKeepingSelection()
     }
@@ -1508,6 +1562,31 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         return formatter
     }()
 
+    /// 넓은 아이패드의 앨범 화면 (순정: 여기만 종횡비 격자가 기본. 좁은 창은 아이폰처럼 정사각형)
+    private var isWideAlbum: Bool {
+        !isRoot && traitCollection.userInterfaceIdiom == .pad && traitCollection.isWide
+    }
+    /// 앨범 칸 수 (아이패드의 좁은 창은 따로 기억)
+    private var savedAlbumColumns: Int {
+        get {
+            let narrow = traitCollection.userInterfaceIdiom == .pad && !isWideAlbum
+            let saved = narrow ? Prefs.narrowAlbumGridColumns : Prefs.albumGridColumns
+            return levels.contains(saved) ? saved : (isWideAlbum ? 5 : 3)
+        }
+        set {
+            if traitCollection.userInterfaceIdiom == .pad, !isWideAlbum {
+                Prefs.narrowAlbumGridColumns = newValue
+            } else {
+                Prefs.albumGridColumns = newValue
+            }
+        }
+    }
+    /// 종횡비 격자로 보는지
+    private var aspectGrid: Bool {
+        get { isWideAlbum ? Prefs.wideAlbumAspectGrid : Prefs.aspectGrid }
+        set { if isWideAlbum { Prefs.wideAlbumAspectGrid = newValue } else { Prefs.aspectGrid = newValue } }
+    }
+
     init(folder: Folder, isRoot: Bool = false) {
         self.folder = folder
         self.isRoot = isRoot
@@ -1553,7 +1632,27 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // 앨범 표지는 정사각형 (앨범 카드와 같은 모양이라 확대 전환이 딱 맞음)
         // 보관함·미분류는 날짜 머리글 없이 한 덩어리 (순정 iOS 27: 날짜는 제목 밑에 지금 보이는 곳 기준으로)
         gridLayout.headerHeight = isRoot ? 0 : nil
+        if !isRoot, traitCollection.userInterfaceIdiom == .pad { columns = savedAlbumColumns }
         gridLayout.columns = columns
+        gridLayout.airy = isWideAlbum && aspectGrid
+        if !isRoot, traitCollection.userInterfaceIdiom == .pad {
+            // 창을 넓히고 좁히면 격자 모양이 바뀜
+            registerForTraitChanges([UITraitHorizontalSizeClass.self]) { (grid: Self, _: UITraitCollection) in
+                // 칸 수도 그 너비에서 쓰던 대로. 보던 자리는 viewWillTransition 이 되돌림
+                grid.finishPinchNow()
+                grid.columns = grid.savedAlbumColumns
+                grid.gridLayout.columns = grid.columns
+                grid.gridLayout.airy = grid.isWideAlbum && grid.aspectGrid
+                grid.updateThumbSize()
+                grid.reloadKeepingSelection()
+                grid.updateChrome()
+            }
+        }
+        if traitCollection.userInterfaceIdiom == .pad {
+            registerForTraitChanges([UITraitHorizontalSizeClass.self]) { (grid: Self, _: UITraitCollection) in
+                if grid.selecting { grid.toolbarItems = grid.selectionToolbarItems() }
+            }
+        }
         gridLayout.aspect = { [weak self] flat in
             guard let self, flat >= 0, flat < self.list.count else { return 1 }
             // 뒤에서 미리 만들어 둔 비율 표 (사진을 하나씩 읽으면 1만 장에 수십~수백 ms)
@@ -1686,14 +1785,18 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             compactTitle.barCenterY = view.convert(bar.bounds, from: bar).midY
         }
         // 왼쪽: 뒤로 버튼 옆 (순정 72pt). 오른쪽: 단추 셋 앞까지. 고르는 중에는 '전체 선택'과 단추 둘 사이 가운데
-        let left = view.safeAreaInsets.left, right = view.bounds.width - view.safeAreaInsets.right
-        compactTitle.textRange = selecting ? (left + 120)...max(left + 120, right - 120) : besideBackButton...max(besideBackButton, right - 195)
+        let controls = windowControlsInset
+        let left = view.safeAreaInsets.left + controls, right = view.bounds.width - view.safeAreaInsets.right
+        let side: CGFloat = isWideAlbum ? 225 : 120   // 넓은 화면은 '전체 선택'도 오른쪽에 있음
+        compactTitle.textRange = selecting ? (left + side)...max(left + side, right - side) : besideBackButton...max(besideBackButton, right - 195)
         // 핀치 중에는 띠는 바로, 글자는 사진이 막대 밑에 닿으면 (그리고 있는 배치의 자리로 봄)
         let zooming = stockZoom != nil
         var offset = collectionView.contentOffset.y
         if zooming, let main = metalLayers.last(where: { $0.alpha >= 0.5 }) { offset = main.offset }
-        let text = !list.isEmpty && offset + barBottom > cover - 45
-        let shown = (shade: text || zooming || (!list.isEmpty && offset > 60), text: text)
+        // 좁은 창에서 단추 사이에 자리가 없으면 글자는 뺌 (겹치거나 잘리지 않게)
+        let fits = controls == 0 || compactTitle.textRange.upperBound - compactTitle.textRange.lowerBound >= 80
+        let text = fits && !list.isEmpty && offset + barBottom > cover - 45
+        let shown = (shade: text || (!list.isEmpty && offset + barBottom > cover - 45) || zooming || (!list.isEmpty && offset > 60), text: text)
         guard shown != compactTitleShown else { return }
         // 띠는 핀치를 시작하면 표지가 사라지는 것과 같이 바로
         let now = !animated || (zooming && shown.shade != compactTitleShown.shade)
@@ -1716,6 +1819,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         updateLevelsIfNeeded()
         updateThumbSize()
         updateBarShade()
+        measureWindowControls()
         if !isRoot { updateCompactTitle(animated: false) }
         if isRoot {
             layoutTitleOverlay()
@@ -3001,7 +3105,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let wasAtLatest = isRoot && isAtLatest
         let top = topVisibleItem()
         gridLayout.columns = value
-        if isRoot { Prefs.gridColumns = value } else { Prefs.albumGridColumns = value }
+        if isRoot { Prefs.gridColumns = value } else { savedAlbumColumns = value }
         updateThumbSize()
         reloadKeepingSelection()
         collectionView.layoutIfNeeded()
@@ -3067,7 +3171,34 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     /// 뒤로 단추(44) 바로 옆, 12 띄운 자리. 가로 아이폰은 단추가 안전 영역보다 21.5 바깥에 있음
     private var besideBackButton: CGFloat {
         let left = view.safeAreaInsets.left
-        return (traitCollection.verticalSizeClass == .compact && left > 22 ? left - 21.5 : left + 16) + 44 + 12
+        return (traitCollection.verticalSizeClass == .compact && left > 22 ? left - 21.5 : left + 16) + 44 + 12 + windowControlsInset
+    }
+
+    /// 아이패드 창의 왼쪽 위 조절 점 때문에 단추가 밀린 폭을 잼 (시스템이 알려 주는 여백에는 이 폭이 없음).
+    /// 전체 화면·아이폰은 0. 막대가 단추를 놓은 뒤에 재야 하므로 한 박자 늦게
+    private func measureWindowControls() {
+        guard traitCollection.userInterfaceIdiom == .pad, !measuringControls else { return }
+        measuringControls = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.measuringControls = false
+            guard !self.transitioning, self.view.window != nil, self.navigationController?.topViewController === self,
+                  let bar = self.navigationController?.navigationBar else { return }
+            var first = CGFloat.greatestFiniteMagnitude
+            var queue: [UIView] = bar.subviews
+            while let next = queue.popLast() {
+                guard !next.isHidden, next.alpha > 0.01 else { continue }
+                if next is UIControl, next.bounds.width > 20 { first = min(first, next.convert(next.bounds, to: self.view).minX) }
+                queue += next.subviews
+            }
+            guard first < self.view.bounds.width / 2 else { return }
+            // 밀리지 않은 단추는 10~14pt 자리
+            let shift = first - self.view.safeAreaInsets.left - 10
+            let inset = shift > 20 ? shift : 0
+            guard abs(inset - self.windowControlsInset) > 5 else { return }
+            self.windowControlsInset = inset
+            if self.isRoot { self.layoutTitleOverlay() } else { self.updateCompactTitle(animated: false) }
+        }
     }
 
     private func layoutTitleOverlay() {
@@ -3083,7 +3214,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             buttonRoom = 56
         }
         // 다른 화면에서 밀고 들어왔으면(사진 정리 앱의 미분류) 뒤로 단추가 있으므로 그 옆에서 시작
-        titleOverlay.leading = hasBackButton && !selecting ? besideBackButton : view.safeAreaInsets.left + 16 + buttonRoom
+        titleOverlay.leading = hasBackButton && !selecting ? besideBackButton : view.safeAreaInsets.left + 16 + buttonRoom + windowControlsInset
+        // 좁은 창에서 단추 사이에 제목 자리가 없으면 제목은 빼고 개수만 단추 밑에
+        let hideTitle = windowControlsInset > 0 && view.bounds.width - (selecting ? 180 : 245) - titleOverlay.leading < 100
+        titleOverlay.titleHidden = hideTitle
+        if hideTitle { titleOverlay.leading = view.safeAreaInsets.left + 16 }
         updateTitleOverlay()
     }
 
@@ -3325,7 +3460,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         }
         // 31칸은 풀린 화소 표에서 바로 그려서 미리 올릴 것이 없음
         let side = ThumbStore.side(for: thumbSize)
-        guard side > ThumbTable.side || Prefs.aspectGrid else { return }
+        guard side > ThumbTable.side || aspectGrid else { return }
         ThumbStore.shared.preheat(order.map { list[$0] }, side: side)
     }
 
@@ -3383,6 +3518,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         scheduleStripCheck(after: 0.6)
         DispatchQueue.main.async { [weak self] in self?.runActionAfterOpening() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.warmMetal() }
+        measureWindowControls()
         // 전환을 취소하고 돌아왔을 때도 다시 막음
         blockSwipeAnywhereIfAlbum()
         refreshVisibleHearts()
@@ -3858,7 +3994,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         pinch = PinchState(base: base, startScale: max(0.01, gesture.scale), target: nil, progress: 0,
                            anchor: anchor, anchorFraction: fraction, anchorFractionX: fractionX,
                            fingerY: point.y - collectionView.contentOffset.y, fingerX: point.x, shown: base)
-        if metalView != nil, !Prefs.aspectGrid {
+        if metalView != nil, !aspectGrid {
             startStockPinch(gesture, base: base, anchor: anchor, frame: frame, point: point)
             return
         }
@@ -3938,7 +4074,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     ///  · 칸이 많아지는 쪽(5 → 15): 15 ÷ 5 = 3구역 가운데 손가락 쪽 구역에 지금 보던 줄이 그대로 들어가게 (직전 배치를 다시 쓰지 않음)
     ///  · 칸이 적어지는 쪽(15 → 5): 잡은 사진이 손가락 밑 열에 오게
     private func phaseTarget(_ state: inout PinchState) {
-        guard metalView != nil, !Prefs.aspectGrid, let target = state.target, state.phasedFor != target,
+        guard metalView != nil, !aspectGrid, let target = state.target, state.phasedFor != target,
               levels[target] > 1, levels[state.base] > 1 else { return }
         state.phasedFor = target
         let from = levels[state.base], to = levels[target]
@@ -3975,7 +4111,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             let sparse = dense == target ? state.base : target
             // 적은 쪽 배치를 지금 크기로 그리면 화면 너비의 얼마를 덮나 (1 이면 꽉 참)
             let coverage = pinchSide(state) / levelSide(sparse)
-            if metalView != nil, !Prefs.aspectGrid {
+            if metalView != nil, !aspectGrid {
                 // 순정: 많은 쪽 배치는 2.5배까지만 키워 씀 (alphaMaxAcceptableScale). 그보다 커야 하면 적은 쪽 배치를 줄여서 보여 줌.
                 // 다 가면(적은 쪽이 화면을 꽉 채움) 적은 쪽으로
                 let denseScale = pinchSide(state) / max(1, levelSide(dense))
@@ -4021,7 +4157,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private func switchShown(to index: Int, _ state: inout PinchState, duration: TimeInterval = 0.18) {
         removePinchFade()
         // Metal 로 두 배치를 직접 섞는 중이면 화면을 떠서 겹칠 필요가 없음
-        if metalView != nil, !Prefs.aspectGrid, levels[state.base] > 1, state.target.map({ levels[$0] > 1 }) ?? true {
+        if metalView != nil, !aspectGrid, levels[state.base] > 1, state.target.map({ levels[$0] > 1 }) ?? true {
             if state.shown != index {
                 metalFade = (state.shown, CACurrentMediaTime())
                 if metalFadeLink == nil {
@@ -4085,11 +4221,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // 자리는 가끔만 잡고(조금 작게 잡아 둠), 그 사이는 격자 전체를 손가락 중심으로 키워서 보여 줌
         // Metal 로 그리면 촘촘한 배치(15·31칸)는 얼마나 키우든 Metal 로, 프레임마다 정확한 크기로 (뷰가 없어서 쌈)
         // Metal 핀치: 1칸이 끼지 않는 단계 사이에서는 칸 셀을 아예 안 쓰고 두 배치를 Metal 로 겹쳐 그림 (순정 방식)
-        let metalPinch = metalView != nil && !Prefs.aspectGrid && levels[state.base] > 1
+        let metalPinch = metalView != nil && !aspectGrid && levels[state.base] > 1
             && (state.target.map { levels[$0] > 1 } ?? true)
-        let exact = metalPinch || (metalView != nil && isRoot && PhotoGridLayout.isCompact(columns) && !Prefs.aspectGrid)
+        let exact = metalPinch || (metalView != nil && isRoot && PhotoGridLayout.isCompact(columns) && !aspectGrid)
         let wantsStrips = exact || (isRoot && CGFloat(columns) / want >= 12 && PhotoGridLayout.isCompact(columns)
-            && !Prefs.aspectGrid && !GridViewController.oldThumbPath)
+            && !aspectGrid && !GridViewController.oldThumbPath)
         metalRefreshHeld = metalPinch
         defer { metalRefreshHeld = false }
         let needsLayout = exact || pinchLaid?.columns != columns || want < (pinchLaid?.scale ?? 0) || want > (pinchLaid?.scale ?? 0) * 1.7
@@ -4184,7 +4320,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     /// 그 칸 수 배치의 칸 간격 (한 변 + 사이 틈)
     private func levelPitch(_ index: Int) -> CGFloat {
-        levelSide(index) + (PhotoGridLayout.isCompact(levels[index]) ? 0 : PhotoGridLayout.spacing)
+        levelSide(index) + gridLayout.spacing(columns: levels[index])
     }
 
     /// 핀치 중 그 칸 수 배치를 어떻게 놓을지. 순정 녹화(번호가 다 다른 사진, 전환 구간을 잘게)에서 읽은 대로:
@@ -4397,7 +4533,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // 31칸으로 끝나면 바로 줄 모드로 (칸 2천 개를 만들지 않음. 표에 없는 사진이 있으면 뒤에 칸으로 되돌아감)
         gridLayout.strips = (newColumns == densestColumns || (metalView != nil && PhotoGridLayout.isCompact(newColumns)))
             && isRoot && moments == nil && !selecting
-            && !Prefs.aspectGrid && !GridViewController.oldThumbPath
+            && !aspectGrid && !GridViewController.oldThumbPath
         gridLayout.zoom = nil
         gridLayout.zoomStrips = false
         gridLayout.columns = newColumns
@@ -4410,7 +4546,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             if isRoot {
                 Prefs.gridColumns = columns
             } else {
-                Prefs.albumGridColumns = columns
+                savedAlbumColumns = columns
             }
             if !PhotoGridLayout.isCompact(newColumns) {
                 Thumbs.manager.stopCachingImagesForAllAssets()
@@ -4418,6 +4554,13 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             }
             DenseThumbs.shared.cancelWarm()
             updateThumbSize()
+            // 넓은 아이패드 앨범: 이미 떠 있는 칸의 모양도 새 칸 수에 맞춤
+            if isWideAlbum, aspectGrid {
+                for path in collectionView.indexPathsForVisibleItems where !isAddTile(path) {
+                    if let cell = collectionView.cellForItem(at: path) as? AssetCell { applyShape(cell, assetAt(path)) }
+                }
+                collectionView.layoutIfNeeded()
+            }
             // 칸이 커졌으면 보이는 칸만 더 큰 썸네일로 (작아졌으면 지금 그림으로 충분)
             if grew { reloadVisibleThumbnails() }
             alignShortContent()
@@ -4774,7 +4917,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     func zoomCoverRect() -> CGRect {
         var size = isViewLoaded ? view.bounds.size : .zero
         if size.width <= 0 { size = navigationController?.view.bounds.size ?? .zero }
-        let cover = (size.width * PhotoGridLayout.coverRatio(width: size.width)).rounded() - PhotoGridLayout.coverGap
+        let cover = (size.width * PhotoGridLayout.coverRatio(size)).rounded() - PhotoGridLayout.coverGap
         let height = min(cover, size.height > 0 ? size.height : cover)
         return CGRect(x: 0, y: 0, width: size.width, height: height)
     }
@@ -4887,18 +5030,32 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         cell.assetID = id
         cell.spokenAsset = asset
         // 셀로 넘어가는 중: 그림이 오기 전엔 투명 (회색 칸 대신 밑의 Metal 그림)
-        cell.imageView.backgroundColor = (handoffCells || (Prefs.aspectGrid && columns > 1)) ? .clear : .secondarySystemBackground
+        cell.imageView.backgroundColor = (handoffCells || showsWholePhoto) ? .clear : .secondarySystemBackground
         cell.selecting = selecting
         // 끝까지 오므린 보관함(25칸)은 칸이 1000개 넘게 보여서 하트·길이는 그리지 않음 (순정도 안 보임)
         let dense = isDense
         cell.setDuration(!dense && asset.mediaType == .video ? asset.duration : nil)
         cell.setFavorite(!dense && asset.isFavorite)
-        cell.aspectFit = Prefs.aspectGrid && columns > 1
-        // 순정: 사진 한 장씩 보이는 칸(1·3·5)은 모서리를 살짝 둥글게
-        let corner = PhotoGridLayout.isCompact(columns) || cell.aspectFit ? 0 : PhotoGridLayout.cornerRadius
-        if cell.imageView.layer.cornerRadius != corner { cell.imageView.layer.cornerRadius = corner }
+        applyShape(cell, asset)
         loadThumbnail(into: cell, asset: asset)
         return cell
+    }
+
+    /// 칸에 사진 전체를 보이는지 (종횡비 격자. 순정 아이패드 앨범의 촘촘한 칸은 늘 정사각형)
+    private var showsWholePhoto: Bool {
+        aspectGrid && columns > 1 && !(isWideAlbum && PhotoGridLayout.isCompact(columns))
+    }
+
+    /// 지금 칸 수에 맞는 칸 모양 (정사각형 · 사진 전체 · 둥근 사진 판)
+    private func applyShape(_ cell: AssetCell, _ asset: PHAsset) {
+        let fits = showsWholePhoto
+        let airy = fits && isWideAlbum
+        cell.aspectFit = fits
+        cell.photoRatio = airy && asset.pixelHeight > 0 ? CGFloat(asset.pixelWidth) / CGFloat(asset.pixelHeight) : nil
+        // 순정: 사진 한 장씩 보이는 칸(1·3·5)은 모서리를 살짝 둥글게
+        let corner = airy ? PhotoGridLayout.airyCornerRadius
+            : (PhotoGridLayout.isCompact(columns) || fits ? 0 : PhotoGridLayout.cornerRadius)
+        if cell.imageView.layer.cornerRadius != corner { cell.imageView.layer.cornerRadius = corner }
     }
 
     /// 지금 칸 수에 맞는 크기로 썸네일을 받음 (받는 동안은 지금 그림을 그대로 둠)
@@ -5375,7 +5532,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     /// 그 칸 수 배치를 1배로 top 부터 한 화면 그렸을 때 보일 칸들의 Metal 그림을 칸 크기에 맞게 미리 받음
     private func warmMetal(columns: Int, top: CGFloat) {
-        guard let metal = metalView, !Prefs.aspectGrid, moments == nil, !list.isEmpty, collectionView != nil else { return }
+        guard let metal = metalView, !aspectGrid, moments == nil, !list.isEmpty, collectionView != nil else { return }
         if metalSlotsVersion != list.orderVersion || metalSlots.count != list.count {
             metalSlots = [Int32](repeating: -2, count: list.count)
             metalSlotsVersion = list.orderVersion
@@ -5666,7 +5823,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // 순정: 모든 칸 수를 한 Metal 엔진(PXGEngine)이 그림 → 1칸만 빼고(사진 비율 배치) 칸 셀 대신 Metal
         isRoot && metalView != nil && columns > 1
             && moments == nil && !selecting && !isPinching
-            && gridLayout.zoom == nil && !Prefs.aspectGrid && !GridViewController.oldThumbPath
+            && gridLayout.zoom == nil && !aspectGrid && !GridViewController.oldThumbPath
             // Metal 로 그린 칸은 화면 읽어 주기가 못 봄
             && !UIAccessibility.isVoiceOverRunning && !UIAccessibility.isSwitchControlRunning
             && view.window != nil && navigationController?.topViewController === self && presentedViewController == nil
@@ -5779,7 +5936,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         }
         hero.assetID = id
         let scale = traitCollection.displayScale
-        let size = CGSize(width: view.bounds.width * scale, height: view.bounds.width * PhotoGridLayout.coverRatio(width: view.bounds.width) * scale)
+        let size = CGSize(width: view.bounds.width * scale, height: view.bounds.width * PhotoGridLayout.coverRatio(view.bounds.size) * scale)
         let options = PHImageRequestOptions()
         options.deliveryMode = .opportunistic
         options.isNetworkAccessAllowed = true
@@ -5968,6 +6125,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     /// 미리 만들어 둔 셀은 visibleCells 에 없어서, 화면에 나올 때 선택 모드를 다시 맞춤
     func collectionView(_ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell, forItemAt indexPath: IndexPath) {
         (cell as? AssetCell)?.selecting = selecting
+        // 미리 만들어 둔 칸이 옛 칸 수의 모양으로 나오지 않게
+        if isWideAlbum, aspectGrid, let cell = cell as? AssetCell, !isAddTile(indexPath) { applyShape(cell, assetAt(indexPath)) }
     }
 
     func collectionView(_ collectionView: UICollectionView, willDisplaySupplementaryView view: UICollectionReusableView,
@@ -6182,7 +6341,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // 옆으로 끌어 선택하는 동안 '밀어서 뒤로'가 잡히지 않게 (보기 화면·앨범 화면이 막는 것과는 따로 기억)
         navigationController?.setBackSwipe(blocked: on ? UINavigationController.BackSwipeBlock.all : nil, by: selectionSwipeToken)
         if on {
-            toolbarItems = [shareItem, UIBarButtonItem.flexibleSpace(), showSelectedItem, UIBarButtonItem.flexibleSpace(), deleteItem]
+            toolbarItems = selectionToolbarItems()
         }
         navigationController?.setToolbarHidden(!on, animated: true)
         if !on {
@@ -6211,6 +6370,14 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     @objc private func cancelSelecting() {
         setSelecting(false)
+    }
+
+    private func selectionToolbarItems() -> [UIBarButtonItem] {
+        // 순정 아이패드: 넓으면 세 단추가 가운데에 모이고, 좁은 창은 아이폰처럼 벌어짐
+        let wide = traitCollection.userInterfaceIdiom == .pad && traitCollection.isWide
+        let gap = { wide ? UIBarButtonItem.fixedSpace(20) : UIBarButtonItem.flexibleSpace() }
+        let middle = [shareItem, gap(), showSelectedItem, gap(), deleteItem]
+        return wide ? [UIBarButtonItem.flexibleSpace()] + middle + [UIBarButtonItem.flexibleSpace()] : middle
     }
 
     @objc private func toggleAll() {
@@ -6264,21 +6431,24 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             // 순정 iOS 27: 제목은 그대로 두고(보관함은 사진 위 제목), 오른쪽에 [정렬·필터 ⋯] [닫기 X]
             // 제목은 비움 (보관함은 사진 위 제목, 앨범은 표지의 이름이 그대로 보임)
             navigationItem.title = nil
-            navigationItem.hidesBackButton = true
-            if isRoot {
-                navigationItem.leftBarButtonItem = nil
-            } else {
+            // 순정: 넓은 아이패드의 앨범은 뒤로 단추를 그대로 두고 "전체 선택"이 오른쪽에 옴
+            navigationItem.hidesBackButton = !isWideAlbum
+            var selectAll: UIBarButtonItem?
+            if !isRoot {
                 // 순정 앨범 화면: 왼쪽 위 "전체 선택" / "전체 해제"
                 let allSelected = count == list.count && count > 0
-                navigationItem.leftBarButtonItem = UIBarButtonItem(title: allSelected ? "전체 해제" : "전체 선택", style: .plain,
-                                                                   target: self, action: #selector(toggleAll))
+                selectAll = UIBarButtonItem(title: allSelected ? "전체 해제" : "전체 선택", style: .plain,
+                                            target: self, action: #selector(toggleAll))
             }
+            navigationItem.leftBarButtonItem = isWideAlbum ? nil : selectAll
             let close = UIBarButtonItem(image: UIImage(systemName: "xmark"), style: .plain, target: self, action: #selector(cancelSelecting))
             let more = UIBarButtonItem(image: UIImage(systemName: "ellipsis"), menu: makeMoreMenu())
             more.isEnabled = count > 0
             var right: [UIBarButtonItem] = [close, UIBarButtonItem.fixedSpace(8), more]
             if isRoot {
                 right.append(makeFilterItem())
+            } else if isWideAlbum, let selectAll {
+                right += [UIBarButtonItem.fixedSpace(8), selectAll]
             }
             setRightItems(right)
             showSelectedItem.title = count == 0 ? "항목 선택" : "선택된 항목 표시(\(count)개)"
@@ -6461,9 +6631,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         ]
         // 순정: 체크가 아니라 이름이 바뀜. 촘촘한 칸에는 없음
         if !PhotoGridLayout.isCompact(columns) {
-            viewItems.append(UIAction(title: Prefs.aspectGrid ? "정방형 사진 격자" : "종횡비 격자", image: UIImage(systemName: "aspectratio"),
+            viewItems.append(UIAction(title: aspectGrid ? "정방형 사진 격자" : "종횡비 격자", image: UIImage(systemName: "aspectratio"),
                                       attributes: .keepsMenuPresented) { [weak self] _ in
-                Prefs.aspectGrid.toggle()
+                self?.aspectGrid.toggle()
+                if let self { self.gridLayout.airy = self.isWideAlbum && self.aspectGrid }
                 // 쉬는 중 Metal 로 그리던 칸은 셀로 되돌려야 비율이 바뀜
                 self?.leaveStrips()
                 self?.reloadKeepingSelection()
@@ -6781,8 +6952,12 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         sheet.addAction(UIAlertAction(title: "보관함에서 삭제", style: .destructive) { _ in delete() })
         sheet.addAction(UIAlertAction(title: "취소", style: .cancel))
         if let popover = sheet.popoverPresentationController {
-            popover.sourceView = view
-            popover.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.maxY - 80, width: 1, height: 1)
+            if selecting {
+                popover.barButtonItem = deleteItem   // 순정: 휴지통에서 뜸
+            } else {
+                popover.sourceView = view
+                popover.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.maxY - 80, width: 1, height: 1)
+            }
         }
         present(sheet, animated: true)
     }
@@ -6866,6 +7041,11 @@ final class LibraryTitleOverlay: UIView {
     var title: String? {
         get { titleLabel.text }
         set { titleLabel.text = newValue }
+    }
+
+    var titleHidden: Bool {
+        get { titleLabel.isHidden }
+        set { if titleLabel.isHidden != newValue { titleLabel.isHidden = newValue } }
     }
 
     var subtitle: String? {

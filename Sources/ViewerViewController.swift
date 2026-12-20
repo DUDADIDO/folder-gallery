@@ -1892,8 +1892,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
 
     /// 썸네일 줄 밑과 안전 영역(아래 막대 포함) 사이 (순정: 아래 막대 위로 18.5, 가로 아이폰은 바닥에 붙음)
     private var stripGap: CGFloat {
-        if traitCollection.isWide { return -8 }
-        return usesTopBar ? -1 : -19
+        return usesTopBar || traitCollection.isWide ? -1 : -19
     }
 
     /// 화면 바닥에서 썸네일 줄 밑까지 (홈 막대 + 아래 막대 + 틈). 안전 영역을 쓰면 탭 막대 높이가 잠깐 섞임
@@ -2429,7 +2428,26 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
     }
 
     @objc private func toggleInfo() {
-        setInfo(!infoShown, animated: true)
+        if infoAsPopover { presentInfoPopover() } else { setInfo(!infoShown, animated: true) }
+    }
+
+    /// 순정 아이패드: 정보가 사진을 밀어 올리지 않고 ⓘ 아래 작은 창으로 뜸 (좁은 창은 아이폰처럼)
+    private var infoAsPopover: Bool {
+        traitCollection.userInterfaceIdiom == .pad && traitCollection.isWide && !chromeHidden
+    }
+
+    private func presentInfoPopover() {
+        guard presentedViewController == nil, let page = currentPage else { return }
+        let info = InfoPopoverController(asset: page.asset)
+        info.modalPresentationStyle = .popover
+        info.popoverPresentationController?.barButtonItem = infoItem
+        info.onAction = { [weak self, weak page] action in
+            self?.dismiss(animated: true) {
+                guard let self, let page else { return }
+                self.handleInfoAction(action, page: page)
+            }
+        }
+        present(info, animated: true)
     }
 
     // MARK: - 세로로 끌기 (위: 정보 열기. 아래: 닫기 — 사진이 손가락을 따라가다 썸네일로)
@@ -2474,7 +2492,7 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
                 backdrop.alpha = 1 - progress
                 setChromeViewsAlpha(fade: 1 - progress)
             } else {
-                applyInfo(min(1, max(0, -move.y / infoDistance)), to: page)
+                if !infoAsPopover { applyInfo(min(1, max(0, -move.y / infoDistance)), to: page) }
             }
         case .ended:
             let speed = gesture.velocity(in: view).y
@@ -2502,7 +2520,12 @@ final class ViewerViewController: UIPageViewController, UIPageViewControllerData
                 }
             } else {
                 let open = (-move.y > 60 && speed < 400) || speed < -600
-                setInfo(open, animated: true)
+                if infoAsPopover {
+                    pagingScrollView?.isScrollEnabled = true
+                    if open { presentInfoPopover() }
+                } else {
+                    setInfo(open, animated: true)
+                }
             }
         case .cancelled, .failed:
             let page = pannedPage

@@ -1137,6 +1137,73 @@ final class InfoPanelView: UIView {
     }
 }
 
+// MARK: - 아이패드 정보 창 (순정: ⓘ 아래에 뜨는 폭 375pt 창. 제목과 닫기 + 같은 정보 카드)
+
+final class InfoPopoverController: UIViewController {
+    var onAction: ((InfoAction) -> Void)?
+    private let panel: InfoPanelView
+    private let scroll = UIScrollView()
+    private static let width: CGFloat = 375
+    private static let headerHeight: CGFloat = 64
+
+    init(asset: PHAsset) {
+        panel = InfoPanelView(asset: asset)
+        super.init(nibName: nil, bundle: nil)
+        preferredContentSize = CGSize(width: InfoPopoverController.width, height: 480)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        let title = UILabel()
+        title.text = "정보"
+        title.font = .systemFont(ofSize: 22, weight: .bold)
+        title.accessibilityTraits = .header
+        let close = UIButton(type: .system, primaryAction: UIAction(image: UIImage(systemName: "xmark")) { [weak self] _ in
+            self?.dismiss(animated: true)
+        })
+        close.tintColor = .label
+        close.accessibilityLabel = "닫기"
+        for item in [title, close, scroll] {
+            item.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(item)
+        }
+        let guide = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            title.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: InfoPanelView.sideInset),
+            title.centerYAnchor.constraint(equalTo: guide.topAnchor, constant: 32),
+            close.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -8),
+            close.centerYAnchor.constraint(equalTo: title.centerYAnchor),
+            close.widthAnchor.constraint(equalToConstant: 44),
+            close.heightAnchor.constraint(equalToConstant: 44),
+            scroll.topAnchor.constraint(equalTo: guide.topAnchor, constant: InfoPopoverController.headerHeight),
+            scroll.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+        scroll.addSubview(panel)
+        panel.onContentChange = { [weak self] in self?.view.setNeedsLayout() }
+        panel.onAction = { [weak self] action in self?.onAction?(action) }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let width = scroll.bounds.width
+        guard width > 0 else { return }
+        let height = panel.systemLayoutSizeFitting(CGSize(width: width, height: UIView.layoutFittingCompressedSize.height),
+                                                   withHorizontalFittingPriority: .required,
+                                                   verticalFittingPriority: .fittingSizeLevel).height
+        panel.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        scroll.contentSize = CGSize(width: width, height: height + InfoPanelView.cardSpacing)
+        let wanted = CGSize(width: InfoPopoverController.width,
+                            height: InfoPopoverController.headerHeight + height + InfoPanelView.cardSpacing)
+        if preferredContentSize != wanted { preferredContentSize = wanted }
+    }
+}
+
 // MARK: - 날짜·시간 조정 시트
 
 /// 정보 카드의 "조정" → 날짜와 시간을 고르는 시트. "조정" 을 누르면 onSave

@@ -110,6 +110,12 @@ enum Prefs {
         set { defaults.set(newValue, forKey: "aspectGrid") }
     }
 
+    /// 넓은 아이패드의 앨범 격자는 따로 기억 (순정: 기본이 종횡비 격자)
+    static var wideAlbumAspectGrid: Bool {
+        get { defaults.object(forKey: "wideAlbumAspectGrid") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "wideAlbumAspectGrid") }
+    }
+
     static var libraryShowsScreenshots: Bool {
         get { defaults.object(forKey: "libraryShowsScreenshots") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "libraryShowsScreenshots") }
@@ -140,6 +146,14 @@ enum Prefs {
             return value > 0 ? value : (UIDevice.current.userInterfaceIdiom == .pad ? 5 : 3)   // 순정 iOS 27 앨범 기본 3칸 (아이패드 5칸)
         }
         set { defaults.set(newValue, forKey: "albumGridColumns") }
+    }
+    /// 아이패드의 좁은 창에서 앨범 칸 수 (순정: 아이폰처럼 3칸. 넓은 창의 칸 수와 따로 기억)
+    static var narrowAlbumGridColumns: Int {
+        get {
+            let value = defaults.integer(forKey: "narrowAlbumGridColumns")
+            return value > 0 ? value : 3
+        }
+        set { defaults.set(newValue, forKey: "narrowAlbumGridColumns") }
     }
 
     /// 끄기 전에 열려 있던 사진: [폴더 ID, 사진 ID, 시각]
