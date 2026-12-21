@@ -9180,6 +9180,27 @@ extension GridViewController: UICollectionViewDragDelegate, UICollectionViewDrop
         true
     }
 
+    /// 고른 것 여러 장을 끌 때: 잡은 칸만 뜨고, 다른 고른 칸은 제자리에서 안 뜸
+    func collectionView(_ collectionView: UICollectionView, dragPreviewParametersForItemAt indexPath: IndexPath) -> UIDragPreviewParameters? {
+        guard PhotoDrag.enabled, let begin = dragBegin, begin.selecting, indexPath != begin.path,
+              collectionView.indexPathsForSelectedItems?.contains(begin.path) == true,
+              let cell = collectionView.cellForItem(at: indexPath) else { return nil }
+        return PhotoDrag.hiddenLift(cell.bounds)
+    }
+
+    /// 끌기 시작: 화면에 보이는 다른 고른 사진들이 커서로 모여 들어감
+    func collectionView(_ collectionView: UICollectionView, dragSessionWillBegin session: UIDragSession) {
+        guard PhotoDrag.enabled, let begin = dragBegin, begin.selecting, let window = view.window,
+              let picked = collectionView.indexPathsForSelectedItems, picked.contains(begin.path) else { return }
+        let pieces: [(image: UIImage, frame: CGRect)] = picked.compactMap { path in
+            guard path != begin.path, let cell = collectionView.cellForItem(at: path) as? AssetCell,
+                  let image = cell.imageView.image else { return nil }
+            let frame = cell.convert(cell.bounds, to: window)
+            return window.bounds.intersects(frame) ? (image, frame) : nil
+        }
+        PhotoDrag.gather(pieces, to: session.location(in: window), in: window)
+    }
+
     func collectionView(_ collectionView: UICollectionView, dragSessionDidEnd session: UIDragSession) {
         guard let begin = dragBegin else { return }
         let last = dragLastPoint

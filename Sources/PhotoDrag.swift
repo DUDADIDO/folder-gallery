@@ -36,6 +36,42 @@ enum PhotoDrag {
         return item
     }
 
+    /// 여러 장을 끌 때 잡은 칸 말고 다른 고른 칸은 제자리에서 안 뜨게 (대신 gather 가 커서로 모아 옴)
+    static func hiddenLift(_ bounds: CGRect) -> UIDragPreviewParameters {
+        let parameters = UIDragPreviewParameters()
+        parameters.visiblePath = UIBezierPath(rect: CGRect(x: bounds.midX, y: bounds.midY, width: 0.5, height: 0.5))
+        parameters.backgroundColor = .clear
+        return parameters
+    }
+
+    /// 화면에 보이는 고른 사진들이 커서로 쇽 모여 들어감 (순정 맥 사진 앱). frames 는 window 기준
+    static func gather(_ pieces: [(image: UIImage, frame: CGRect)], to point: CGPoint, in window: UIWindow) {
+        guard !pieces.isEmpty else { return }
+        var views: [UIImageView] = []
+        for piece in pieces.prefix(60) {
+            let view = UIImageView(image: piece.image)
+            view.contentMode = .scaleAspectFill
+            view.clipsToBounds = true
+            view.layer.cornerRadius = 4
+            view.frame = piece.frame
+            window.addSubview(view)
+            views.append(view)
+        }
+        UIView.animate(withDuration: 0.32, delay: 0, usingSpringWithDamping: 0.9, initialSpringVelocity: 0,
+                       options: [.curveEaseIn, .allowUserInteraction]) {
+            for view in views {
+                let side = min(view.bounds.width, view.bounds.height)
+                let scale = side > 0 ? min(1, 60 / side) : 1
+                view.center = point
+                view.transform = CGAffineTransform(scaleX: scale, y: scale)
+            }
+        } completion: { _ in
+            UIView.animate(withDuration: 0.08) { views.forEach { $0.alpha = 0 } } completion: { _ in
+                views.forEach { $0.removeFromSuperview() }
+            }
+        }
+    }
+
     /// 지금 끌기에 이미 내준 사진
     /// 맥: 시스템이 붙이는 네모 고르기를 끔 (⌥ 끌기는 지나간 칸만 골라야 함)
     static func stopBandSelect(_ view: UIView) {
