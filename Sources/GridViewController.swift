@@ -8972,9 +8972,11 @@ extension GridViewController: UICollectionViewDragDelegate, UICollectionViewDrop
         guard PhotoDrag.enabled, !isAddTile(indexPath), !isPinching else { return [] }
         let flat = flatIndex(indexPath)
         guard flat >= 0, flat < list.count else { return [] }
+        // 실제로 잡은 칸 (맥은 고른 칸마다 묻고, 처음 묻는 칸이 잡은 칸이 아닐 수 있음)
+        let point = session.location(in: collectionView)
+        let grabbed = collectionView.indexPathForItem(at: point) ?? indexPath
         if dragBegin == nil {
-            let point = session.location(in: collectionView)
-            dragBegin = (indexPath, point, selectedAssets().map(\.localIdentifier), selecting,
+            dragBegin = (grabbed, point, selectedAssets().map(\.localIdentifier), selecting,
                          (clickModifiers.recent ?? heldModifiers).contains(.command))
             dragLastPoint = point
         }
@@ -8983,8 +8985,12 @@ extension GridViewController: UICollectionViewDragDelegate, UICollectionViewDrop
             guard collectionView.indexPathsForSelectedItems?.contains(indexPath) == true else {
                 return PhotoDrag.newItems([assetAt(indexPath)], from: folder.id, in: session)
             }
-            // 시스템이 고른 칸마다 다시 물어보므로 이미 실은 사진은 빼고 줌 (아니면 장수가 곱절로)
-            return PhotoDrag.newItems(selectedAssets(), from: folder.id, in: session)
+            // 맥은 고른 칸마다 다시 물음: 다른 칸은 그 사진만(제 모습으로), 잡은 칸이 나머지를 다 실음.
+            // 잡은 사진을 맨 앞에 둬서 커서 아래에 오게. 이미 실은 사진은 빼고 줌 (아니면 장수가 곱절로)
+            guard indexPath == grabbed else {
+                return PhotoDrag.newItems([assetAt(indexPath)], from: folder.id, in: session)
+            }
+            return PhotoDrag.newItems([assetAt(indexPath)] + selectedAssets(), from: folder.id, in: session)
         }
         return [PhotoDrag.dragItem(assetAt(indexPath), from: folder.id)]
     }
