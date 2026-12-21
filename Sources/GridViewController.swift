@@ -1295,6 +1295,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     fileprivate var heldModifiers: UIKeyModifierFlags = []
     /// 클릭하는 순간의 ⌘·Shift (맥: 키를 뗀 걸 다른 창이 받아도 틀리지 않게)
     fileprivate let clickModifiers = ClickModifierWatcher(target: nil, action: nil)
+    /// 맥: 끌기를 시작한 칸·자리·그때 고른 사진 (잘못 끈 것이면 클릭으로 치고, 풀린 선택은 되돌림)
+    fileprivate var dragBegin: (path: IndexPath, point: CGPoint, ids: [String], selecting: Bool, command: Bool)?
+    /// 끄는 동안 이 격자 위의 마지막 자리 (격자 밖으로 나가면 nil)
+    fileprivate var dragLastPoint: CGPoint?
     fileprivate var selectionAnchor: Int?
     private var thumbSize = CGSize(width: 240, height: 240)
     private let isRoot: Bool
@@ -4235,9 +4239,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         if gestureRecognizer === dragSelectRecognizer, let pan = gestureRecognizer as? UIPanGestureRecognizer {
             // 고르는 중, 옆으로 먼저 움직일 때만 (위아래는 스크롤)
             guard selecting, !transitioning else { return false }
-            // 맥: 고른 사진에서 끌기 시작하면 사진 옮기기라서 끌어 고르기는 하지 않음 (아니면 지나간 칸을 다 골라 버림)
-            if PhotoDrag.enabled, let start = collectionView.indexPathForItem(at: dragTouchDown),
-               collectionView.indexPathsForSelectedItems?.contains(start) == true { return false }
+            // 맥: 마우스로 끌면 사진 옮기기 (순정 맥 사진 앱처럼 끌어 고르기는 없음. 있으면 지나간 칸을 다 골라 버림)
+            if PhotoDrag.enabled { return false }
             let velocity = pan.velocity(in: collectionView)
             guard abs(velocity.x) > abs(velocity.y) else { return false }
             let point = pan.location(in: collectionView)
@@ -8961,9 +8964,17 @@ extension GridViewController: UICollectionViewDragDelegate, UICollectionViewDrop
         guard PhotoDrag.enabled, !isAddTile(indexPath), !isPinching else { return [] }
         let flat = flatIndex(indexPath)
         guard flat >= 0, flat < list.count else { return [] }
+        if dragBegin == nil {
+            let point = session.location(in: collectionView)
+            dragBegin = (indexPath, point, selectedAssets().map(\.localIdentifier), selecting,
+                         (clickModifiers.recent ?? heldModifiers).contains(.command))
+            dragLastPoint = point
+        }
         if selecting {
-            // 고른 사진을 끌면 고른 것 전부, 안 고른 사진에서 시작하면 끌어 고르기
-            guard collectionView.indexPathsForSelectedItems?.contains(indexPath) == true else { return [] }
+            // 고른 사진을 끌면 고른 것 전부, 안 고른 사진을 끌면 그 사진만 (순정 맥 사진 앱)
+            guard collectionView.indexPathsForSelectedItems?.contains(indexPath) == true else {
+                return PhotoDrag.newItems([assetAt(indexPath)], from: folder.id, in: session)
+            }
             // 시스템이 고른 칸마다 다시 물어보므로 이미 실은 사진은 빼고 줌 (아니면 장수가 곱절로)
             return PhotoDrag.newItems(selectedAssets(), from: folder.id, in: session)
         }
@@ -8974,8 +8985,52 @@ extension GridViewController: UICollectionViewDragDelegate, UICollectionViewDrop
         true
     }
 
+    func collectionView(_ collectionView: UICollectionView, dragSessionDidEnd session: UIDragSession) {
+        guard let begin = dragBegin else { return }
+        let last = dragLastPoint
+        dragBegin = nil
+        dragLastPoint = nil
+        DispatchQueue.main.async { [weak self] in self?.afterDrag(begin, last: last) }
+    }
+
+    /// 끌기가 끝난 뒤: 고른 사진이 풀렸으면 되돌리고, 거의 안 움직였으면 클릭으로 침
+    private func afterDrag(_ begin: (path: IndexPath, point: CGPoint, ids: [String], selecting: Bool, command: Bool), last: CGPoint?) {
+        guard collectionView != nil, !transitioning else { return }
+        if begin.selecting {
+            if !selecting { setSelecting(true) }
+            let now = Set(selectedAssets().map(\.localIdentifier))
+            for id in begin.ids where !now.contains(id) {
+                if let path = indexPath(forAssetID: id) { collectionView.selectItem(at: path, animated: false, scrollPosition: []) }
+            }
+        }
+        if let last, hypot(last.x - begin.point.x, last.y - begin.point.y) < 12 {
+            let path = begin.path
+            let flat = flatIndex(path)
+            if flat >= 0, flat < list.count, !isAddTile(path) {
+                if selecting {
+                    if collectionView.indexPathsForSelectedItems?.contains(path) == true {
+                        collectionView.deselectItem(at: path, animated: false)
+                    } else {
+                        collectionView.selectItem(at: path, animated: false, scrollPosition: [])
+                    }
+                    selectionAnchor = flat
+                } else if begin.command {
+                    setSelecting(true)
+                    collectionView.selectItem(at: path, animated: false, scrollPosition: [])
+                    selectionAnchor = flat
+                }
+            }
+        }
+        if selecting { updateChrome() }
+    }
+
+    func collectionView(_ collectionView: UICollectionView, dropSessionDidExit session: UIDropSession) {
+        if session.localDragSession != nil { dragLastPoint = nil }
+    }
+
     func collectionView(_ collectionView: UICollectionView, dropSessionDidUpdate session: UIDropSession,
                         withDestinationIndexPath destinationIndexPath: IndexPath?) -> UICollectionViewDropProposal {
+        if session.localDragSession != nil, dragBegin != nil { dragLastPoint = session.location(in: collectionView) }
         guard PhotoDrag.canDrop(session, on: folder) else {
             return UICollectionViewDropProposal(operation: .forbidden)
         }
