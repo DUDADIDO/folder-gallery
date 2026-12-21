@@ -1432,6 +1432,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private var widenedForLandscape = false
     private var pinchRecognizer: UIPinchGestureRecognizer?
     private var dragSelectRecognizer: UIPanGestureRecognizer?
+    /// 맥: 지금 누른 게 오른쪽 버튼인지
+    private var rightButtonDown = false
     private var dragTouchDown: CGPoint = .zero
     /// 끌어 고르기: 시작 차례, 고르는지(아니면 빼는지), 시작 전 고른 것, 지금 칠한 범위
     private var dragSelect: (start: Int, selecting: Bool, before: Set<Int>, range: ClosedRange<Int>)?
@@ -4239,8 +4241,12 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         if gestureRecognizer === dragSelectRecognizer, let pan = gestureRecognizer as? UIPanGestureRecognizer {
             // 고르는 중, 옆으로 먼저 움직일 때만 (위아래는 스크롤)
             guard selecting, !transitioning else { return false }
-            // 맥: 마우스로 끌면 사진 옮기기 (순정 맥 사진 앱처럼 끌어 고르기는 없음. 있으면 지나간 칸을 다 골라 버림)
-            if PhotoDrag.enabled { return false }
+            // 맥: 왼쪽 끌기는 사진 옮기기, 오른쪽 버튼으로 끌면 지나간 칸을 주르륵 고름 (어느 방향이든)
+            if PhotoDrag.enabled {
+                guard rightButtonDown || pan.buttonMask.contains(.secondary),
+                      let path = collectionView.indexPathForItem(at: dragTouchDown) else { return false }
+                return flatIndex(path) < list.count
+            }
             let velocity = pan.velocity(in: collectionView)
             guard abs(velocity.x) > abs(velocity.y) else { return false }
             let point = pan.location(in: collectionView)
@@ -4256,6 +4262,14 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
         // 스크롤이 먼저 잡혀도 벌리기가 시작될 수 있게. 벌리기가 시작되면 스크롤을 끔 (beginPinch)
         return gestureRecognizer === pinchRecognizer && otherGestureRecognizer === collectionView?.panGestureRecognizer
+    }
+
+    /// 맥: 끌어 고르기가 오른쪽 버튼으로 시작됐는지
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive event: UIEvent) -> Bool {
+        if gestureRecognizer === dragSelectRecognizer, dragSelect == nil, event.type == .touches {
+            rightButtonDown = event.buttonMask.contains(.secondary)
+        }
+        return true
     }
 
     /// 끌어 고르기: 손가락이 처음 닿은 자리 (끌기가 잡힐 때는 이미 옆 칸으로 넘어가 있을 수 있음)
