@@ -1574,7 +1574,7 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
                   let target = folder(at: path), PhotoDrag.canDrop(session, on: target) else {
                 return UICollectionViewDropProposal(operation: .forbidden)
             }
-            return UICollectionViewDropProposal(operation: .copy, intent: .insertIntoDestinationIndexPath)
+            return UICollectionViewDropProposal(operation: PhotoDrag.operation, intent: .insertIntoDestinationIndexPath)
         }
         guard let id = session.localDragSession?.items.first?.localObject as? String else {
             return UICollectionViewDropProposal(operation: .forbidden)
@@ -1707,6 +1707,10 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
                 self?.navigationController?.pushViewController(FoldersViewController(mode: .hidden), animated: true)
             }
             sections.append(UIMenu(title: "", options: .displayInline, children: [hidden]))
+        }
+        // 맥: 사진을 끌어 놓을 때 복사 / 옮기기
+        if mode == .top, let dragMenu = PhotoDrag.settingMenu(onChange: { [weak self] in self?.refreshMenu() }) {
+            sections.append(UIMenu(title: "", options: .displayInline, children: [dragMenu]))
         }
         if mode == .top, options.showsClassifierMenu {
             let hideMoved = UIAction(title: "앨범에 넣은 사진은 자동 분류에서 빼기", state: Library.shared.hideMoved ? .on : .off) { [weak self] _ in

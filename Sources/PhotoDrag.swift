@@ -96,7 +96,24 @@ enum PhotoDrag {
         return folder.id.hasPrefix(Folder.virtualPrefix) && Mover.virtualTarget != nil
     }
 
-    /// 앨범에 넣기 (사진 앱처럼 원래 자리에서 빼지 않고 더함)
+    /// 끌어 놓을 때 옮기기(원래 앨범에서 뺌)인지 복사(원래 앨범에도 남김)인지. 기본은 복사 (사진 앱과 같음)
+    static var moves: Bool {
+        get { UserDefaults.standard.bool(forKey: "photoDrag.moves") }
+        set { UserDefaults.standard.set(newValue, forKey: "photoDrag.moves") }
+    }
+
+    /// 놓을 때 보일 표시 (옮기기면 + 없이)
+    static var operation: UIDropOperation { moves ? .move : .copy }
+
+    /// 설정 메뉴용: 복사 / 옮기기 고르기
+    static func settingMenu(onChange: (() -> Void)? = nil) -> UIMenu? {
+        guard enabled else { return nil }
+        let copy = UIAction(title: "복사 (원래 앨범에도 남김)", state: moves ? .off : .on) { _ in moves = false; onChange?() }
+        let move = UIAction(title: "옮기기 (원래 앨범에서 뺌)", state: moves ? .on : .off) { _ in moves = true; onChange?() }
+        return UIMenu(title: "사진을 끌어 놓을 때", image: UIImage(systemName: "hand.draw"), children: [copy, move])
+    }
+
+    /// 앨범에 넣기. 옮기기로 해 두었으면 원래 앨범에서도 뺌 (미분류·보관함처럼 앨범이 아닌 곳에서 온 건 그냥 넣기)
     static func add(_ items: [Item], to folder: Folder, from screen: UIViewController?) {
         let ids = items.map(\.id)
         let fetched = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
@@ -104,14 +121,42 @@ enum PhotoDrag {
         fetched.enumerateObjects { asset, _, _ in byID[asset.localIdentifier] = asset }
         let assets = ids.compactMap { byID[$0] }
         guard !assets.isEmpty else { return }
+        // 원래 앨범 (끈 사진은 한 화면에서 오므로 첫 사진 기준)
+        let sourceID = items.first?.sourceFolderID ?? ""
+        let source = Library.shared.snapshot.nodes[sourceID]
+        let movesOut = moves && source != nil && source?.id != folder.id && (source!.isUser || source!.isVirtual)
+        let verb = movesOut ? "옮겼어요" : "넣었어요"
         let done: (Bool) -> Void = { [weak screen] ok in
-            if ok { screen?.toast("\(assets.count)장을 '\(folder.title)' 앨범에 넣었어요") }
+            if ok { screen?.toast("\(assets.count)장을 '\(folder.title)' 앨범으로 \(verb)") }
             else if !Library.lastChangeCancelled { screen?.toastFailure("앨범에 넣지 못했어요") }
         }
-        if let albumID = folder.albumID, let album = Library.shared.album(id: albumID) {
-            Library.shared.copy(assets, to: album, completion: done)
-        } else if folder.id.hasPrefix(Folder.virtualPrefix) {
-            Mover.virtualTarget?(folder, assets, nil, true, done)
+        // 숨김 목록 앨범에서 빼는 건 숨긴 사진이 다시 보이게 되므로 확인부터
+        let start: (@escaping (Bool) -> Void) -> Void = { next in
+            if movesOut, source?.isVirtual == true, let gate = Mover.virtualGate { gate(next) } else { next(true) }
+        }
+        start { allowed in
+            guard allowed else { return }
+            if let albumID = folder.albumID, let album = Library.shared.album(id: albumID) {
+                if movesOut, let sourceAlbumID = source?.albumID, let sourceAlbum = Library.shared.album(id: sourceAlbumID) {
+                    Library.shared.move(assets, to: album, from: sourceAlbum, completion: done)
+                } else if movesOut, let source, source.isVirtual {
+                    Library.shared.copy(assets, to: album) { ok in
+                        guard ok, let remove = Mover.virtualRemove else { done(ok); return }
+                        remove(source, assets) { done($0) }
+                    }
+                } else {
+                    Library.shared.copy(assets, to: album, completion: done)
+                }
+            } else if folder.isVirtual, let target = Mover.virtualTarget {
+                if movesOut, let source, source.isVirtual {
+                    target(folder, assets, nil, true) { ok in
+                        guard ok, let remove = Mover.virtualRemove else { done(ok); return }
+                        remove(source, assets) { done($0) }
+                    }
+                } else {
+                    target(folder, assets, movesOut ? source?.albumID : nil, !movesOut, done)
+                }
+            }
         }
     }
 }

@@ -8953,7 +8953,7 @@ extension GridViewController: UICollectionViewDragDelegate, UICollectionViewDrop
         guard PhotoDrag.canDrop(session, on: folder) else {
             return UICollectionViewDropProposal(operation: .forbidden)
         }
-        return UICollectionViewDropProposal(operation: .copy, intent: .unspecified)
+        return UICollectionViewDropProposal(operation: PhotoDrag.operation, intent: .unspecified)
     }
 
     func collectionView(_ collectionView: UICollectionView, performDropWith coordinator: UICollectionViewDropCoordinator) {
