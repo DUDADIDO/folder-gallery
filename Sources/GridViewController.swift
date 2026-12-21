@@ -1295,6 +1295,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     fileprivate var heldModifiers: UIKeyModifierFlags = []
     /// 클릭하는 순간의 ⌘·Shift (맥: 키를 뗀 걸 다른 창이 받아도 틀리지 않게)
     fileprivate let clickModifiers = ClickModifierWatcher(target: nil, action: nil)
+    fileprivate var albumOrder: AlbumOrder?   // 앨범 순서대로 볼 때 읽어 둔 순서
     fileprivate let hoverSpot = HoverSpot()   // Space 로 크게 볼 사진 (마우스 아래)
     fileprivate var peek: (view: QuickPeekView, flat: Int)?
     /// 맥: 끌기를 시작한 칸·자리·그때 고른 사진 (잘못 끈 것이면 클릭으로 치고, 풀린 선택은 되돌림)
@@ -5373,12 +5374,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         if sortMode == .custom, let order = Library.shared.extraOrder[folder.id] {
             result = AssetList.make(order)
         } else if sortMode == .custom, let id = folder.albumID, let album = Library.shared.album(id: id) {
-            // 사진 앱 앨범의 순서 그대로 (정렬 없이 읽으면 앨범 순서)
-            let fetched = PHAsset.fetchAssets(in: album, options: nil)
-            var array: [PHAsset] = []
-            array.reserveCapacity(fetched.count)
-            fetched.enumerateObjects { asset, _, _ in array.append(asset) }
-            result = AssetList.make(array)
+            // 사진 앱 앨범의 순서 그대로 (정렬 없이 읽으면 앨범 순서).
+            // 이 앨범이 정말 바뀐 때만 다시 읽음 (맥은 iCloud 동기화로 '바뀜'이 쉴 새 없이 와서 매번 읽으면 스크롤이 멈춤)
+            if albumOrder?.albumID != id { albumOrder = AlbumOrder(album: album, id: id) }
+            result = albumOrder!.list()
         }
         // 보관함의 즐겨찾기·비디오는 listID 로 이미 걸러짐. 나머지 필터는 여기서
         let needsFilter: Bool
@@ -9187,5 +9186,47 @@ extension GridViewController: UICollectionViewDragDelegate, UICollectionViewDrop
 
     func collectionView(_ collectionView: UICollectionView, performDropWith coordinator: UICollectionViewDropCoordinator) {
         PhotoDrag.drop(coordinator.session, on: folder, from: self)
+    }
+}
+
+
+/// 사진 앱 앨범의 순서 (사진 앱에서 정한 순서). 앨범이 바뀐 때만 다시 읽음
+final class AlbumOrder: NSObject, PHPhotoLibraryChangeObserver {
+    let albumID: String
+    private let lock = NSLock()
+    private var fetch: PHFetchResult<PHAsset>
+    private var dirty = true
+    private var made = AssetList.empty
+
+    init(album: PHAssetCollection, id: String) {
+        albumID = id
+        fetch = PHAsset.fetchAssets(in: album, options: nil)
+        super.init()
+        PHPhotoLibrary.shared().register(self)
+    }
+
+    deinit { PHPhotoLibrary.shared().unregisterChangeObserver(self) }
+
+    func photoLibraryDidChange(_ changeInstance: PHChange) {
+        lock.lock(); defer { lock.unlock() }
+        guard let details = changeInstance.changeDetails(for: fetch) else { return }
+        fetch = details.fetchResultAfterChanges
+        dirty = true
+        // 보관함 알림이 이 앨범의 바뀜보다 먼저 지나갔을 수 있어서 한 번 더 알림
+        DispatchQueue.main.async { NotificationCenter.default.post(name: Library.didChange, object: nil) }
+    }
+
+    /// 지금 순서 (바뀐 게 없으면 지난번 것)
+    func list() -> AssetList {
+        lock.lock()
+        let current = fetch, needs = dirty
+        dirty = false
+        lock.unlock()
+        guard needs else { return made }
+        var array: [PHAsset] = []
+        array.reserveCapacity(current.count)
+        current.enumerateObjects { asset, _, _ in array.append(asset) }
+        made = AssetList.make(array)
+        return made
     }
 }
