@@ -117,6 +117,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
         Prefs.onHiddenAlbumsChanged = { HiddenSync.shared.localChanged() }
         HiddenSync.shared.start()
         // 맥: 앨범을 새 창으로 열기 (새 창이면 그 앨범부터, 아니면 끄기 전에 보던 사진)
+        MacWindows.start()
         WindowOpener.openNewWindow = { id in
             WindowOpener.pendingFolderID = id
             UIApplication.shared.requestSceneSessionActivation(nil, userActivity: nil, options: nil) { _ in

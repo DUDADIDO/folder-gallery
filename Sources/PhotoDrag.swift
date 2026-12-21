@@ -36,13 +36,26 @@ enum PhotoDrag {
         return item
     }
 
-    /// 끌고 있는 사진들 (사진을 끄는 게 아니면 nil)
+    /// 이번 끌기에 아직 안 실린 사진만 끌 항목으로 (시스템이 고른 칸마다 다시 물어봄)
+    static func newItems(_ assets: [PHAsset], from folderID: String, in session: UIDragSession) -> [UIDragItem] {
+        var have = Set(session.items.compactMap { ($0.localObject as? Item)?.id })
+        var result: [UIDragItem] = []
+        for asset in assets where !have.contains(asset.localIdentifier) {
+            have.insert(asset.localIdentifier)
+            result.append(dragItem(asset, from: folderID))
+        }
+        return result
+    }
+
+    /// 끌고 있는 사진들 (사진을 끄는 게 아니면 nil). 같은 사진은 한 번만
     static func items(_ session: UIDropSession) -> [Item]? {
         // 맥에서는 다른 창에서 온 끌기가 localDragSession 없이 올 수 있어 session.items 로도 봄
         var items = session.items.compactMap { $0.localObject as? Item }
         if items.isEmpty, let local = session.localDragSession {
             items = local.items.compactMap { $0.localObject as? Item }
         }
+        var seen = Set<String>()
+        items = items.filter { seen.insert($0.id).inserted }
         return items.isEmpty ? nil : items
     }
 
@@ -67,7 +80,10 @@ enum PhotoDrag {
                 lock.lock(); found[index] = Item(id: parts[0], sourceFolderID: parts[1]); lock.unlock()
             }
         }
-        group.notify(queue: .main) { done(found.keys.sorted().compactMap { found[$0] }) }
+        group.notify(queue: .main) {
+            var seen = Set<String>()
+            done(found.keys.sorted().compactMap { found[$0] }.filter { seen.insert($0.id).inserted })
+        }
     }
 
     /// 놓기 처리 한곳: 바로 알 수 있으면 바로, 아니면 내용을 읽어서
@@ -161,6 +177,29 @@ enum PhotoDrag {
     }
 }
 
+/// 맥: 창 크기를 자유롭게 (화면 왼쪽·오른쪽 절반 채우기, 최대화가 되게)
+enum MacWindows {
+    private static var observing = false
+
+    static func start() {
+        guard ProcessInfo.processInfo.isiOSAppOnMac, !observing else { return }
+        observing = true
+        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes { relax(scene) }
+        NotificationCenter.default.addObserver(forName: UIScene.willConnectNotification, object: nil, queue: .main) { note in
+            if let scene = note.object as? UIWindowScene { relax(scene) }
+        }
+        NotificationCenter.default.addObserver(forName: UIScene.didActivateNotification, object: nil, queue: .main) { note in
+            if let scene = note.object as? UIWindowScene { relax(scene) }
+        }
+    }
+
+    private static func relax(_ scene: UIWindowScene) {
+        guard let limits = scene.sizeRestrictions else { return }
+        limits.minimumSize = CGSize(width: 420, height: 480)
+        limits.maximumSize = CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+    }
+}
+
 /// 새 창으로 앨범·폴더 열기 (맥). 앱이 창을 만들 때 openNewWindow 를 채움
 enum WindowOpener {
     /// 새 창이 처음 그려질 때 열 화면 (앨범·폴더 ID, 또는 "unsorted")
@@ -181,4 +220,31 @@ enum WindowOpener {
         defer { pendingFolderID = nil }
         return pendingFolderID
     }
+}
+
+/// 클릭하는 순간 눌려 있던 ⌘·Shift 를 읽어 둠 (아무 동작도 가로채지 않고 바로 물러남)
+final class ClickModifierWatcher: UIGestureRecognizer {
+    private(set) var flags: UIKeyModifierFlags = []
+    private var at: CFTimeInterval = 0
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+    }
+
+    /// 방금(1초 안) 한 클릭의 수식키
+    var recent: UIKeyModifierFlags? {
+        CACurrentMediaTime() - at < 1 ? flags : nil
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        flags = modifierFlags.intersection([.command, .shift])
+        at = CACurrentMediaTime()
+        state = .failed
+    }
+
+    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
 }

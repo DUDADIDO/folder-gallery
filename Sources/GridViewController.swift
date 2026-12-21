@@ -1293,6 +1293,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private var selecting = false
     /// 키보드(맥·아이패드): 누르고 있는 수식키와 Shift-클릭 범위의 시작
     fileprivate var heldModifiers: UIKeyModifierFlags = []
+    /// 클릭하는 순간의 ⌘·Shift (맥: 키를 뗀 걸 다른 창이 받아도 틀리지 않게)
+    fileprivate let clickModifiers = ClickModifierWatcher(target: nil, action: nil)
     fileprivate var selectionAnchor: Int?
     private var thumbSize = CGSize(width: 240, height: 240)
     private let isRoot: Bool
@@ -1912,6 +1914,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         drag.maximumNumberOfTouches = 1
         drag.delegate = self
         collectionView.addGestureRecognizer(drag)
+        collectionView.addGestureRecognizer(clickModifiers)
         collectionView.panGestureRecognizer.require(toFail: drag)
         // 고르지 않을 때는 꺼 둠 (꺼져 있어야 '어디서나 밀어서 뒤로'·스크롤과 부딪히지 않음)
         drag.isEnabled = false
@@ -1927,6 +1930,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // 평소에도 붙어 있으면 보기 화면을 닫을 때 보기 화면의 아래 막대가 이 버튼들로 바뀌며 사라짐
 
         NotificationCenter.default.addObserver(self, selector: #selector(libraryChanged), name: Library.didChange, object: nil)
+        // 다른 창으로 가면 키를 뗀 걸 못 받으므로 눌린 수식키를 잊음 (Shift 가 눌린 채로 남아 범위로 골라지지 않게)
+        NotificationCenter.default.addObserver(forName: UIScene.willDeactivateNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.heldModifiers = []
+        }
         for name in [UIAccessibility.voiceOverStatusDidChangeNotification, UIAccessibility.switchControlStatusDidChangeNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(accessibilityChanged), name: name, object: nil)
         }
@@ -4228,6 +4235,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         if gestureRecognizer === dragSelectRecognizer, let pan = gestureRecognizer as? UIPanGestureRecognizer {
             // 고르는 중, 옆으로 먼저 움직일 때만 (위아래는 스크롤)
             guard selecting, !transitioning else { return false }
+            // 맥: 고른 사진에서 끌기 시작하면 사진 옮기기라서 끌어 고르기는 하지 않음 (아니면 지나간 칸을 다 골라 버림)
+            if PhotoDrag.enabled, let start = collectionView.indexPathForItem(at: dragTouchDown),
+               collectionView.indexPathsForSelectedItems?.contains(start) == true { return false }
             let velocity = pan.velocity(in: collectionView)
             guard abs(velocity.x) > abs(velocity.y) else { return false }
             let point = pan.location(in: collectionView)
@@ -8852,6 +8862,11 @@ extension GridViewController {
 
     override var keyCommands: [UIKeyCommand]? {
         var list = [UIKeyCommand(title: "모두 선택", action: #selector(keySelectAll), input: "a", modifierFlags: .command)]
+        // 칸 수: ⌘+ 확대 · ⌘- 축소 (순정 맥 사진 앱과 같은 키)
+        for input in ["+", "="] {
+            list.append(UIKeyCommand(title: "확대", action: #selector(keyZoomIn), input: input, modifierFlags: .command))
+        }
+        list.append(UIKeyCommand(title: "축소", action: #selector(keyZoomOut), input: "-", modifierFlags: .command))
         if selecting {
             list.append(UIKeyCommand(title: "선택 끝내기", action: #selector(keyEndSelecting), input: UIKeyCommand.inputEscape, modifierFlags: []))
             if !(collectionView.indexPathsForSelectedItems ?? []).isEmpty {
@@ -8869,6 +8884,16 @@ extension GridViewController {
         if !selecting { setSelecting(true) }
         // 이미 다 골랐으면 그대로 (⌘A 는 모두 해제가 아님)
         if (collectionView.indexPathsForSelectedItems?.count ?? 0) < list.count { toggleAll() }
+    }
+
+    @objc private func keyZoomIn() {
+        guard !isPinching, !transitioning else { return }
+        stepColumns(-1)
+    }
+
+    @objc private func keyZoomOut() {
+        guard !isPinching, !transitioning else { return }
+        stepColumns(1)
     }
 
     @objc private func keyEndSelecting() {
@@ -8906,7 +8931,7 @@ extension GridViewController {
 
     /// ⌘·Shift-클릭: 선택 중이 아니면 그 사진부터 고르기 시작, 선택 중에 Shift 면 마지막으로 누른 사진까지 한꺼번에
     fileprivate func handleModifierClick(_ clicked: IndexPath) -> Bool {
-        let mods = heldModifiers
+        let mods = clickModifiers.recent ?? heldModifiers
         guard mods.contains(.shift) || mods.contains(.command), !isPinching else { return false }
         let flat = flatIndex(clicked)
         guard flat >= 0, flat < list.count else { return false }
@@ -8939,7 +8964,8 @@ extension GridViewController: UICollectionViewDragDelegate, UICollectionViewDrop
         if selecting {
             // 고른 사진을 끌면 고른 것 전부, 안 고른 사진에서 시작하면 끌어 고르기
             guard collectionView.indexPathsForSelectedItems?.contains(indexPath) == true else { return [] }
-            return selectedAssets().map { PhotoDrag.dragItem($0, from: folder.id) }
+            // 시스템이 고른 칸마다 다시 물어보므로 이미 실은 사진은 빼고 줌 (아니면 장수가 곱절로)
+            return PhotoDrag.newItems(selectedAssets(), from: folder.id, in: session)
         }
         return [PhotoDrag.dragItem(assetAt(indexPath), from: folder.id)]
     }
