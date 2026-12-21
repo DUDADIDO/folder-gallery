@@ -230,6 +230,21 @@ enum WindowOpener {
 }
 
 /// 클릭하는 순간 눌려 있던 ⌘·Shift 를 읽어 둠 (아무 동작도 가로채지 않고 바로 물러남)
+/// 맥: 주르륵 고르기용 끌기. 오른쪽 버튼으로 누른 것도 받음 (기본은 왼쪽 버튼만 받음)
+final class SlidePickPan: UIPanGestureRecognizer {
+    private(set) var rightButton = false
+
+    override func shouldReceive(_ event: UIEvent) -> Bool {
+        if event.type == .touches, state == .possible { rightButton = event.buttonMask.contains(.secondary) }
+        return super.shouldReceive(event) || (event.type == .touches && event.buttonMask.contains(.secondary))
+    }
+
+    /// 맥에서 주르륵 고르기로 시작할 누름: 오른쪽 버튼, 또는 ⌥ 누른 채 끌기
+    var wantsSlidePick: Bool {
+        rightButton || buttonMask.contains(.secondary) || modifierFlags.contains(.alternate)
+    }
+}
+
 final class ClickModifierWatcher: UIGestureRecognizer {
     private(set) var flags: UIKeyModifierFlags = []
     private var at: CFTimeInterval = 0
