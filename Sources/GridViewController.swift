@@ -7734,7 +7734,21 @@ extension GridViewController: PHPickerViewControllerDelegate {
     func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
         picker.dismiss(animated: true)
         let ids = results.compactMap(\.assetIdentifier)
-        guard !ids.isEmpty, let albumID = folder.albumID, let album = Library.shared.album(id: albumID) else { return }
+        guard !ids.isEmpty else { return }
+        // 숨김 목록 앨범: 사진 정리 앱이 넣음 (숨기는 중이면 바로 가림)
+        if folder.isVirtual, let target = Mover.virtualTarget {
+            let found = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+            var assets: [PHAsset] = []
+            found.enumerateObjects { asset, _, _ in assets.append(asset) }
+            let order = Dictionary(ids.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { a, _ in a })
+            assets.sort { (order[$0.localIdentifier] ?? 0) < (order[$1.localIdentifier] ?? 0) }
+            guard !assets.isEmpty else { toast("고른 사진에 접근할 수 없어요. 설정에서 '전체 접근'을 허용해 주세요"); return }
+            target(folder, assets, nil, true) { [weak self] ok in
+                if ok { self?.toast("\(assets.count)개 항목을 추가했어요") }
+            }
+            return
+        }
+        guard let albumID = folder.albumID, let album = Library.shared.album(id: albumID) else { return }
         let fetched = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
         var assets: [PHAsset] = []
         fetched.enumerateObjects { asset, _, _ in assets.append(asset) }

@@ -279,6 +279,23 @@ enum Mover {
     static var virtualGate: ((@escaping (Bool) -> Void) -> Void)?
     /// 가상 앨범에 새 사진(복제한 것)을 넣음
     static var virtualInsert: ((Folder, [String]) -> Void)?
+    /// 가상 폴더(숨김 목록 폴더) 안에 새 앨범 만들기 (사진 정리 앱이 정함): 폴더 이름, 앨범 이름, 넣을 사진, 원래 앨범 id, 끝나면 done
+    static var virtualCreate: ((_ folderTitle: String, _ name: String, _ assets: [PHAsset], _ sourceAlbumID: String?,
+                               _ done: @escaping (Bool) -> Void) -> Void)?
+
+    /// 가상 앨범·폴더 이름 바꾸기 (사진 정리 앱이 정함)
+    static var virtualRename: ((Folder, String, @escaping (Bool) -> Void) -> Void)?
+    /// 앨범을 숨김 목록 폴더로(또는 폴더 밖으로) 옮김. 보통 앨범이면 숨김 목록에 넣으며 그 폴더로.
+    /// 대상: Snapshot.top(폴더 밖) 또는 가상 폴더 id (없는 이름이면 새 폴더)
+    static var virtualMove: ((Folder, String, @escaping (Bool) -> Void) -> Void)?
+    /// 가상 앨범·폴더 지우기: 사진은 지우지 않고 다시 보이게, 앨범(폴더)만 없앰
+    static var virtualDelete: ((Folder, @escaping (Bool) -> Void) -> Void)?
+
+    /// 가상 폴더 id 면 그 폴더 이름
+    static func virtualFolderTitle(_ container: String) -> String? {
+        let prefix = Folder.listPrefix + "virtual-"
+        return container.hasPrefix(prefix) ? String(container.dropFirst(prefix.count)) : nil
+    }
 
     /// 가상 앨범에서 사진 빼기 (본인 확인 → 빼기)
     static func removeFromVirtual(_ folder: Folder, _ assets: [PHAsset], host: UIViewController, done: @escaping (Bool) -> Void) {
@@ -337,6 +354,14 @@ enum Mover {
         }
         onCreate = { [weak host] name, container in
             host?.dismiss(animated: true)
+            // 숨김 목록 폴더 안에서 만들면 숨김 목록 앨범으로
+            if let folderTitle = virtualFolderTitle(container), let virtualCreate {
+                virtualCreate(folderTitle, name, assets, copy ? nil : sourceAlbumID) { ok in
+                    if ok { host?.toast("'\(name)' 앨범을 만들고 \(count)장을 \(verb)했어요") }
+                    done(ok)
+                }
+                return
+            }
             Library.shared.createAlbum(title: name, in: container, adding: assets, from: source) { ok in
                 if ok { host?.toast("'\(name)' 앨범을 만들고 \(count)장을 \(verb)했어요") } else { host?.toastFailure("앨범을 만들지 못했어요") }
                 done(ok)

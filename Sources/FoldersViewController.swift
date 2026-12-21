@@ -1321,8 +1321,8 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
     /// 순정 iOS 27 의 앨범 카드 메뉴 짜임: [이름 · 사진 추가] / [슬라이드쇼 · 삭제] / 우리 앱만의 [폴더로 이동 · 숨기기]
     private func menuElements(for folder: Folder) -> [UIMenuElement] {
         if folder.isVirtual {
-            // 가상 앨범·폴더: 사진 앱에 없어서 이름 변경·삭제·폴더 이동은 없음. 쓰는 쪽 메뉴만
-            return options.extraMenu?(folder) ?? []
+            // 숨김 목록 앨범·폴더: 보통 앨범과 같은 메뉴. 실제 일은 사진 정리 앱이 함
+            return virtualMenuElements(for: folder)
         }
         var elements: [UIMenuElement] = []
         let snapshot = Library.shared.snapshot
@@ -1365,8 +1365,11 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
             }
             // 숨긴 폴더 이름은 여기 나오지 않게 (숨긴 앨범 화면에서는 이미 Face ID 를 거쳤으니 그대로)
             let hidden = mode == .hidden ? [] : snapshot.hiddenIDs
+            // 숨김 목록 폴더와 이름이 같은 사진 앱 폴더는 아래 숨김 목록 쪽으로 한 번만 보여 줌
+            let virtualTitles = Set(virtualFolders().map(\.title))
             let lists = snapshot.nodes.values.filter {
                 $0.isGroup && !$0.isVirtual && $0.id != folder.id && $0.id != parent && !hidden.contains($0.id)
+                    && !virtualTitles.contains($0.title)
             }
                 .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
             for list in lists {
@@ -1375,6 +1378,16 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
                         if ok { self?.toast("'\(folder.title)' 을(를) '\(list.title)' 폴더로 옮겼어요") } else { self?.toastFailure("옮기지 못했어요") }
                     }
                 })
+            }
+            // 숨김 목록 폴더로 (앨범만): 숨김 목록에 넣으면서 그 폴더로
+            if !folder.isGroup, folder.albumID != nil, let move = Mover.virtualMove {
+                for list in virtualFolders() {
+                    targets.append(UIAction(title: list.title, image: UIImage(systemName: "eye.slash")) { [weak self] _ in
+                        move(folder, list.id) { ok in
+                            if ok { self?.toast("'\(folder.title)' 을(를) 숨김 목록의 '\(list.title)' 폴더로 옮겼어요") }
+                        }
+                    })
+                }
             }
             targets.append(UIAction(title: "새로운 폴더…", image: UIImage(systemName: "folder.badge.plus")) { [weak self] _ in
                 guard let self else { return }
@@ -1398,6 +1411,76 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
         }
         if let extra = options.extraMenu?(folder) { elements.append(contentsOf: extra) }
 
+        var sections: [UIMenuElement] = []
+        if !top.isEmpty { sections.append(UIMenu(options: .displayInline, children: top)) }
+        if !middle.isEmpty { sections.append(UIMenu(options: .displayInline, children: middle)) }
+        if !elements.isEmpty { sections.append(UIMenu(options: .displayInline, children: elements)) }
+        return sections
+    }
+
+    /// 숨김 목록 폴더들 (이름순)
+    private func virtualFolders() -> [Folder] {
+        Library.shared.snapshot.nodes.values.filter { $0.id.hasPrefix(Folder.listPrefix + "virtual-") }
+            .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+    }
+
+    /// 숨김 목록 앨범·폴더의 메뉴: 보통 앨범과 같은 짜임 [이름 · 사진 추가] / [슬라이드쇼 · 삭제] / [폴더로 이동 · 쓰는 쪽 메뉴]
+    private func virtualMenuElements(for folder: Folder) -> [UIMenuElement] {
+        var top: [UIMenuElement] = []
+        var middle: [UIMenuElement] = []
+        var elements: [UIMenuElement] = []
+        if let rename = Mover.virtualRename {
+            top.append(UIAction(title: folder.isGroup ? "폴더 이름 변경" : "앨범 이름 변경", image: UIImage(systemName: "pencil")) { [weak self] _ in
+                self?.promptText(title: "이름 변경", initial: folder.title, placeholder: "이름", confirm: "저장") { name in
+                    rename(folder, name) { _ in }  // 실패는 쓰는 쪽(사진 정리 앱)이 알림
+                }
+            })
+        }
+        if !folder.isGroup {
+            if Mover.virtualTarget != nil {
+                top.append(UIAction(title: "사진 추가", image: UIImage(systemName: "plus")) { [weak self] _ in
+                    self?.open(folder.id, then: .addPhotos)
+                })
+            }
+            middle.append(UIAction(title: "슬라이드쇼 시작", image: UIImage(systemName: "play.rectangle")) { [weak self] _ in
+                self?.open(folder.id, then: .slideshow)
+            })
+        }
+        if let delete = Mover.virtualDelete {
+            middle.append(UIAction(title: folder.isGroup ? "폴더 삭제" : "앨범 삭제", image: UIImage(systemName: "trash"),
+                                   attributes: .destructive) { [weak self] _ in
+                let message = folder.isGroup
+                    ? "안의 앨범도 같이 지워져요. 사진은 지워지지 않고, 가려져 있던 사진은 다시 보이게 돼요."
+                    : "사진은 지워지지 않고, 가려져 있던 사진은 다시 보이게 돼요."
+                self?.confirm(title: "'\(folder.title)' 을(를) 삭제할까요?", message: message, action: "삭제") {
+                    delete(folder) { _ in }  // 실패·취소는 쓰는 쪽이 알림
+                }
+            })
+        }
+        // 폴더로 이동 (앨범만. 숨김 목록 폴더 안에 폴더는 두지 않음)
+        if !folder.isGroup, let move = Mover.virtualMove {
+            var targets: [UIMenuElement] = []
+            let parent = Library.shared.snapshot.children.first { $0.value.contains(folder.id) }?.key
+            if parent != nil {
+                targets.append(UIAction(title: "폴더 밖으로", image: UIImage(systemName: "arrow.up.left")) { _ in
+                    move(folder, Snapshot.top) { _ in }
+                })
+            }
+            for list in virtualFolders() where list.id != parent {
+                targets.append(UIAction(title: list.title, image: UIImage(systemName: "folder")) { [weak self] _ in
+                    move(folder, list.id) { ok in
+                        if ok { self?.toast("'\(folder.title)' 을(를) '\(list.title)' 폴더로 옮겼어요") }
+                    }
+                })
+            }
+            targets.append(UIAction(title: "새로운 폴더…", image: UIImage(systemName: "folder.badge.plus")) { [weak self] _ in
+                self?.promptText(title: "새로운 폴더", placeholder: "폴더 이름", confirm: "만들기") { name in
+                    move(folder, Folder.listPrefix + "virtual-" + name) { _ in }
+                }
+            })
+            elements.append(UIMenu(title: "폴더로 이동", image: UIImage(systemName: "folder"), children: targets))
+        }
+        if let extra = options.extraMenu?(folder) { elements.append(contentsOf: extra) }
         var sections: [UIMenuElement] = []
         if !top.isEmpty { sections.append(UIMenu(options: .displayInline, children: top)) }
         if !middle.isEmpty { sections.append(UIMenu(options: .displayInline, children: middle)) }
@@ -1544,14 +1627,9 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
 
     private func refreshMenu() {
         guard !isLocked else { return }
-        if isVirtualContainer {
-            // 가상 폴더: 사진 앱에 없어서 앨범 만들기·정렬 메뉴 없음
-            navigationItem.rightBarButtonItems = nil
-            return
-        }
         if isPicking {
-            // 고르기: + 로 새 앨범만
-            if let create = options.onPickCreate {
+            // 고르기: + 로 새 앨범만 (숨김 목록 폴더 안이면 사진 정리 앱이 만들 수 있을 때만)
+            if let create = options.onPickCreate, !isVirtualContainer || Mover.virtualCreate != nil {
                 let preview = options.pickPreview
                 // 폴더 안에서 만들면 그 폴더에 생김
                 let container = self.container
@@ -1562,6 +1640,18 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
                 if #available(iOS 26.0, *) { plus.style = .prominent }
                 plus.tintColor = .systemBlue
                 navigationItem.rightBarButtonItem = plus
+            }
+            return
+        }
+        if isVirtualContainer {
+            // 숨김 목록 폴더: 사진 앱에 없을 수 있어서 정렬 메뉴 없음. 새 앨범은 사진 정리 앱이 만듦
+            if Mover.virtualCreate != nil {
+                let newAlbum = UIAction(title: "새로운 앨범", image: UIImage(systemName: "rectangle.stack.badge.plus")) { [weak self] _ in
+                    self?.createVirtualAlbum()
+                }
+                navigationItem.rightBarButtonItems = [UIBarButtonItem(image: UIImage(systemName: "plus"), menu: UIMenu(children: [newAlbum]))]
+            } else {
+                navigationItem.rightBarButtonItems = nil
             }
             return
         }
@@ -1665,6 +1755,14 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
             Library.shared.createAlbum(title: name, in: self.container) { ok in
                 if !ok { self.toastFailure("앨범을 만들지 못했어요") } else { self.noteLimitedCreation() }
             }
+        }
+    }
+
+    /// 숨김 목록 폴더 안에 빈 앨범 만들기
+    private func createVirtualAlbum() {
+        guard let folderTitle = Mover.virtualFolderTitle(container), let create = Mover.virtualCreate else { return }
+        promptText(title: "새로운 앨범", placeholder: "앨범 이름", confirm: "저장") { name in
+            create(folderTitle, name, [], nil) { _ in }  // 실패는 쓰는 쪽이 알림
         }
     }
 
