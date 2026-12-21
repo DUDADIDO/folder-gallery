@@ -4239,7 +4239,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         if gestureRecognizer === dragSelectRecognizer, let pan = gestureRecognizer as? UIPanGestureRecognizer {
             // 고르는 중, 옆으로 먼저 움직일 때만 (위아래는 스크롤)
             guard selecting, !transitioning else { return false }
-            // 맥: 그냥 끌기는 사진 옮기기, 오른쪽 버튼이나 ⌥ 누른 채 끌면 지나간 칸을 주르륵 고름 (어느 방향이든)
+            // 맥: 그냥 끌기는 사진 옮기기, ⌥ 누른 채 끌면 지나간 칸을 주르륵 고름 (어느 방향이든)
             if PhotoDrag.enabled {
                 guard (pan as? SlidePickPan)?.wantsSlidePick == true,
                       let path = collectionView.indexPathForItem(at: dragTouchDown) else { return false }
