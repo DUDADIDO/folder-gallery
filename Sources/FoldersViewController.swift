@@ -1320,6 +1320,14 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
 
     /// 순정 iOS 27 의 앨범 카드 메뉴 짜임: [이름 · 사진 추가] / [슬라이드쇼 · 삭제] / 우리 앱만의 [폴더로 이동 · 숨기기]
     private func menuElements(for folder: Folder) -> [UIMenuElement] {
+        // 맥: 맨 위에 '새 창에서 열기'
+        if let newWindow = WindowOpener.action(for: folder.id) {
+            return [UIMenu(options: .displayInline, children: [newWindow])] + baseMenuElements(for: folder)
+        }
+        return baseMenuElements(for: folder)
+    }
+
+    private func baseMenuElements(for folder: Folder) -> [UIMenuElement] {
         if folder.isVirtual {
             // 숨김 목록 앨범·폴더: 보통 앨범과 같은 메뉴. 실제 일은 사진 정리 앱이 함
             return virtualMenuElements(for: folder)
@@ -1560,6 +1568,14 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
 
     func collectionView(_ collectionView: UICollectionView, dropSessionDidUpdate session: UIDropSession,
                         withDestinationIndexPath destinationIndexPath: IndexPath?) -> UICollectionViewDropProposal {
+        // 맥: 사진을 끌어 앨범 카드에 놓으면 그 앨범에 넣기
+        if let photos = PhotoDrag.items(session) {
+            guard !isPicking, let path = collectionView.indexPathForItem(at: session.location(in: collectionView)),
+                  let target = folder(at: path), PhotoDrag.accepts(target, photos) else {
+                return UICollectionViewDropProposal(operation: .forbidden)
+            }
+            return UICollectionViewDropProposal(operation: .copy, intent: .insertIntoDestinationIndexPath)
+        }
         guard let id = session.localDragSession?.items.first?.localObject as? String else {
             return UICollectionViewDropProposal(operation: .forbidden)
         }
@@ -1581,6 +1597,12 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
     }
 
     func collectionView(_ collectionView: UICollectionView, performDropWith coordinator: UICollectionViewDropCoordinator) {
+        if let photos = PhotoDrag.items(coordinator.session) {
+            guard let path = coordinator.destinationIndexPath ?? collectionView.indexPathForItem(at: coordinator.session.location(in: collectionView)),
+                  let target = folder(at: path), PhotoDrag.accepts(target, photos) else { return }
+            PhotoDrag.add(photos, to: target, from: self)
+            return
+        }
         guard let item = coordinator.items.first, let id = item.dragItem.localObject as? String else { return }
         let snapshot = Library.shared.snapshot
 

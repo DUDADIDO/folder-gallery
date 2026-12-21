@@ -1825,6 +1825,12 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         collectionView.backgroundColor = .clear
         collectionView.dataSource = self
         collectionView.delegate = self
+        // 맥: 사진을 끌어 다른 창의 앨범에 넣기, 이 앨범에 놓으면 넣기
+        if PhotoDrag.enabled {
+            collectionView.dragDelegate = self
+            collectionView.dropDelegate = self
+            collectionView.dragInteractionEnabled = true
+        }
         // 미리 불러오기는 순정 방식(stockPreheat)으로. UIKit 의 미리 불러오기는 끔
         collectionView.alwaysBounceVertical = true
         collectionView.allowsSelection = true
@@ -8919,5 +8925,39 @@ extension GridViewController {
         selectionAnchor = flat
         updateChrome()
         return true
+    }
+}
+
+// MARK: - 끌어 옮기기 (맥에서만)
+
+extension GridViewController: UICollectionViewDragDelegate, UICollectionViewDropDelegate {
+    func collectionView(_ collectionView: UICollectionView, itemsForBeginning session: UIDragSession,
+                        at indexPath: IndexPath) -> [UIDragItem] {
+        guard PhotoDrag.enabled, !isAddTile(indexPath), !isPinching else { return [] }
+        let flat = flatIndex(indexPath)
+        guard flat >= 0, flat < list.count else { return [] }
+        if selecting {
+            // 고른 사진을 끌면 고른 것 전부, 안 고른 사진에서 시작하면 끌어 고르기
+            guard collectionView.indexPathsForSelectedItems?.contains(indexPath) == true else { return [] }
+            return selectedAssets().map { PhotoDrag.dragItem($0, from: folder.id) }
+        }
+        return [PhotoDrag.dragItem(assetAt(indexPath), from: folder.id)]
+    }
+
+    func collectionView(_ collectionView: UICollectionView, dragSessionIsRestrictedToDraggingApplication session: UIDragSession) -> Bool {
+        true
+    }
+
+    func collectionView(_ collectionView: UICollectionView, dropSessionDidUpdate session: UIDropSession,
+                        withDestinationIndexPath destinationIndexPath: IndexPath?) -> UICollectionViewDropProposal {
+        guard let photos = PhotoDrag.items(session), PhotoDrag.accepts(folder, photos) else {
+            return UICollectionViewDropProposal(operation: .forbidden)
+        }
+        return UICollectionViewDropProposal(operation: .copy, intent: .unspecified)
+    }
+
+    func collectionView(_ collectionView: UICollectionView, performDropWith coordinator: UICollectionViewDropCoordinator) {
+        guard let photos = PhotoDrag.items(coordinator.session), PhotoDrag.accepts(folder, photos) else { return }
+        PhotoDrag.add(photos, to: folder, from: self)
     }
 }

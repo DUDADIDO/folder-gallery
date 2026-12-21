@@ -33,7 +33,7 @@ targets:
         # 순정 사진 앱: True Tone 에서 사진 색이 덜 노래지게
         _UIWhitePointAdaptivityStyle: _UIWhitePointAdaptivityStylePhoto
         UIApplicationSceneManifest:
-          UIApplicationSupportsMultipleScenes: false
+          UIApplicationSupportsMultipleScenes: true
           UISceneConfigurations:
             UIWindowSceneSessionRoleApplication:
               - UISceneConfigurationName: Default
@@ -52,7 +52,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.dudadido.gallery
         PRODUCT_NAME: Gallery
         MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "37"
+        CURRENT_PROJECT_VERSION: "38"
         SWIFT_VERSION: "5.0"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/Gallery-Bridging-Header.h
         TARGETED_DEVICE_FAMILY: "1,2"

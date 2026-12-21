@@ -116,7 +116,31 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
         // 숨긴 앨범 목록을 다른 기기와 맞춤
         Prefs.onHiddenAlbumsChanged = { HiddenSync.shared.localChanged() }
         HiddenSync.shared.start()
-        reopenLastPhoto()
+        // 맥: 앨범을 새 창으로 열기 (새 창이면 그 앨범부터, 아니면 끄기 전에 보던 사진)
+        WindowOpener.openNewWindow = { id in
+            WindowOpener.pendingFolderID = id
+            UIApplication.shared.requestSceneSessionActivation(nil, userActivity: nil, options: nil) { _ in
+                WindowOpener.pendingFolderID = nil
+            }
+        }
+        if let pending = WindowOpener.take() {
+            openInThisWindow(pending)
+        } else {
+            reopenLastPhoto()
+        }
+    }
+
+    /// 새 창(맥)에서 앨범·폴더를 앨범 탭 안에 엶
+    private func openInThisWindow(_ id: String) {
+        guard let tabs, mainNavs.count > 1, let folder = Library.shared.snapshot.nodes[id] else { return }
+        let albums = mainNavs[1]
+        tabs.select(navigation: albums)
+        albums.popToRootViewController(animated: false)
+        if folder.isGroup {
+            albums.pushViewController(FoldersViewController(mode: .folder(folder.id)), animated: false)
+        } else {
+            albums.pushViewController(GridViewController(folder: folder), animated: false)
+        }
     }
 
     // MARK: 끄기 전에 보던 사진 (순정 iOS 27: 사진을 연 채 앱이 꺼졌으면 그 사진으로. 사진을 안 열었으면 첫 화면)
@@ -345,4 +369,25 @@ extension SceneDelegate: UITabBarController.Sidebar.Delegate {
 /// 상태 막대 모양(흰/검은 글자)을 맨 위 화면이 정하게 (보관함 위 어두운 제목에서 흰 글자)
 final class TopStyledNavigationController: UINavigationController {
     override var childForStatusBarStyle: UIViewController? { topViewController }
+}
+
+// MARK: - 맥: 사진을 끌어 사이드바의 앨범에 놓기
+
+@available(iOS 18.0, *)
+extension SceneDelegate {
+    private func sidebarFolder(_ tab: UITab) -> Folder? {
+        guard tab.identifier.hasPrefix("folder:") else { return nil }
+        return Library.shared.snapshot.nodes[String(tab.identifier.dropFirst("folder:".count))]
+    }
+
+    func tabBarController(_ tabBarController: UITabBarController, tab: UITab,
+                          operationForAcceptingItemsFrom session: UIDropSession) -> UIDropOperation {
+        guard let folder = sidebarFolder(tab), let items = PhotoDrag.items(session), PhotoDrag.accepts(folder, items) else { return .cancel }
+        return .copy
+    }
+
+    func tabBarController(_ tabBarController: UITabBarController, tab: UITab, acceptItemsFrom session: UIDropSession) {
+        guard let folder = sidebarFolder(tab), let items = PhotoDrag.items(session), PhotoDrag.accepts(folder, items) else { return }
+        PhotoDrag.add(items, to: folder, from: UIViewController.topmost)
+    }
 }
