@@ -1295,6 +1295,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     fileprivate var heldModifiers: UIKeyModifierFlags = []
     /// 클릭하는 순간의 ⌘·Shift (맥: 키를 뗀 걸 다른 창이 받아도 틀리지 않게)
     fileprivate let clickModifiers = ClickModifierWatcher(target: nil, action: nil)
+    fileprivate let hoverSpot = HoverSpot()   // Space 로 크게 볼 사진 (마우스 아래)
+    fileprivate var peek: (view: QuickPeekView, flat: Int)?
     /// 맥: 끌기를 시작한 칸·자리·그때 고른 사진 (잘못 끈 것이면 클릭으로 치고, 풀린 선택은 되돌림)
     fileprivate var dragBegin: (path: IndexPath, point: CGPoint, ids: [String], selecting: Bool, command: Bool)?
     /// 끄는 동안 이 격자 위의 마지막 자리 (격자 밖으로 나가면 nil)
@@ -1920,6 +1922,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         drag.delegate = self
         collectionView.addGestureRecognizer(drag)
         collectionView.addGestureRecognizer(clickModifiers)
+        collectionView.addGestureRecognizer(hoverSpot)
         collectionView.panGestureRecognizer.require(toFail: drag)
         // 고르지 않을 때는 꺼 둠 (꺼져 있어야 '어디서나 밀어서 뒤로'·스크롤과 부딪히지 않음)
         drag.isEnabled = false
@@ -8942,7 +8945,27 @@ extension GridViewController {
     override var canBecomeFirstResponder: Bool { true }
 
     override var keyCommands: [UIKeyCommand]? {
+        // 크게 보는 중: Space·Esc 닫기, ← → 옆 사진
+        if peek != nil {
+            var keys = [UIKeyCommand(title: "닫기", action: #selector(keyPeek), input: " ", modifierFlags: []),
+                        UIKeyCommand(title: "닫기", action: #selector(keyPeek), input: UIKeyCommand.inputEscape, modifierFlags: []),
+                        UIKeyCommand(title: "이전 사진", action: #selector(keyPeekPrevious), input: UIKeyCommand.inputLeftArrow, modifierFlags: []),
+                        UIKeyCommand(title: "다음 사진", action: #selector(keyPeekNext), input: UIKeyCommand.inputRightArrow, modifierFlags: [])]
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-peekFirst") {
+                keys.append(UIKeyCommand(title: "닫기", action: #selector(keyPeek), input: "\r", modifierFlags: []))
+            }
+            #endif
+            for command in keys { command.wantsPriorityOverSystemBehavior = true }
+            return keys
+        }
         var list = [UIKeyCommand(title: "모두 선택", action: #selector(keySelectAll), input: "a", modifierFlags: .command)]
+        list.append(UIKeyCommand(title: "크게 보기", action: #selector(keyPeek), input: " ", modifierFlags: []))
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-peekFirst") {   // 시뮬레이터 시험용 (Space 를 못 보냄)
+            list.append(UIKeyCommand(title: "크게 보기", action: #selector(keyPeek), input: "\r", modifierFlags: []))
+        }
+        #endif
         // 칸 수: ⌘+ 확대 · ⌘- 축소 (순정 맥 사진 앱과 같은 키)
         for input in ["+", "="] {
             list.append(UIKeyCommand(title: "확대", action: #selector(keyZoomIn), input: input, modifierFlags: .command))
@@ -8958,6 +8981,48 @@ extension GridViewController {
         }
         for command in list { command.wantsPriorityOverSystemBehavior = true }
         return list
+    }
+
+    /// Space: 마우스 아래 사진을 그 자리에서 크게 (다시 누르면 닫힘). 고른 것은 그대로
+    @objc private func keyPeek() {
+        if peek != nil { closePeek(); return }
+        guard !isPinching, !transitioning, let path = hoverSpot.item(in: collectionView),
+              path.section < sections.count, path.item < sections[path.section].range.count else { return }
+        let flat = flatIndex(path)
+        guard flat < list.count else { return }
+        let view = QuickPeekView(host: self.view)
+        view.onClose = { [weak self] in self?.closePeek() }
+        view.show(list[flat], from: peekFrame(path) ?? .zero, placeholder: (collectionView.cellForItem(at: path) as? AssetCell)?.imageView.image)
+        peek = (view, flat)
+    }
+
+    @objc private func keyPeekPrevious() { stepPeek(-1) }
+    @objc private func keyPeekNext() { stepPeek(1) }
+
+    private func stepPeek(_ step: Int) {
+        guard let current = peek, let path = indexPath(forFlat: current.flat + step) else { return }
+        // 뒤 격자도 따라가게 (나중에 닫을 때 그 칸으로 들어감)
+        if !collectionView.indexPathsForVisibleItems.contains(path) {
+            collectionView.scrollToItem(at: path, at: .centeredVertically, animated: false)
+            collectionView.layoutIfNeeded()
+        }
+        peek = (current.view, current.flat + step)
+        current.view.change(to: list[current.flat + step],
+                            placeholder: (collectionView.cellForItem(at: path) as? AssetCell)?.imageView.image)
+    }
+
+    private func closePeek() {
+        guard let current = peek else { return }
+        peek = nil
+        let to = indexPath(forFlat: current.flat).flatMap(peekFrame)
+        current.view.dismiss(to: to)
+    }
+
+    /// 칸이 화면 안에 보이면 그 자리 (이 화면 좌표)
+    private func peekFrame(_ path: IndexPath) -> CGRect? {
+        guard let frame = collectionView.layoutAttributesForItem(at: path)?.frame else { return nil }
+        let rect = collectionView.convert(frame, to: view)
+        return view.bounds.intersects(rect) ? rect : nil
     }
 
     @objc private func keySelectAll() {
