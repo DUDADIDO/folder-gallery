@@ -4411,13 +4411,18 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             collectionView.panGestureRecognizer.isEnabled = false
             return
         }
+        startPinch(at: gesture.location(in: collectionView), scale: gesture.scale)
+    }
+
+    /// 핀치 시작 (손가락, 또는 ⌘+/- 처럼 그 자리를 잡은 것으로 칠 때). 순정 줌으로 그렸으면 true
+    @discardableResult
+    private func startPinch(at point: CGPoint, scale: CGFloat) -> Bool {
         finishPinchNow()
-        guard let base = levels.firstIndex(of: columns), !sections.isEmpty else { return }
+        guard let base = levels.firstIndex(of: columns), !sections.isEmpty else { return false }
         // 핀치로 자리가 바뀌므로 '연 뒤 아직 안 움직임'이 아님 (중간에서 아래로 쓸 때 앨범이 닫히지 않게)
         userScrolledSinceOpen = true
         collectionView.layoutIfNeeded()
-        let point = gesture.location(in: collectionView)
-        guard let anchor = nearestItem(to: point), let frame = gridLayout.layoutAttributesForItem(at: anchor)?.frame else { return }
+        guard let anchor = nearestItem(to: point), let frame = gridLayout.layoutAttributesForItem(at: anchor)?.frame else { return false }
         // 미끄러지던 스크롤을 그 자리에서 멈추고, 칸 수를 바꾸는 동안은 스크롤이 끼어들지 않게
         collectionView.setContentOffset(collectionView.contentOffset, animated: false)
         collectionView.panGestureRecognizer.isEnabled = false
@@ -4428,14 +4433,15 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         gridLayout.strips = false   // 핀치 중 줄로 그릴지는 applyPinch 가 정함 (zoomStrips)
         stripMissing = false
         let fractionX = frame.width > 0 ? min(1, max(0, (point.x - frame.minX) / frame.width)) : 0.5
-        pinch = PinchState(base: base, startScale: max(0.01, gesture.scale), target: nil, progress: 0,
+        pinch = PinchState(base: base, startScale: max(0.01, scale), target: nil, progress: 0,
                            anchor: anchor, anchorFraction: fraction, anchorFractionX: fractionX,
                            fingerY: point.y - collectionView.contentOffset.y, fingerX: point.x, shown: base)
         if metalView != nil, drawsInMetal {
-            startStockPinch(gesture, base: base, anchor: anchor, frame: frame, point: point)
-            return
+            startStockPinch(scale: scale, base: base, anchor: anchor, frame: frame, point: point)
+            return true
         }
         applyPinch()
+        return false
     }
 
     /// 손가락 아래의 사진 (사이 틈이나 머리글 위면 가장 가까운 사진)
@@ -8226,6 +8232,17 @@ struct StockZoom {
         spring = (to, presentation - to, pinchVelocity, now)
     }
 
+    /// 손 없이 한 단계로 감 (⌘+/-): 손을 뗀 것과 같은 스프링으로
+    mutating func animate(to goal: Int, now: CFTimeInterval) {
+        pinching = false
+        let goal = min(columns.count - 1, max(0, goal))
+        target = goal
+        let to = StockZoom.log(widths[goal])
+        value = to
+        tween = nil
+        spring = (to, presentation - to, 0, now)
+    }
+
     /// 프레임마다: 값을 움직이고 알파를 진행
     mutating func tick(now: CFTimeInterval) {
         let dt = lastTick > 0 ? max(1.0 / 240, min(0.05, now - lastTick)) : 1.0 / 120
@@ -8426,11 +8443,11 @@ func stockAnchorColumns(columns: [Int], base: Int, baseColumn: Int, fraction: Do
 
 extension GridViewController {
     /// 순정 방식 핀치 시작: 잡은 사진과 그 안의 점, 모든 단계에서 그 사진이 놓일 열을 정함
-    fileprivate func startStockPinch(_ gesture: UIPinchGestureRecognizer, base: Int, anchor: IndexPath, frame: CGRect, point: CGPoint) {
+    fileprivate func startStockPinch(scale: CGFloat, base: Int, anchor: IndexPath, frame: CGRect, point: CGPoint) {
         stockLevels = Array(levels.indices)
         guard let start = stockLevels.firstIndex(of: base) else { return }
         let now = CACurrentMediaTime()
-        stockZoom = StockZoom(columns: stockLevels.map { levels[$0] }, start: start, baseline: max(0.01, gesture.scale), now: now)
+        stockZoom = StockZoom(columns: stockLevels.map { levels[$0] }, start: start, baseline: max(0.01, scale), now: now)
         setCoverHidden(true)
         stockTileCache = [:]
         stockAnchorPoint = CGPoint(x: frame.width > 0 ? (point.x - frame.minX) / frame.width : 0.5,
@@ -8970,6 +8987,11 @@ extension GridViewController {
             list.append(UIKeyCommand(title: "확대", action: #selector(keyZoomIn), input: input, modifierFlags: .command))
         }
         list.append(UIKeyCommand(title: "축소", action: #selector(keyZoomOut), input: "-", modifierFlags: .command))
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-zoomKeys") {   // 시뮬레이터 시험용 (⌘ 를 못 보냄): Return 축소
+            list.append(UIKeyCommand(title: "축소", action: #selector(keyZoomOut), input: "\r", modifierFlags: []))
+        }
+        #endif
         if selecting {
             list.append(UIKeyCommand(title: "선택 끝내기", action: #selector(keyEndSelecting), input: UIKeyCommand.inputEscape, modifierFlags: []))
             if !(collectionView.indexPathsForSelectedItems ?? []).isEmpty {
@@ -9031,14 +9053,37 @@ extension GridViewController {
         if (collectionView.indexPathsForSelectedItems?.count ?? 0) < list.count { toggleAll() }
     }
 
-    @objc private func keyZoomIn() {
-        guard !isPinching, !transitioning else { return }
-        stepColumns(-1)
-    }
+    @objc private func keyZoomIn() { keyZoom(-1) }
+    @objc private func keyZoomOut() { keyZoom(1) }
 
-    @objc private func keyZoomOut() {
-        guard !isPinching, !transitioning else { return }
-        stepColumns(1)
+    /// ⌘+/-: 핀치와 같은 순정 줌으로 한 단계 (마우스 아래 사진을 잡고, 없으면 화면 가운데)
+    private func keyZoom(_ step: Int) {
+        guard !transitioning else { return }
+        // 앞 단계로 가는 중에 또 누름: 그 다음 단계로 이어서
+        if var zoom = stockZoom, pinch != nil, !zoom.pinching, let target = zoom.target {
+            let next = target + step
+            guard zoom.columns.indices.contains(next) else { return }
+            zoom.animate(to: next, now: CACurrentMediaTime())
+            stockZoom = zoom
+            return
+        }
+        guard !isPinching, let base = levels.firstIndex(of: columns), levels.indices.contains(base + step) else { return }
+        let point: CGPoint
+        if let hover = hoverSpot.item(in: collectionView), let frame = gridLayout.layoutAttributesForItem(at: hover)?.frame {
+            point = CGPoint(x: frame.midX, y: frame.midY)
+        } else {
+            let b = collectionView.bounds, inset = collectionView.adjustedContentInset
+            point = CGPoint(x: b.midX, y: b.minY + inset.top + (b.height - inset.top - inset.bottom) / 2)
+        }
+        guard metalView != nil, drawsInMetal, startPinch(at: point, scale: 1), var zoom = stockZoom else {
+            // 순정 줌을 못 쓰는 배치(종횡비 격자 등)는 바로 바꿈
+            finishPinchNow()
+            stepColumns(step)
+            return
+        }
+        collectionView.panGestureRecognizer.isEnabled = true
+        zoom.animate(to: base + step, now: CACurrentMediaTime())
+        stockZoom = zoom
     }
 
     @objc private func keyEndSelecting() {
