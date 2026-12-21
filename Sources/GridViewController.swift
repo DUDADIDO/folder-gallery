@@ -1433,6 +1433,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private var pinchRecognizer: UIPinchGestureRecognizer?
     private var dragSelectRecognizer: UIPanGestureRecognizer?
     private var dragTouchDown: CGPoint = .zero
+    private var dragPaintLast: CGPoint?   // 맥 ⌥ 끌기: 바로 전에 짚은 곳
     /// 끌어 고르기: 시작 차례, 고르는지(아니면 빼는지), 시작 전 고른 것, 지금 칠한 범위
     private var dragSelect: (start: Int, selecting: Bool, before: Set<Int>, range: ClosedRange<Int>)?
     private var dragScrollLink: CADisplayLink?
@@ -4281,7 +4282,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             guard start < list.count else { return }
             let before = Set((collectionView.indexPathsForSelectedItems ?? []).map(flatIndex))
             dragSelect = (start, !before.contains(start), before, start...start)
-            applyDragSelect(to: start)
+            if PhotoDrag.enabled {
+                dragPaintLast = dragTouchDown
+            } else {
+                applyDragSelect(to: start)
+            }
             updateDragSelect(gesture)
         case .changed:
             updateDragSelect(gesture)
@@ -4304,6 +4309,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             dragScrollLink?.invalidate()
             dragScrollLink = nil
             dragSelect = nil
+            dragPaintLast = nil
             updateChrome()
         }
     }
@@ -4323,10 +4329,35 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     private func updateDragSelect(_ gesture: UIPanGestureRecognizer) {
         let point = gesture.location(in: collectionView)
+        if PhotoDrag.enabled { paintDragSelect(to: point); return }
         guard let path = collectionView.indexPathForItem(at: point) ?? nearestItem(to: point) else { return }
         let flat = flatIndex(path)
         guard flat < list.count else { return }
         applyDragSelect(to: flat)
+    }
+
+    /// 맥 ⌥ 끌기: 시작부터 순서대로가 아니라 지나간 칸만 고름
+    private func paintDragSelect(to point: CGPoint) {
+        guard let state = dragSelect else { return }
+        let from = dragPaintLast ?? point
+        dragPaintLast = point
+        // 빠르게 움직이면 사이 칸을 건너뛰지 않게 8pt마다 짚어 봄
+        let steps = max(1, Int(hypot(point.x - from.x, point.y - from.y) / 8))
+        var changed = false
+        for step in 0...steps {
+            let t = CGFloat(step) / CGFloat(steps)
+            let p = CGPoint(x: from.x + (point.x - from.x) * t, y: from.y + (point.y - from.y) * t)
+            guard let path = collectionView.indexPathForItem(at: p), flatIndex(path) < list.count else { continue }
+            let has = collectionView.indexPathsForSelectedItems?.contains(path) ?? false
+            if state.selecting && !has {
+                collectionView.selectItem(at: path, animated: false, scrollPosition: [])
+                changed = true
+            } else if !state.selecting && has {
+                collectionView.deselectItem(at: path, animated: false)
+                changed = true
+            }
+        }
+        if changed { updateChrome() }
     }
 
     private func applyDragSelect(to flat: Int) {
