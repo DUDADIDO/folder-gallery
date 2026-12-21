@@ -1569,9 +1569,9 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
     func collectionView(_ collectionView: UICollectionView, dropSessionDidUpdate session: UIDropSession,
                         withDestinationIndexPath destinationIndexPath: IndexPath?) -> UICollectionViewDropProposal {
         // 맥: 사진을 끌어 앨범 카드에 놓으면 그 앨범에 넣기
-        if let photos = PhotoDrag.items(session) {
+        if PhotoDrag.items(session) != nil || PhotoDrag.carriesPhotos(session) {
             guard !isPicking, let path = collectionView.indexPathForItem(at: session.location(in: collectionView)),
-                  let target = folder(at: path), PhotoDrag.accepts(target, photos) else {
+                  let target = folder(at: path), PhotoDrag.canDrop(session, on: target) else {
                 return UICollectionViewDropProposal(operation: .forbidden)
             }
             return UICollectionViewDropProposal(operation: .copy, intent: .insertIntoDestinationIndexPath)
@@ -1597,10 +1597,10 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
     }
 
     func collectionView(_ collectionView: UICollectionView, performDropWith coordinator: UICollectionViewDropCoordinator) {
-        if let photos = PhotoDrag.items(coordinator.session) {
+        if PhotoDrag.items(coordinator.session) != nil || PhotoDrag.carriesPhotos(coordinator.session) {
             guard let path = coordinator.destinationIndexPath ?? collectionView.indexPathForItem(at: coordinator.session.location(in: collectionView)),
-                  let target = folder(at: path), PhotoDrag.accepts(target, photos) else { return }
-            PhotoDrag.add(photos, to: target, from: self)
+                  let target = folder(at: path) else { return }
+            PhotoDrag.drop(coordinator.session, on: target, from: self)
             return
         }
         guard let item = coordinator.items.first, let id = item.dragItem.localObject as? String else { return }

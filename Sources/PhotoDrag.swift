@@ -21,17 +21,72 @@ enum PhotoDrag {
         }
     }
 
+    /// 우리 앱 안에서만 보이는 형식 (맥은 내용이 빈 끌기를 시작하지 않거나 놓을 때 버림)
+    static let typeID = "com.dudadido.photo-ref"
+
     static func dragItem(_ asset: PHAsset, from folderID: String) -> UIDragItem {
-        let item = UIDragItem(itemProvider: NSItemProvider())
+        let provider = NSItemProvider()
+        let payload = Data((asset.localIdentifier + "\n" + folderID).utf8)
+        provider.registerDataRepresentation(forTypeIdentifier: typeID, visibility: .ownProcess) { done in
+            done(payload, nil)
+            return nil
+        }
+        let item = UIDragItem(itemProvider: provider)
         item.localObject = Item(id: asset.localIdentifier, sourceFolderID: folderID)
         return item
     }
 
     /// 끌고 있는 사진들 (사진을 끄는 게 아니면 nil)
     static func items(_ session: UIDropSession) -> [Item]? {
-        guard let local = session.localDragSession else { return nil }
-        let items = local.items.compactMap { $0.localObject as? Item }
+        // 맥에서는 다른 창에서 온 끌기가 localDragSession 없이 올 수 있어 session.items 로도 봄
+        var items = session.items.compactMap { $0.localObject as? Item }
+        if items.isEmpty, let local = session.localDragSession {
+            items = local.items.compactMap { $0.localObject as? Item }
+        }
         return items.isEmpty ? nil : items
+    }
+
+    /// localObject 가 안 넘어온 끌기: 우리 형식만 들었는지 (놓을 때 내용을 읽어 옴)
+    static func carriesPhotos(_ session: UIDropSession) -> Bool {
+        !session.items.isEmpty && session.hasItemsConforming(toTypeIdentifiers: [typeID])
+    }
+
+    /// 우리 형식의 내용을 읽어 사진 목록으로
+    static func load(_ session: UIDropSession, _ done: @escaping ([Item]) -> Void) {
+        let group = DispatchGroup()
+        var found: [Int: Item] = [:]
+        let lock = NSLock()
+        for (index, dragItem) in session.items.enumerated() {
+            guard dragItem.itemProvider.hasItemConformingToTypeIdentifier(typeID) else { continue }
+            group.enter()
+            dragItem.itemProvider.loadDataRepresentation(forTypeIdentifier: typeID) { data, _ in
+                defer { group.leave() }
+                guard let data, let text = String(data: data, encoding: .utf8) else { return }
+                let parts = text.components(separatedBy: "\n")
+                guard parts.count == 2 else { return }
+                lock.lock(); found[index] = Item(id: parts[0], sourceFolderID: parts[1]); lock.unlock()
+            }
+        }
+        group.notify(queue: .main) { done(found.keys.sorted().compactMap { found[$0] }) }
+    }
+
+    /// 놓기 처리 한곳: 바로 알 수 있으면 바로, 아니면 내용을 읽어서
+    static func drop(_ session: UIDropSession, on folder: Folder, from screen: UIViewController?) {
+        if let items = items(session) {
+            if accepts(folder, items) { add(items, to: folder, from: screen) }
+            return
+        }
+        load(session) { [weak screen] items in
+            guard !items.isEmpty, accepts(folder, items) else { return }
+            add(items, to: folder, from: screen)
+        }
+    }
+
+    /// 끄는 중에 이 앨범이 받을 수 있는지 (내용을 아직 못 읽었으면 앨범 종류만 봄)
+    static func canDrop(_ session: UIDropSession, on folder: Folder) -> Bool {
+        if let items = items(session) { return accepts(folder, items) }
+        guard carriesPhotos(session) else { return false }
+        return folder.isUser || (folder.id.hasPrefix(Folder.virtualPrefix) && Mover.virtualTarget != nil)
     }
 
     /// 놓을 수 있는 앨범: 사진 앱 앨범, 숨김 목록 앨범 (폴더·자동 분류·미분류는 안 됨). 끌어온 앨범 자신도 안 됨

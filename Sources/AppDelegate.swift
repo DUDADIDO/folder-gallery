@@ -382,12 +382,12 @@ extension SceneDelegate {
 
     func tabBarController(_ tabBarController: UITabBarController, tab: UITab,
                           operationForAcceptingItemsFrom session: UIDropSession) -> UIDropOperation {
-        guard let folder = sidebarFolder(tab), let items = PhotoDrag.items(session), PhotoDrag.accepts(folder, items) else { return .cancel }
+        guard let folder = sidebarFolder(tab), PhotoDrag.canDrop(session, on: folder) else { return .cancel }
         return .copy
     }
 
     func tabBarController(_ tabBarController: UITabBarController, tab: UITab, acceptItemsFrom session: UIDropSession) {
-        guard let folder = sidebarFolder(tab), let items = PhotoDrag.items(session), PhotoDrag.accepts(folder, items) else { return }
-        PhotoDrag.add(items, to: folder, from: UIViewController.topmost)
+        guard let folder = sidebarFolder(tab) else { return }
+        PhotoDrag.drop(session, on: folder, from: UIViewController.topmost)
     }
 }

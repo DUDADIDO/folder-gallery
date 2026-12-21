@@ -8950,14 +8950,13 @@ extension GridViewController: UICollectionViewDragDelegate, UICollectionViewDrop
 
     func collectionView(_ collectionView: UICollectionView, dropSessionDidUpdate session: UIDropSession,
                         withDestinationIndexPath destinationIndexPath: IndexPath?) -> UICollectionViewDropProposal {
-        guard let photos = PhotoDrag.items(session), PhotoDrag.accepts(folder, photos) else {
+        guard PhotoDrag.canDrop(session, on: folder) else {
             return UICollectionViewDropProposal(operation: .forbidden)
         }
         return UICollectionViewDropProposal(operation: .copy, intent: .unspecified)
     }
 
     func collectionView(_ collectionView: UICollectionView, performDropWith coordinator: UICollectionViewDropCoordinator) {
-        guard let photos = PhotoDrag.items(coordinator.session), PhotoDrag.accepts(folder, photos) else { return }
-        PhotoDrag.add(photos, to: folder, from: self)
+        PhotoDrag.drop(coordinator.session, on: folder, from: self)
     }
 }
