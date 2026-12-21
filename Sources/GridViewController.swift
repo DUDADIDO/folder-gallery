@@ -5188,6 +5188,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let keep = selectedAssets().map(\.localIdentifier)
         // 최신 쪽 끝을 보고 있었으면 새 사진이 들어와도 끝에 머묾 (순정처럼)
         let stayAtLatest = isRoot && !needsScrollToLatest && isAtLatest
+        // 사진이 빠지거나 들어와도 보던 줄이 제자리에 남게: 화면 가운데에 가까운 사진들을 기억
+        let anchors = stayAtLatest ? [] : centerAnchors()
         list = new
         slideCover = nil
         buildThumbStore()
@@ -5217,12 +5219,43 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
                 collectionView.selectItem(at: path, animated: false, scrollPosition: [])
             }
         }
-        if stayAtLatest { scrollToLatest() }
+        if stayAtLatest { scrollToLatest() } else { restore(anchors) }
         // 처음 권한을 준 직후처럼 화면이 다 잡힌 뒤에 사진이 들어오면 배치가 다시 안 불려 맨 위(가장 오래된)에 머묾
         if isRoot, needsScrollToLatest, !list.isEmpty { view.setNeedsLayout() }
         updateChrome()
         if !isRoot { updateYearChip() }   // 정렬을 바꾸면 칩도 바로
         refreshMomentsIfShown()
+    }
+
+    /// 화면 가운데에 가까운 차례로, 보이는 사진과 그 사진의 화면 위 높이
+    private func centerAnchors() -> [(id: String, y: CGFloat)] {
+        guard collectionView != nil, !list.isEmpty else { return [] }
+        let bounds = collectionView.bounds
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        return collectionView.indexPathsForVisibleItems.compactMap { path -> (id: String, y: CGFloat, d: CGFloat)? in
+            guard !isAddTile(path), path.section < sections.count, path.item < sections[path.section].range.count,
+                  let frame = gridLayout.layoutAttributesForItem(at: path)?.frame else { return nil }
+            let d = abs(frame.midY - center.y) * 4 + abs(frame.midX - center.x)
+            return (assetAt(path).localIdentifier, frame.minY - bounds.minY, d)
+        }
+        .sorted { $0.d < $1.d }
+        .prefix(60)
+        .map { ($0.id, $0.y) }
+    }
+
+    /// 기억한 사진 중 아직 남은 첫 사진을 원래 높이에 다시 둠
+    private func restore(_ anchors: [(id: String, y: CGFloat)]) {
+        guard !anchors.isEmpty else { return }
+        collectionView.layoutIfNeeded()
+        for anchor in anchors {
+            guard let path = indexPath(forAssetID: anchor.id),
+                  let frame = gridLayout.layoutAttributesForItem(at: path)?.frame else { continue }
+            let inset = collectionView.adjustedContentInset
+            let maxOffset = max(-inset.top, collectionView.contentSize.height + inset.bottom - collectionView.bounds.height)
+            let y = min(max(-inset.top, frame.minY - anchor.y), maxOffset)
+            collectionView.setContentOffset(CGPoint(x: collectionView.contentOffset.x, y: y), animated: false)
+            return
+        }
     }
 
     /// 날짜별 묶음. 앨범 안은 한 덩어리. 보관함·미분류는 앞의 몇천 장만 바로 날짜로 나누고(메인 줄에서 전부 읽지 않게)
