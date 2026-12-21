@@ -6610,6 +6610,14 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         }
     }
 
+    /// 맥: 선택 중에는 방금 누른 그 사진만 뺄 수 있음 (클릭·끌기로 다른 고른 사진이 풀리지 않게)
+    func collectionView(_ collectionView: UICollectionView, shouldDeselectItemAt indexPath: IndexPath) -> Bool {
+        guard PhotoDrag.enabled, selecting else { return true }
+        guard let point = clickModifiers.recentPoint,
+              let pressed = collectionView.indexPathForItem(at: point) else { return false }
+        return pressed == indexPath
+    }
+
     func collectionView(_ collectionView: UICollectionView, didDeselectItemAt indexPath: IndexPath) {
         if selecting {
             selectionAnchor = flatIndex(indexPath)
@@ -9008,11 +9016,8 @@ extension GridViewController: UICollectionViewDragDelegate, UICollectionViewDrop
             let flat = flatIndex(path)
             if flat >= 0, flat < list.count, !isAddTile(path) {
                 if selecting {
-                    if collectionView.indexPathsForSelectedItems?.contains(path) == true {
-                        collectionView.deselectItem(at: path, animated: false)
-                    } else {
-                        collectionView.selectItem(at: path, animated: false, scrollPosition: [])
-                    }
+                    // 끌다 만 건 더 고르기만 함 (고른 걸 실수로 빼지 않게)
+                    collectionView.selectItem(at: path, animated: false, scrollPosition: [])
                     selectionAnchor = flat
                 } else if begin.command {
                     setSelecting(true)

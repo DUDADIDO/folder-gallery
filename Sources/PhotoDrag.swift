@@ -36,14 +36,21 @@ enum PhotoDrag {
         return item
     }
 
+    /// 지금 끌기에 이미 내준 사진
+    private static var handedOut: (session: ObjectIdentifier, ids: Set<String>)?
+
     /// 이번 끌기에 아직 안 실린 사진만 끌 항목으로 (시스템이 고른 칸마다 다시 물어봄)
     static func newItems(_ assets: [PHAsset], from folderID: String, in session: UIDragSession) -> [UIDragItem] {
-        var have = Set(session.items.compactMap { ($0.localObject as? Item)?.id })
+        // 맥은 시작할 때 고른 칸마다 묻는데 그동안 session.items 가 비어 있음 → 이 끌기에 낸 것도 기억
+        let key = ObjectIdentifier(session)
+        if handedOut?.session != key { handedOut = (key, []) }
+        var have = Set(session.items.compactMap { ($0.localObject as? Item)?.id }).union(handedOut?.ids ?? [])
         var result: [UIDragItem] = []
         for asset in assets where !have.contains(asset.localIdentifier) {
             have.insert(asset.localIdentifier)
             result.append(dragItem(asset, from: folderID))
         }
+        handedOut?.ids.formUnion(result.compactMap { ($0.localObject as? Item)?.id })
         return result
     }
 
@@ -226,12 +233,19 @@ enum WindowOpener {
 final class ClickModifierWatcher: UIGestureRecognizer {
     private(set) var flags: UIKeyModifierFlags = []
     private var at: CFTimeInterval = 0
+    /// 방금 누른 자리 (붙은 뷰 기준)
+    private(set) var point: CGPoint?
 
     override init(target: Any?, action: Selector?) {
         super.init(target: target, action: action)
         cancelsTouchesInView = false
         delaysTouchesBegan = false
         delaysTouchesEnded = false
+    }
+
+    /// 방금(1초 안) 누른 자리
+    var recentPoint: CGPoint? {
+        CACurrentMediaTime() - at < 1 ? point : nil
     }
 
     /// 방금(1초 안) 한 클릭의 수식키
@@ -242,6 +256,7 @@ final class ClickModifierWatcher: UIGestureRecognizer {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         flags = modifierFlags.intersection([.command, .shift])
         at = CACurrentMediaTime()
+        point = touches.first?.location(in: view)
         state = .failed
     }
 
