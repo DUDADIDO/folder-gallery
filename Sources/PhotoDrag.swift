@@ -37,6 +37,15 @@ enum PhotoDrag {
     }
 
     /// 지금 끌기에 이미 내준 사진
+    /// 맥: 시스템이 붙이는 네모 고르기를 끔 (⌥ 끌기는 지나간 칸만 골라야 함)
+    static func stopBandSelect(_ view: UIView) {
+        guard enabled else { return }
+        for case let band as UIBandSelectionInteraction in view.interactions {
+            band.isEnabled = false
+            band.shouldBeginHandler = { _, _ in false }
+        }
+    }
+
     private static var handedOut: (session: ObjectIdentifier, ids: Set<String>)?
 
     /// 이번 끌기에 아직 안 실린 사진만 끌 항목으로 (시스템이 고른 칸마다 다시 물어봄)

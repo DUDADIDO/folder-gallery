@@ -3850,6 +3850,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     override func viewDidAppear(_ animated: Bool) {
+        PhotoDrag.stopBandSelect(collectionView)
         super.viewDidAppear(animated)
         // 키보드 단축키를 받게 (맥·아이패드 키보드)
         becomeFirstResponder()
@@ -6840,6 +6841,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     private func setSelecting(_ on: Bool) {
         if on { leaveStrips() }
+        PhotoDrag.stopBandSelect(collectionView)
         guard selecting != on else { return }
         finishPinchNow()
         if !on {
