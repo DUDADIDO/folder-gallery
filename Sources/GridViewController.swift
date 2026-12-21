@@ -1429,6 +1429,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private var dragScrollLink: CADisplayLink?
     private var dragScrollSpeed: CGFloat = 0
     private var dragScrollLast: CFTimeInterval = 0
+    /// 끌어 고르는 동안 다른 손가락으로 스크롤
+    private var secondFingerScroll: SecondFingerScroller?
 
     /// 두 손가락으로 칸 수를 바꾸는 중의 상태
     private struct PinchState {
@@ -1905,6 +1907,12 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         // 고르지 않을 때는 꺼 둠 (꺼져 있어야 '어디서나 밀어서 뒤로'·스크롤과 부딪히지 않음)
         drag.isEnabled = false
         dragSelectRecognizer = drag
+        secondFingerScroll = SecondFingerScroller(scrollView: collectionView, isActive: { [weak self] in
+            self?.dragSelect != nil
+        }, didScroll: { [weak self] in
+            guard let self, let gesture = self.dragSelectRecognizer, self.dragSelect != nil else { return }
+            self.updateDragSelect(gesture)
+        })
 
         // 아래 막대 버튼(공유·⋯·휴지통)은 선택하는 동안에만 붙임 (setSelecting).
         // 평소에도 붙어 있으면 보기 화면을 닫을 때 보기 화면의 아래 막대가 이 버튼들로 바뀌며 사라짐
@@ -4228,7 +4236,11 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     /// 끌어 고르기: 손가락이 처음 닿은 자리 (끌기가 잡힐 때는 이미 옆 칸으로 넘어가 있을 수 있음)
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        if gestureRecognizer === dragSelectRecognizer { dragTouchDown = touch.location(in: collectionView) }
+        if gestureRecognizer === dragSelectRecognizer {
+            // 끌어 고르는 중 새로 닿은 손가락은 스크롤용 (SecondFingerScroller)
+            if dragSelect != nil { return false }
+            dragTouchDown = touch.location(in: collectionView)
+        }
         return true
     }
 

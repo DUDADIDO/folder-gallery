@@ -685,3 +685,86 @@ extension UITraitCollection {
     /// 아이패드처럼 넓은 화면 (순정 사진 앱이 위 막대·사이드바 배치로 바뀌는 크기)
     var isWide: Bool { horizontalSizeClass == .regular }
 }
+
+/// 한 손가락으로 끌어 고르는 동안, 다른 손가락으로 위아래 스크롤 (순정 사진 앱처럼).
+/// 끌어 고르기가 잡혀 있을 때 새로 닿은 손가락만 받음. 놓으면 스크롤처럼 미끄러지다 멈춤
+final class SecondFingerScroller: NSObject, UIGestureRecognizerDelegate {
+    let pan = UIPanGestureRecognizer()
+    private weak var scrollView: UIScrollView?
+    private let isActive: () -> Bool
+    private let didScroll: () -> Void
+    private var link: CADisplayLink?
+    private var speed: CGFloat = 0
+    private var last: CFTimeInterval = 0
+
+    init(scrollView: UIScrollView, isActive: @escaping () -> Bool, didScroll: @escaping () -> Void) {
+        self.scrollView = scrollView
+        self.isActive = isActive
+        self.didScroll = didScroll
+        super.init()
+        pan.addTarget(self, action: #selector(panned(_:)))
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = self
+        scrollView.addGestureRecognizer(pan)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        isActive()
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        true
+    }
+
+    /// 스크롤 위치를 범위 안으로 옮김. 끝에 닿으면 false
+    @discardableResult
+    private func move(by dy: CGFloat) -> Bool {
+        guard let scrollView, dy != 0 else { return false }
+        let inset = scrollView.adjustedContentInset
+        let minY = -inset.top
+        let maxY = max(minY, scrollView.contentSize.height + inset.bottom - scrollView.bounds.height)
+        let old = scrollView.contentOffset.y
+        let y = min(max(minY, old + dy), maxY)
+        guard y != old else { return false }
+        scrollView.contentOffset.y = y
+        didScroll()
+        return true
+    }
+
+    @objc private func panned(_ gesture: UIPanGestureRecognizer) {
+        guard let scrollView else { return }
+        switch gesture.state {
+        case .began:
+            stop()
+            gesture.setTranslation(.zero, in: scrollView)
+        case .changed:
+            let dy = gesture.translation(in: scrollView).y
+            gesture.setTranslation(.zero, in: scrollView)
+            move(by: -dy)
+        case .ended:
+            speed = -gesture.velocity(in: scrollView).y
+            guard abs(speed) > 50 else { return }
+            last = 0
+            let link = CADisplayLink(target: self, selector: #selector(tick))
+            link.add(to: .main, forMode: .common)
+            self.link = link
+        default:
+            stop()
+        }
+    }
+
+    /// 놓은 뒤 미끄러짐 (스크롤 기본 감속과 같은 비율)
+    @objc private func tick(_ link: CADisplayLink) {
+        let now = CACurrentMediaTime()
+        let dt = last > 0 ? min(0.05, now - last) : 1.0 / 60
+        last = now
+        speed *= CGFloat(pow(Double(UIScrollView.DecelerationRate.normal.rawValue), dt * 1000))
+        if abs(speed) < 10 || !move(by: speed * CGFloat(dt)) { stop() }
+    }
+
+    func stop() {
+        link?.invalidate()
+        link = nil
+    }
+}
