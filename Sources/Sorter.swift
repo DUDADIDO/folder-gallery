@@ -142,6 +142,7 @@ final class SorterViewController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        becomeFirstResponder()
         // 오른쪽으로 쓸기는 '되돌리기'라서, 밀어서 뒤로 가기는 끔 (나갈 때는 왼쪽 위 뒤로 버튼)
         navigationController?.setBackSwipe(blocked: .all, by: self)
     }
@@ -362,5 +363,33 @@ final class SorterViewController: UIViewController {
                 self.imageView.image = image
             }
         }
+    }
+}
+
+// MARK: - 키보드 (맥에서 돌릴 때, 아이패드 키보드): → 건너뛰기, ← ⌘Z 되돌리기, Delete 휴지통, 1~9 앨범
+
+extension SorterViewController {
+    override var canBecomeFirstResponder: Bool { true }
+
+    override var keyCommands: [UIKeyCommand]? {
+        var list = [
+            UIKeyCommand(title: "건너뛰기", action: #selector(skip), input: UIKeyCommand.inputRightArrow, modifierFlags: []),
+            UIKeyCommand(title: "되돌리기", action: #selector(undo), input: UIKeyCommand.inputLeftArrow, modifierFlags: []),
+            UIKeyCommand(title: "되돌리기", action: #selector(undo), input: "z", modifierFlags: .command),
+            UIKeyCommand(title: "휴지통", action: #selector(trashCurrent), input: "\u{8}", modifierFlags: []),
+            UIKeyCommand(title: "휴지통", action: #selector(trashCurrent), input: UIKeyCommand.inputDelete, modifierFlags: []),
+        ]
+        for n in 1...9 {
+            list.append(UIKeyCommand(title: "\(n)번째 앨범에 넣기", action: #selector(keyAlbum(_:)), input: "\(n)", modifierFlags: []))
+        }
+        for command in list { command.wantsPriorityOverSystemBehavior = true }
+        return list
+    }
+
+    @objc private func keyAlbum(_ command: UIKeyCommand) {
+        guard let n = command.input.flatMap(Int.init), n >= 1 else { return }
+        // 앨범 칩은 tag 0,1,2… (새 앨범 칩은 -1)
+        guard let chip = chipStack.arrangedSubviews.compactMap({ $0 as? UIButton }).first(where: { $0.tag == n - 1 }) else { return }
+        chipTapped(chip)
     }
 }

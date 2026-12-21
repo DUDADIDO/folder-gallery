@@ -5,6 +5,13 @@ import UIKit
 /// Face ID(안 되면 기기 암호)로 본인 확인
 enum Auth {
     static func verify(reason: String, completion: @escaping (Bool) -> Void) {
+        #if DEBUG
+        // 시뮬레이터 시험용: 실행 인자로만 켬 (배포 빌드에는 없음)
+        if ProcessInfo.processInfo.arguments.contains("-skipAuth") {
+            DispatchQueue.main.async { completion(true) }
+            return
+        }
+        #endif
         let context = LAContext()
         var error: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {

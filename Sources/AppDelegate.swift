@@ -113,6 +113,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
         window.makeKeyAndVisible()
         self.window = window
         Library.shared.start()
+        // 숨긴 앨범 목록을 다른 기기와 맞춤
+        Prefs.onHiddenAlbumsChanged = { HiddenSync.shared.localChanged() }
+        HiddenSync.shared.start()
         reopenLastPhoto()
     }
 

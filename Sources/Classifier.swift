@@ -227,6 +227,11 @@ final class Classifier {
         var last = Date()
         var n = 0
         for asset in assets {
+            // 자동 분류를 끄면 남은 것은 그만둠 (다시 켜면 처음부터 다시 줄 세움)
+            if !(UserDefaults.standard.object(forKey: "autoClassify") as? Bool ?? true) {
+                lock.lock(); queued.removeAll(); lock.unlock()
+                break
+            }
             autoreleasepool {
                 let entry = classify(asset)
                 lock.lock()

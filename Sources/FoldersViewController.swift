@@ -968,7 +968,7 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
         }
         switch mode {
         case .top:
-            let auto = options.showsAuto && !isPicking ? snapshot.autoFolders.filter { !hidden.contains($0.id) } : []
+            let auto = options.showsAuto && !isPicking && Library.shared.autoClassify ? snapshot.autoFolders.filter { !hidden.contains($0.id) } : []
             let mine = sorted(nodes(in: Snapshot.top).filter { !hidden.contains($0.id) && !excludedFromPick($0) }, snapshot)
             var result: [Group] = []
             if !auto.isEmpty { result.append(Group(title: "자동 분류", folders: auto, isAuto: true)) }
@@ -1699,7 +1699,13 @@ final class FoldersViewController: UIViewController, UICollectionViewDataSource,
                 UIPasteboard.general.string = Library.shared.diagnostics()
                 self?.toast("진단 내용을 복사했어요")
             }
-            sections.append(UIMenu(title: "자동 분류", children: [hideMoved, reclassify, diagnostics]))
+            let useAuto = UIAction(title: "자동 분류 사용", state: Library.shared.autoClassify ? .on : .off) { [weak self] _ in
+                Library.shared.autoClassify.toggle()
+                self?.refreshMenu()
+                self?.toast(Library.shared.autoClassify ? "자동 분류를 켰어요" : "자동 분류를 껐어요. 사진 앱의 앨범은 그대로예요")
+            }
+            sections.append(UIMenu(title: "자동 분류", children: Library.shared.autoClassify
+                                   ? [useAuto, hideMoved, reclassify, diagnostics] : [useAuto]))
         }
         let more = UIBarButtonItem(image: UIImage(systemName: "ellipsis"), menu: UIMenu(children: sections))
 

@@ -225,7 +225,16 @@ enum Prefs {
     /// 숨긴 앨범 ID
     static var hiddenAlbums: Set<String> {
         get { Set(defaults.stringArray(forKey: "hiddenAlbums") ?? []) }
-        set { defaults.set(Array(newValue), forKey: "hiddenAlbums") }
+        set {
+            defaults.set(Array(newValue), forKey: "hiddenAlbums")
+            onHiddenAlbumsChanged?()
+        }
+    }
+    /// 사용자가 숨긴 앨범을 바꿨을 때 (갤러리 앱: iCloud 로 보냄)
+    static var onHiddenAlbumsChanged: (() -> Void)?
+    /// 다른 기기에서 받은 목록으로 바꿈 (다시 보내지 않음)
+    static func setHiddenAlbumsQuietly(_ ids: Set<String>) {
+        defaults.set(Array(ids), forKey: "hiddenAlbums")
     }
 }
 

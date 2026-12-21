@@ -1291,6 +1291,9 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     private let gridLayout = PhotoGridLayout()
     private let emptyLabel = UILabel()
     private var selecting = false
+    /// 키보드(맥·아이패드): 누르고 있는 수식키와 Shift-클릭 범위의 시작
+    fileprivate var heldModifiers: UIKeyModifierFlags = []
+    fileprivate var selectionAnchor: Int?
     private var thumbSize = CGSize(width: 240, height: 240)
     private let isRoot: Bool
     private var selectedPerSection: [Int: Int] = [:]
@@ -3830,6 +3833,8 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        // 키보드 단축키를 받게 (맥·아이패드 키보드)
+        becomeFirstResponder()
         // 사진을 보는 동안 다른 곳에서 이 앨범이 지워졌으면 목록으로
         if folderIsGone, let nav = navigationController, nav.topViewController === self, nav.viewControllers.count > 1 {
             DispatchQueue.main.async { [weak self] in
@@ -6525,11 +6530,13 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
             if !selecting, !isPinching { presentAddPicker() }
             return false
         }
+        if handleModifierClick(indexPath) { return false }
         return true
     }
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         if selecting {
+            selectionAnchor = flatIndex(indexPath)
             updateChrome()
         } else {
             collectionView.deselectItem(at: indexPath, animated: false)
@@ -6585,7 +6592,10 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     func collectionView(_ collectionView: UICollectionView, didDeselectItemAt indexPath: IndexPath) {
-        if selecting { updateChrome() }
+        if selecting {
+            selectionAnchor = flatIndex(indexPath)
+            updateChrome()
+        }
     }
 
     /// 옆으로 끌어서 여러 장 선택 (iOS 기본 동작, 화면 끝에서 자동 스크롤)
@@ -6746,6 +6756,7 @@ final class GridViewController: UIViewController, UICollectionViewDataSource, UI
         let shown = (0..<collectionView.numberOfSections).map { collectionView.numberOfItems(inSection: $0) }
         let before = layoutCounts   // '+' 칸이 있고 없음은 selecting 을 따르므로 바꾸기 전에 셈
         selecting = on
+        if !on { selectionAnchor = nil }
         if !isRoot, folder.albumID != nil {
             // '+' 칸이 생기거나 사라짐. 그 칸 하나만 넣고 뺌. 전체를 다시 읽으면 사진이 모두 하얗게 깜빡임
             buildSections()
@@ -8824,5 +8835,89 @@ private extension UIMenu {
             if let found = menu.submenu(id) { return found }
         }
         return nil
+    }
+}
+
+// MARK: - 키보드·마우스 (맥에서 돌릴 때, 아이패드 키보드)
+// 순정 맥 사진 앱처럼: ⌘A 모두 선택, Esc 선택 끝내기, Delete 지우기, ⌘·Shift-클릭으로 고르기
+
+extension GridViewController {
+    override var canBecomeFirstResponder: Bool { true }
+
+    override var keyCommands: [UIKeyCommand]? {
+        var list = [UIKeyCommand(title: "모두 선택", action: #selector(keySelectAll), input: "a", modifierFlags: .command)]
+        if selecting {
+            list.append(UIKeyCommand(title: "선택 끝내기", action: #selector(keyEndSelecting), input: UIKeyCommand.inputEscape, modifierFlags: []))
+            if !(collectionView.indexPathsForSelectedItems ?? []).isEmpty {
+                list.append(UIKeyCommand(title: "지우기", action: #selector(keyDelete), input: "\u{8}", modifierFlags: []))
+                list.append(UIKeyCommand(title: "지우기", action: #selector(keyDelete), input: UIKeyCommand.inputDelete, modifierFlags: []))
+                list.append(UIKeyCommand(title: "지우기", action: #selector(keyDelete), input: "\u{8}", modifierFlags: .command))
+            }
+        }
+        for command in list { command.wantsPriorityOverSystemBehavior = true }
+        return list
+    }
+
+    @objc private func keySelectAll() {
+        guard !list.isEmpty, !isPinching else { return }
+        if !selecting { setSelecting(true) }
+        // 이미 다 골랐으면 그대로 (⌘A 는 모두 해제가 아님)
+        if (collectionView.indexPathsForSelectedItems?.count ?? 0) < list.count { toggleAll() }
+    }
+
+    @objc private func keyEndSelecting() {
+        if selecting { cancelSelecting() }
+    }
+
+    @objc private func keyDelete() {
+        guard selecting, !(collectionView.indexPathsForSelectedItems ?? []).isEmpty else { return }
+        deleteSelected()
+    }
+
+    // 수식키는 눌렀다 뗄 때마다 기억 (클릭할 때 쓰려고)
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if let key = presses.first?.key { heldModifiers = key.modifierFlags.union(modifierOf(key)) }
+        super.pressesBegan(presses, with: event)
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if let key = presses.first?.key { heldModifiers = key.modifierFlags.subtracting(modifierOf(key)) }
+        super.pressesEnded(presses, with: event)
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        heldModifiers = []
+        super.pressesCancelled(presses, with: event)
+    }
+
+    private func modifierOf(_ key: UIKey) -> UIKeyModifierFlags {
+        switch key.keyCode {
+        case .keyboardLeftShift, .keyboardRightShift: return .shift
+        case .keyboardLeftGUI, .keyboardRightGUI: return .command
+        default: return []
+        }
+    }
+
+    /// ⌘·Shift-클릭: 선택 중이 아니면 그 사진부터 고르기 시작, 선택 중에 Shift 면 마지막으로 누른 사진까지 한꺼번에
+    fileprivate func handleModifierClick(_ clicked: IndexPath) -> Bool {
+        let mods = heldModifiers
+        guard mods.contains(.shift) || mods.contains(.command), !isPinching else { return false }
+        let flat = flatIndex(clicked)
+        guard flat >= 0, flat < list.count else { return false }
+        if !selecting {
+            setSelecting(true)
+            collectionView.selectItem(at: clicked, animated: false, scrollPosition: [])
+            selectionAnchor = flat
+            updateChrome()
+            return true
+        }
+        guard mods.contains(.shift), let anchor = selectionAnchor, anchor < list.count else { return false }
+        for index in min(anchor, flat)...max(anchor, flat) {
+            guard let path = indexPath(forFlat: index) else { continue }
+            collectionView.selectItem(at: path, animated: false, scrollPosition: [])
+        }
+        selectionAnchor = flat
+        updateChrome()
+        return true
     }
 }

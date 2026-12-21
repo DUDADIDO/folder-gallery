@@ -157,6 +157,16 @@ final class Library: NSObject, PHPhotoLibraryChangeObserver {
     /// 날짜별 묶음: 목록 ID → (version, 묶음) (메인 줄에서만)
     private var sectionCache: [String: (version: Int, sections: DaySections)] = [:]
 
+    /// 자동 분류를 쓸지 (끄면 분류 작업도 멈추고 첫 화면에서 자동 분류 칸을 감춤. 사진 앱은 원래 안 건드림)
+    var autoClassify: Bool {
+        get { UserDefaults.standard.object(forKey: "autoClassify") as? Bool ?? true }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "autoClassify")
+            if newValue { scheduleRebuild() }
+            NotificationCenter.default.post(name: Library.didChange, object: nil)
+        }
+    }
+
     /// 앨범에 넣은 사진을 자동 분류 앨범(카메라 등)에서 숨길지
     var hideMoved: Bool {
         get { UserDefaults.standard.object(forKey: "hideMoved") as? Bool ?? true }
@@ -371,7 +381,7 @@ final class Library: NSObject, PHPhotoLibraryChangeObserver {
             self.snapshot = snap
             NotificationCenter.default.post(name: Library.didChange, object: nil)
         }
-        classifier.enqueue(pending)
+        if UserDefaults.standard.object(forKey: "autoClassify") as? Bool ?? true { classifier.enqueue(pending) }
     }
 
     /// 사진 앱의 앨범·폴더 구조 (사진 수와 상관없이 빠름)
